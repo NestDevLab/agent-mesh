@@ -1,30 +1,131 @@
 {
-  "version": 1,
-  "defaults": {
-    "canonical_remote": "origin",
-    "publication_remote": "fork",
-    "base_branch": "main",
-    "base_ref": "origin/main",
-    "integration_membership": "required"
-  },
-  "integration": {
-    "branch": "main-integration",
-    "base": "origin/main",
-    "strategy": "cherry-pick",
-    "stacks": []
-  },
-  "stacks": [],
-  "syncwheel_worktree_root": "var/syncwheel",
-  "syncwheel_tracking": "git-tracked",
-  "repository_mode": "delivery",
-  "channels": [],
   "authority": {
-    "mode": "ai-managed",
     "allow": [
       "source_change"
     ],
     "deny": [
       "destructive_rewrite"
-    ]
-  }
+    ],
+    "mode": "ai-managed"
+  },
+  "channels": [],
+  "defaults": {
+    "base_branch": "main",
+    "base_ref": "origin/main",
+    "canonical_remote": "origin",
+    "integration_membership": "required",
+    "publication_remote": "fork"
+  },
+  "integration": {
+    "base": "origin/main",
+    "branch": "main-integration",
+    "stacks": [
+      "terminal-return-v1",
+      "groups-scoped-import",
+      "cloud-group-transport"
+    ],
+    "strategy": "cherry-pick"
+  },
+  "repository_mode": "delivery",
+  "stacks": [
+    {
+      "base": "adc3a5e",
+      "branch": "pr/terminal-return-v1",
+      "commits": [
+        "bf9d58b01f44e0d3c2acfbd32d87a9f93b9d8a4a",
+        "c38b448ef43f24d0a0a0db90dfc4434edc5736f2",
+        "2e825a64e494a342a575268be1f90769fed2247a",
+        "ad369ff513ce4d76bedf468b64e82016ff65073e",
+        "382d7ba1999e1e36a8332666066c675bce6e2a89",
+        "fd6ba2af6aadfa206c74072a643c1c5e931bec6b",
+        "36aeb69aaecabc5597b910e3a9d0dc71986d447e",
+        "b15ea9440b2149c1873a7cb8f51ae08f4a32ca90"
+      ],
+      "id": "terminal-return-v1",
+      "integration_branch": "main-integration",
+      "integration_commits": [
+        "0dc571cf7d3bb3183dff5f10a511192ba67f5bd1",
+        "ac11d89c531055ce195899f324cd902cabb816b6",
+        "a63c6ed8d09a8edac4492fc40dd9a388c2521d2c",
+        "5c97b8ceb42c716f881c49d0c42b3f041bb74317",
+        "b26a94f6d1576c1129f679d2736c0a953024a632"
+      ],
+      "meta": {
+        "purpose": "Return terminal results to bound sessions"
+      },
+      "publication": {
+        "enabled": true
+      },
+      "state": "published",
+      "target_branch": "main",
+      "target_remote": "origin"
+    },
+    {
+      "base": "383e1a2",
+      "branch": "pr/groups-scoped-import",
+      "commits": [
+        "e0baf2e24ecc277f086485a2ec5bf4699b012ba5",
+        "de5c9479c57a852f1394fcf5dd7be1a219c1bcaf",
+        "062190fdd5518e154cdb81a1a9f6a2af321ac4a8",
+        "1557365318f297d7fbb82166ac322a8ab8d1423d",
+        "77ab969752f3e6b5066a70eaaba7bb2c68b041d9",
+        "e9263ea15aa3058e4a3f2c7070cd1fd2c5837a5f",
+        "34ddaa6ead1137116cf1e43e6d9a27965472b67f",
+        "7d380dc9631121d11dabf266ae14f6dee5c5e7cf"
+      ],
+      "id": "groups-scoped-import",
+      "integration_branch": "main-integration",
+      "integration_commits": [
+        "bada7d5decdfce5df0b5260d577d563ba3660ce9",
+        "177f92690b9f7dbdbe48ac5ad50fd9321e0163c7",
+        "0c7f038541435c2c0878c6290e488c4400e37b60",
+        "1f0210c15eda05a8f57e3bd7fe321be73ef522a0",
+        "be16f2d1f131791ff9172ec01bfba3800d72e643",
+        "0b22c3ab94f663fa72ca8b09dca94aa5ef9218f9",
+        "b2893ebbe9a3faaddf882c86b361ca4156cb180f",
+        "fd4ca30ca8b8b202e94e083d98d4e70f0f69c834"
+      ],
+      "meta": {
+        "purpose": "Allow scoped legacy group imports"
+      },
+      "publication": {
+        "enabled": true
+      },
+      "state": "published",
+      "target_branch": "main",
+      "target_remote": "origin"
+    },
+    {
+      "base": "383e1a2",
+      "branch": "pr/cloud-group-transport",
+      "commits": [
+        "cba7f181ef4e212a09b0f3c635eae32bc9d62d74",
+        "250689be67f0a735b2170da7299aac4b120b126d",
+        "5dfafaf438002fbbca1aefca899b1348ddfc50d0",
+        "80b3634912049d9e176cda1716ab0291166e132b",
+        "77faad77efeef15aaaad47cd502cb1544059b893"
+      ],
+      "id": "cloud-group-transport",
+      "integration_branch": "main-integration",
+      "integration_commits": [
+        "7112510f27ab86a1c3532a31b71c235fb8332598",
+        "f172e23157c78ba84ef74d8a76cef04c515c988d",
+        "e836752a3aef0a78025f8ae7daf1c7eb7d00532a",
+        "4ac159d30a736c16083098c0dff5a9619d80149d",
+        "68a9591a4c5211e4633ce78cbf6372685d9da9cb"
+      ],
+      "meta": {
+        "purpose": "Route group messages through verified cloud session bindings"
+      },
+      "publication": {
+        "enabled": true
+      },
+      "state": "published",
+      "target_branch": "main",
+      "target_remote": "origin"
+    }
+  ],
+  "syncwheel_tracking": "git-tracked",
+  "syncwheel_worktree_root": "var/syncwheel",
+  "version": 1
 }
