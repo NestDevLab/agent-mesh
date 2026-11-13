@@ -31,6 +31,8 @@ export interface CloudflareAccessBinding {
   ledgerReadGrants?: readonly LedgerReadGrant[];
   /** Explicit service-only, read-only Plexus delegation; never inferred from a grant. */
   plexusLedgerReadDelegate?: true;
+  /** Explicit operator-configured principal-to-session bindings. */
+  returnRoutes?: readonly import("./mesh-task-store.js").MeshTaskReturnRoute[];
   allowedGoogleAccounts?: readonly GoogleWorkspaceAccountAlias[];
 }
 
@@ -181,7 +183,8 @@ export function resolveCloudflareAccessPrincipal(
     allowedDomainIds: [...binding.allowedDomainIds],
     ...(ownerPrincipalId === undefined ? {} : { plexusLedgerOwner: identity.kind === "user" && principalId === ownerPrincipalId }),
     ...(identity.kind === "service" && binding.plexusLedgerReadDelegate === true ? { plexusLedgerReadDelegate: true as const } : {}),
-    ...(binding.ledgerReadGrants === undefined ? {} : { ledgerReadGrants: binding.ledgerReadGrants.map(g => ({ ...g, ledger_refs: [...g.ledger_refs], session_ids: [...g.session_ids], ...(g.group_refs === undefined ? {} : { group_refs: [...g.group_refs] }) })) })
+    ...(binding.ledgerReadGrants === undefined ? {} : { ledgerReadGrants: binding.ledgerReadGrants.map(g => ({ ...g, ledger_refs: [...g.ledger_refs], session_ids: [...g.session_ids], ...(g.group_refs === undefined ? {} : { group_refs: [...g.group_refs] }) })) }),
+    ...(binding.returnRoutes === undefined ? {} : { returnRoutes: binding.returnRoutes.map((route) => ({ ...route })) })
   };
 }
 
