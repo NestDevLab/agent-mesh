@@ -23,7 +23,8 @@
       "terminal-return-v1",
       "groups-scoped-import",
       "cloud-group-transport",
-      "workspace-broker-stale-socket"
+      "workspace-broker-stale-socket",
+      "plexus-practice-groups-20261208"
     ],
     "strategy": "cherry-pick"
   },
@@ -142,6 +143,24 @@
       },
       "meta": {
         "purpose": "Reclaim a stale broker listen socket on start"
+      }
+    },
+    {
+      "id": "plexus-practice-groups-20261208",
+      "branch": "pr/plexus-practice-groups-20261208",
+      "base": "origin/main",
+      "target_remote": "origin",
+      "target_branch": "main",
+      "integration_branch": "main-integration",
+      "commits": [
+        "3bdc67484cf27ce625ebf5578db322bc2281afbe"
+      ],
+      "state": "published",
+      "publication": {
+        "enabled": true
+      },
+      "meta": {
+        "purpose": "Attach newly linked practices to sessions with existing group coverage"
       }
     }
   ],
