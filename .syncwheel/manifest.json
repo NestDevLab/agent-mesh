@@ -133,7 +133,8 @@
       "target_branch": "main",
       "integration_branch": "main-integration",
       "commits": [
-        "5e4f36bd7afa2840a0cae29400a6cbafaf201b9c"
+        "5e4f36bd7afa2840a0cae29400a6cbafaf201b9c",
+        "1f523ea15b1735f99e992743c84c1c53595ee4a5"
       ],
       "state": "published",
       "publication": {
