@@ -132,9 +132,13 @@ def assignment_inputs(session=None, *, store=None):
             sessions[key]["parent"] = next(iter(values))
     links = graph.get("links", [])
     coverage = store.membership_coverage(GroupActor(manage=True), sessions) if store is not None else {}
-    needed = {key for key, row in sessions.items() if row.get("archived") is not True and not coverage.get(key)
+    group_refs = {group["group_id"]: {link["ref"] for link in group["ledger_links"]}
+                  for group in store.list_groups(GroupActor(manage=True))} if store is not None else {}
+    needed = {key for key, row in sessions.items() if row.get("archived") is not True
               and (session is None or key == session)}
     refs = sorted({link["ref"] for link in links if link.get("session") in needed
+                   and not any(link["ref"] in group_refs.get(group_id, set())
+                               for group_id in coverage.get(link["session"], []))
                    and link.get("until") is None and link.get("role") in {"owns", "works-on"}
                    and link["ref"].split(":", 1)[0] not in {"area", "group", "session-link"}})
     items = {}
