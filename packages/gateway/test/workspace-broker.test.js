@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import "./ts-extension-resolver.mjs";
 const { selectWorkspacePath } = await import("../src/mcp/workspace-path-policy.ts");
-const { startWorkspaceBroker } = await import("../src/mcp/workspace-broker.ts");
+const { startWorkspaceBroker, claimListenPath } = await import("../src/mcp/workspace-broker.ts");
 const { WorkspaceWorkerRouter } = await import("../src/mcp/workspace-worker.ts");
 const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
 const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
@@ -141,7 +141,7 @@ test("broker reclaims a listen socket left behind by an unclean exit", async t =
 test("broker refuses a listen socket that a live broker still serves", async t => {
   const { cfg } = await fixture(t);
   const first = await startWorkspaceBroker(cfg); t.after(() => first.close());
-  await assert.rejects(startWorkspaceBroker(cfg), /already listening/);
+  await assert.rejects(startWorkspaceBroker(cfg), /already starting or running/);
   assert.equal(await ping(cfg.socketPath), 404);
 });
 
@@ -150,4 +150,53 @@ test("broker never removes a non-socket file at its listen path", async t => {
   await writeFile(cfg.socketPath, "not a socket", { mode: 0o600 });
   await assert.rejects(startWorkspaceBroker(cfg), /does not own/);
   assert.equal(await readFile(cfg.socketPath, "utf8"), "not a socket");
+});
+
+test("concurrent starters on a stale socket leave exactly one live broker", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const results = await Promise.allSettled([startWorkspaceBroker(cfg), startWorkspaceBroker(cfg), startWorkspaceBroker(cfg)]);
+  for (const result of results) if (result.status === "fulfilled") t.after(() => result.value.close());
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+test("a closed broker releases its start lock", async t => {
+  const { cfg } = await fixture(t);
+  await (await startWorkspaceBroker(cfg)).close();
+  const again = await startWorkspaceBroker(cfg); t.after(() => again.close());
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+test("a socket replaced by a live listener during inspection is not removed", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { createServer } = await import("node:http");
+  const live = createServer((req, res) => res.writeHead(204).end()); t.after(() => live.close());
+  const { unlink } = await import("node:fs/promises");
+  await assert.rejects(claimListenPath(cfg.socketPath, async () => {
+    await unlink(cfg.socketPath);
+    await new Promise((ok) => live.listen(cfg.socketPath, ok));
+  }), /changed during inspection/);
+  assert.equal(await ping(cfg.socketPath), 204);
+});
+
+test("a socket replaced by a regular file during inspection is not removed", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { unlink } = await import("node:fs/promises");
+  await assert.rejects(claimListenPath(cfg.socketPath, async () => {
+    await unlink(cfg.socketPath);
+    await writeFile(cfg.socketPath, "replacement", { mode: 0o600 });
+  }), /changed during inspection/);
+  assert.equal(await readFile(cfg.socketPath, "utf8"), "replacement");
+});
+
+test("a probe error other than a refused connection keeps the socket", { skip: process.getuid?.() === 0 }, async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { chmod } = await import("node:fs/promises");
+  await chmod(cfg.socketPath, 0o000);
+  await assert.rejects(startWorkspaceBroker(cfg), /EACCES/);
+  assert.equal((await lstat(cfg.socketPath)).isSocket(), true);
 });

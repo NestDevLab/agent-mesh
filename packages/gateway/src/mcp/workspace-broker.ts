@@ -1,5 +1,5 @@
 import { createServer, request } from "node:http";
-import { connect } from "node:net";
+import { connect, createServer as createNetServer, type Server } from "node:net";
 import { mkdir, readFile, readdir, lstat, cp, chmod, unlink } from "node:fs/promises";
 import { statSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -30,18 +30,34 @@ async function assertTemplate(path: string): Promise<void> {
     if (info.isDirectory()) await assertTemplate(file);
   }
 }
+// Held for the broker's lifetime. A Linux abstract socket disappears with its process, so a
+// crashed broker never leaves this lock behind, and two starters cannot claim the same path.
+async function acquireStartLock(socketPath: string): Promise<Server> {
+  const key = createHash("sha256").update(resolve(realpathSync(dirname(socketPath)), socketPath.split("/").pop()!)).digest("hex");
+  const lock = createNetServer();
+  await new Promise<void>((ok, fail) => {
+    lock.once("error", (error: NodeJS.ErrnoException) => fail(error.code === "EADDRINUSE" ? new Error("Another workspace broker is already starting or running on this socket.") : error));
+    lock.listen(`\0agent-mesh-workspace-broker:${key}`, ok);
+  });
+  return lock;
+}
 // An unclean exit (SIGKILL, OOM, host reset) leaves the listen path behind. ECONNREFUSED proves
-// nothing listens there; a live listener or a file we do not own still fails closed.
-async function claimListenPath(path: string): Promise<void> {
+// nothing listens there; a live listener, a foreign file or a path replaced meanwhile fails closed.
+export async function claimListenPath(path: string, beforeUnlink?: () => Promise<void>): Promise<void> {
   let info;
-  try { info = await lstat(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  if (!info.isSocket() || info.uid !== process.getuid?.()) throw new Error("Broker socket path is occupied by a file the broker does not own.");
+  try { info = await lstat(path, { bigint: true }); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  if (!info.isSocket() || info.uid !== BigInt(process.getuid?.() ?? -1)) throw new Error("Broker socket path is occupied by a file the broker does not own.");
   const live = await new Promise<boolean>((ok, fail) => {
     const probe = connect(path);
     probe.once("connect", () => { probe.destroy(); ok(true); });
     probe.once("error", (error: NodeJS.ErrnoException) => { if (error.code === "ECONNREFUSED") ok(false); else fail(error); });
   });
   if (live) throw new Error("Another workspace broker is already listening on this socket.");
+  await beforeUnlink?.();
+  // Inode numbers are reused at once, so creation and change times identify the inspected file too.
+  const current = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (current === undefined || !current.isSocket() || current.dev !== info.dev || current.ino !== info.ino ||
+      current.ctimeNs !== info.ctimeNs || current.birthtimeNs !== info.birthtimeNs) throw new Error("Broker socket path changed during inspection; it was not removed.");
   await unlink(path);
 }
 function privateDirectory(path: string) {
@@ -134,9 +150,12 @@ export async function startWorkspaceBroker(config: WorkspaceBrokerConfig) {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await result));
     } catch { res.writeHead(400).end(); }
   });
-  await claimListenPath(config.socketPath);
-  await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(config.socketPath, ok); });
-  await chmod(config.socketPath, 0o600);
+  const lock = await acquireStartLock(config.socketPath);
+  try {
+    await claimListenPath(config.socketPath);
+    await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(config.socketPath, ok); });
+    await chmod(config.socketPath, 0o600);
+  } catch (error) { lock.close(); if (server.listening) server.close(); throw error; }
   const close = async () => {
     stopping = true;
     const closed = new Promise<void>((ok) => server.close(() => ok()));
@@ -145,6 +164,7 @@ export async function startWorkspaceBroker(config: WorkspaceBrokerConfig) {
       child.once("exit", () => { clearTimeout(timeout); void unlink(socket).catch(() => undefined).finally(ok); }); child.kill("SIGTERM");
     })));
     await closed;
+    await new Promise<void>((ok) => lock.close(() => ok()));
   };
   return { close };
 }
