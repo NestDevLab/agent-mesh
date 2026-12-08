@@ -1,12 +1,12 @@
 {
   "authority": {
+    "mode": "ai-managed",
     "allow": [
       "source_change"
     ],
     "deny": [
       "destructive_rewrite"
-    ],
-    "mode": "ai-managed"
+    ]
   },
   "channels": [],
   "defaults": {
@@ -22,7 +22,8 @@
     "stacks": [
       "terminal-return-v1",
       "groups-scoped-import",
-      "cloud-group-transport"
+      "cloud-group-transport",
+      "workspace-broker-stale-socket"
     ],
     "strategy": "cherry-pick"
   },
@@ -123,6 +124,24 @@
       "state": "published",
       "target_branch": "main",
       "target_remote": "origin"
+    },
+    {
+      "id": "workspace-broker-stale-socket",
+      "branch": "pr/workspace-broker-stale-socket",
+      "base": "origin/main",
+      "target_remote": "origin",
+      "target_branch": "main",
+      "integration_branch": "main-integration",
+      "commits": [
+        "5e4f36bd7afa2840a0cae29400a6cbafaf201b9c"
+      ],
+      "state": "published",
+      "publication": {
+        "enabled": true
+      },
+      "meta": {
+        "purpose": "Reclaim a stale broker listen socket on start"
+      }
     }
   ],
   "syncwheel_tracking": "git-tracked",
