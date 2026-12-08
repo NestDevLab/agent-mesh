@@ -44,6 +44,7 @@ MATCHES_PER_SESSION = 3
 # keys are never escaped, so a record without these bytes can't move cwd
 CWD_KEY = b'"cwd"'
 EXIT_RESOURCE_LIMIT = 75
+INCOMPLETE_KEYS = ("skipped_oversized_records", "unscoped_sessions", "timed_out_sessions")
 # Codex mints v7 UUIDs, Claude v4. Don't pin the version nibble.
 SESSION_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
@@ -410,20 +411,39 @@ def discover_transcripts(agent: str, cache_path: Path | None = None, *, full: bo
     return facts, skipped
 
 
-def iter_record_lines(transcript: Path, stats: dict[str, int] | None = None) -> Iterable[bytes]:
-    """Yield raw JSONL lines, skipping any record over MAX_RECORD_BYTES without buffering it."""
+class SearchDeadline(Exception):
+    pass
+
+
+OVERSIZED = object()
+OVERSIZED_WITH_CWD = object()
+
+
+def iter_record_lines(
+    transcript: Path, stats: dict[str, int] | None = None, deadline: float | None = None
+) -> Iterable[Any]:
+    """Yield raw JSONL lines; a record over MAX_RECORD_BYTES becomes a marker and is never buffered."""
     with transcript.open("rb") as handle:
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SearchDeadline
             line = handle.readline(MAX_RECORD_BYTES + 1)
             if not line:
                 return
             if len(line) > MAX_RECORD_BYTES and not line.endswith(b"\n"):
+                has_cwd = CWD_KEY in line
+                tail = line[-len(CWD_KEY):]
                 while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise SearchDeadline
                     rest = handle.readline(1024 * 1024)
+                    has_cwd = has_cwd or CWD_KEY in tail + rest
+                    tail = rest[-len(CWD_KEY):]
                     if not rest or rest.endswith(b"\n"):
                         break
                 if stats is not None:
-                    stats["oversized_records"] = stats.get("oversized_records", 0) + 1
+                    stats["skipped_oversized_records"] = stats.get("skipped_oversized_records", 0) + 1
+                yield OVERSIZED_WITH_CWD if has_cwd else OVERSIZED
                 continue
             yield line
 
@@ -463,6 +483,8 @@ def iter_visible_transcript(
     """Return only user-visible turns; never expose reasoning, tools, context, or paths."""
     previous: dict[str, Any] | None = None
     for raw_line in iter_record_lines(transcript, stats):
+        if raw_line is OVERSIZED or raw_line is OVERSIZED_WITH_CWD:
+            continue
         record = parse_record(raw_line)
         if record is None:
             continue
@@ -471,39 +493,51 @@ def iter_visible_transcript(
             yield public
 
 
-def record_cwd(agent: str, record: dict[str, Any], cwd: str) -> str:
-    """Track cwd exactly as update_facts does, so workspace scoping sees the same value."""
+def record_cwd(agent: str, record: dict[str, Any], cwd: str) -> tuple[str, bool]:
+    """Track cwd exactly as update_facts does; the flag says this record supplied a value."""
     if agent == "codex" and record.get("type") in {"session_meta", "turn_context"}:
         payload = record.get("payload") or {}
         if isinstance(payload, dict):
-            return str(payload.get("cwd") or cwd or "")
+            return str(payload.get("cwd") or cwd or ""), bool(payload.get("cwd"))
     elif agent == "claude":
-        return str(record.get("cwd") or cwd or "")
-    return cwd
+        return str(record.get("cwd") or cwd or ""), bool(record.get("cwd"))
+    return cwd, False
 
 
 def search_transcript(
-    agent: str, session_id: str, transcript: Path, needle: str, stats: dict[str, int]
-) -> tuple[list[dict[str, Any]], str]:
-    """One pass: collect the first matches, then keep reading only records that can move cwd."""
+    agent: str, session_id: str, transcript: Path, needle: str, stats: dict[str, int],
+    deadline: float | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One pass: collect the first matches, then keep reading only records that can move cwd.
+
+    cwd is None when a skipped oversized record may have changed it after the last known value.
+    """
     matches: list[dict[str, Any]] = []
     cwd = ""
+    cwd_unknown = False
     previous: dict[str, Any] | None = None
-    for raw_line in iter_record_lines(transcript, stats):
+    for raw_line in iter_record_lines(transcript, stats, deadline):
+        if raw_line is OVERSIZED_WITH_CWD:
+            cwd_unknown = True
+            continue
+        if raw_line is OVERSIZED:
+            continue
         done = len(matches) >= MATCHES_PER_SESSION
         if done and CWD_KEY not in raw_line:
             continue
         record = parse_record(raw_line)
         if record is None:
             continue
-        cwd = record_cwd(agent, record, cwd)
+        cwd, supplied = record_cwd(agent, record, cwd)
+        if supplied:
+            cwd_unknown = False
         if done:
             continue
         for public in visible_items(agent, session_id, record, previous):
             previous = public
             if needle in str(public["text"]).casefold() and len(matches) < MATCHES_PER_SESSION:
                 matches.append(public)
-    return matches, cwd
+    return matches, None if cwd_unknown else cwd
 
 
 def transcript_page(agent: str, session_id: str, transcript: Path, cursor: int, limit: int) -> dict[str, Any]:
@@ -521,7 +555,7 @@ def transcript_page(agent: str, session_id: str, transcript: Path, cursor: int, 
 
 def search_transcripts(
     agent: str, query: str, cursor: int, limit: int, scan_limit: int,
-    deadline_seconds: float = SEARCH_DEADLINE_SECONDS,
+    deadline_seconds: float | None = None,
 ) -> dict[str, Any]:
     needle = query.casefold()
     results: list[dict[str, Any]] = []
@@ -530,17 +564,25 @@ def search_transcripts(
     position = min(cursor, len(candidates))
     start = position
     stop = min(position + scan_limit, len(candidates))
-    deadline = time.monotonic() + deadline_seconds
+    seconds = SEARCH_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    deadline = time.monotonic() + seconds
     truncated = False
     while position < stop and len(results) < limit:
-        # always finish one candidate per call, the caller rejects a cursor that doesn't advance
-        if position > start and time.monotonic() >= deadline:
-            truncated = True
-            break
         session_id, transcript = candidates[position]
+        try:
+            matches, cwd = search_transcript(agent, session_id, transcript, needle, stats, deadline)
+        except SearchDeadline:
+            truncated = True
+            if position == start:
+                # the caller rejects a cursor that doesn't advance, so give up on this one and say so
+                stats["timed_out_sessions"] = stats.get("timed_out_sessions", 0) + 1
+                position += 1
+            break
         position += 1
-        matches, cwd = search_transcript(agent, session_id, transcript, needle, stats)
         if not matches:
+            continue
+        if cwd is None:
+            stats["unscoped_sessions"] = stats.get("unscoped_sessions", 0) + 1
             continue
         results.append({
             "agent_type": agent,
@@ -558,8 +600,9 @@ def search_transcripts(
     }
     if truncated:
         report["truncated"] = "deadline"
-    if stats.get("oversized_records"):
-        report["skipped_oversized_records"] = stats["oversized_records"]
+    incomplete = {key: stats[key] for key in INCOMPLETE_KEYS if stats.get(key)}
+    if incomplete:
+        report["incomplete"] = incomplete
     return report
 
 

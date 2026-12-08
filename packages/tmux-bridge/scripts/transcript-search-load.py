@@ -81,7 +81,7 @@ def run(args: argparse.Namespace, root: Path) -> list[dict]:
             "peak_rss_mib": round(usage.ru_maxrss / 1024, 1),
             "results": len(parsed.get("results", [])),
             "late_match": any(NEEDLE in m["text"] for r in parsed.get("results", []) for m in r["matches"]),
-            "skipped_oversized_records": parsed.get("skipped_oversized_records", 0),
+            "skipped_oversized_records": parsed.get("incomplete", {}).get("skipped_oversized_records", 0),
             "stderr": stderr.decode(errors="replace").strip()[-200:],
         })
     return sorted(reports, key=lambda item: item["reader"])

@@ -186,7 +186,7 @@ class Bounds(Base):
             report = watch.search_transcripts('codex', 'needle', 0, 5, 5)
             page = watch.transcript_page('codex', IDS[0], next(self.root.glob('*.jsonl')), 0, 10)
         self.assertEqual([m['text'] for m in report['results'][0]['matches']], ['needle before', 'needle after'])
-        self.assertEqual(report['skipped_oversized_records'], 1)
+        self.assertEqual(report['incomplete'], {'skipped_oversized_records': 1})
         self.assertEqual([e['text'] for e in page['events']], ['needle before', 'needle after'])
 
     def test_oversized_line_never_buffers_whole(self):
@@ -217,19 +217,87 @@ class Bounds(Base):
         self.assertLessEqual(max(reads), 1024 * 1024)
         self.assertTrue(path.exists())
 
+    def test_oversized_record_that_may_move_cwd_fails_closed(self):
+        rows = [{'type': 'user', 'cwd': '/w/a', 'uuid': f'u{n}', 'timestamp': f'2026-09-01T10:00:0{n}Z',
+                 'message': {'role': 'user', 'content': f'needle {n}'}} for n in range(4)]
+        tail = json.dumps({'type': 'user', 'cwd': '/w/other', 'uuid': 'big',
+                           'message': {'role': 'user', 'content': 'z' * 3_000_000}}).encode() + b'\n'
+        self.write(0, rows, 4_000_000_000, raw_tail=tail)
+        with patch.object(watch, 'MAX_RECORD_BYTES', 1_000_000):
+            report = watch.search_transcripts('claude', 'needle', 0, 5, 5)
+        self.assertEqual(report['results'], [])
+        self.assertEqual(report['incomplete'], {'skipped_oversized_records': 1, 'unscoped_sessions': 1})
+
+    def test_cwd_key_split_across_drain_chunks_is_still_seen(self):
+        prefix = b'{"type": "turn_context", "payload": {"pad": "' + b'p' * (1024 * 1024 + 1_000_000 - 2 - 52) + b'", "cwd": "/w/z"}}\n'
+        self.write(0, [meta('/w/a'), msg('user_message', 'needle')], 4_000_000_000, raw_tail=prefix)
+        with patch.object(watch, 'MAX_RECORD_BYTES', 1_000_000):
+            report = watch.search_transcripts('codex', 'needle', 0, 5, 5)
+        self.assertEqual(report['results'], [])
+        self.assertEqual(report['incomplete']['unscoped_sessions'], 1)
+
+    def test_later_known_cwd_clears_an_earlier_unknown_one(self):
+        big = json.dumps(context('/w/x') | {'payload': {'cwd': '/w/x', 'pad': 'q' * 2_000_000}}).encode() + b'\n'
+        path = self.root / f'rollout-2026-09-01T10-00-00-{IDS[0]}.jsonl'
+        path.write_bytes(json.dumps(meta('/w/a')).encode() + b'\n' + big
+                         + json.dumps(context('/w/b')).encode() + b'\n'
+                         + json.dumps(msg('user_message', 'needle')).encode() + b'\n')
+        with patch.object(watch, 'MAX_RECORD_BYTES', 1_000_000):
+            report = watch.search_transcripts('codex', 'needle', 0, 5, 5)
+        self.assertEqual(report['results'][0]['cwd'], '/w/b')
+
+    def test_deadline_inside_a_later_candidate_rescans_it_next_call(self):
+        for index in range(2):
+            self.write(index, [meta(f'/w/{index}')] + [msg('user_message', f'x {n}') for n in range(50)]
+                       + [msg('user_message', f'needle {index}')], 4_000_000_000 - index)
+        clock = iter([0.0] + [0.0] * 60 + [100.0] * 10_000)
+        with patch.object(watch.time, 'monotonic', lambda: next(clock)):
+            first = watch.search_transcripts('codex', 'needle', 0, 10, 10, deadline_seconds=1)
+        self.assertEqual(first['truncated'], 'deadline')
+        self.assertEqual(first['next_cursor'], 1)
+        self.assertEqual(len(first['results']), 1)
+        self.assertNotIn('incomplete', first)
+        second = watch.search_transcripts('codex', 'needle', 1, 10, 10)
+        self.assertEqual([r['matches'][0]['text'] for r in second['results']], ['needle 1'])
+
+    def test_deadline_inside_the_first_candidate_advances_and_reports_it(self):
+        self.write(0, [meta('/w/0')] + [msg('user_message', 'needle')] * 3, 4_000_000_000)
+        self.write(1, [meta('/w/1'), msg('user_message', 'needle')], 3_000_000_000)
+        with patch.object(watch.time, 'monotonic', side_effect=[0.0, 0.0, 5.0] + [5.0] * 100):
+            report = watch.search_transcripts('codex', 'needle', 0, 10, 10, deadline_seconds=1)
+        self.assertEqual(report['next_cursor'], 1)
+        self.assertEqual(report['incomplete'], {'timed_out_sessions': 1})
+
+    def test_deadline_bounds_an_oversized_drain(self):
+        self.write(0, [meta('/w/a')], 4_000_000_000, raw_tail=b'{"a": "' + b'y' * 8_000_000 + b'"}\n')
+        ticks = iter(range(1_000_000))
+        with patch.object(watch, 'MAX_RECORD_BYTES', 1_000_000), \
+                patch.object(watch.time, 'monotonic', lambda: float(next(ticks))):
+            report = watch.search_transcripts('codex', 'needle', 0, 5, 5, deadline_seconds=4)
+        self.assertEqual(report['incomplete'], {'timed_out_sessions': 1})
+
     def test_deadline_returns_partial_page_that_resumes_to_the_same_results(self):
         for index in range(4):
             self.write(index, [meta(f'/w/{index}'), msg('user_message', f'needle {index}')], 4_000_000_000 - index)
         full = watch.search_transcripts('codex', 'needle', 0, 10, 10)
+        clock = [0.0]
+        original = watch.search_transcript
+
+        def slow(*args, **kwargs):
+            found = original(*args, **kwargs)
+            clock[0] += 10
+            return found
         cursor, collected, calls = 0, [], 0
-        while cursor is not None:
-            report = watch.search_transcripts('codex', 'needle', cursor, 10, 10, deadline_seconds=0)
-            calls += 1
-            collected += report['results']
-            if report['next_cursor'] is not None:
-                self.assertGreater(report['next_cursor'], cursor)
-                self.assertEqual(report.get('truncated'), 'deadline')
-            cursor = report['next_cursor']
+        with patch.object(watch.time, 'monotonic', lambda: clock[0]), patch.object(watch, 'search_transcript', slow):
+            while cursor is not None:
+                report = watch.search_transcripts('codex', 'needle', cursor, 10, 10, deadline_seconds=5)
+                calls += 1
+                collected += report['results']
+                self.assertNotIn('incomplete', report)
+                if report['next_cursor'] is not None:
+                    self.assertGreater(report['next_cursor'], cursor)
+                    self.assertEqual(report.get('truncated'), 'deadline')
+                cursor = report['next_cursor']
         self.assertEqual(calls, 4)
         self.assertEqual(collected, full['results'])
 
