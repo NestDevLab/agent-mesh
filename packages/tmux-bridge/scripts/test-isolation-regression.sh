@@ -65,6 +65,7 @@ python3 test/run-receipt.test.py
 python3 test/agent-waker.test.py
 python3 test/session-controller.test.py
 python3 test/owner-notify.test.py
+python3 test/agent-watch-search.test.py
 scripts/socket-isolation-test.sh
 scripts/smoke-test.sh
 scripts/agent-send-readiness-test.sh

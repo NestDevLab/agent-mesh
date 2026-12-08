@@ -677,3 +677,109 @@ test("urgent native result timeout stays a result timeout without a second send"
   assert.equal(result.result_error_code, "result_timeout");
   assert.equal(sends, 1);
 });
+
+function searchProvider(overrides, respond) {
+  let running = 0;
+  let peak = 0;
+  const calls = [];
+  const run = async (command, args) => {
+    if (!args.includes("search")) throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+    calls.push([...args]);
+    running++;
+    peak = Math.max(peak, running);
+    try { return await respond(args); } finally { running--; }
+  };
+  const instance = new ShellAgentSessionProvider({
+    agentId: "agent.ingress.codex", agentType: "codex",
+    agentSessionPath: "/bridge/agent-session.sh", agentSendPath: "/bridge/agent-send.sh",
+    workspaceRoots: { "workspace.allowed": ["/workspace"] }, run, ...overrides
+  });
+  return { instance, calls, peak: () => peak };
+}
+
+const searchHit = (cursor) => ({ agent_type: "codex", session_id: `session-${cursor}`, cwd: "/workspace/a",
+  updated_at: "2026-08-30T12:00:00Z", matches: [transcriptEvents[0]] });
+
+test("concurrent searches run one bridge scan at a time and reject past the queue", async () => {
+  const { instance, peak } = searchProvider({ maxQueuedSearches: 2 }, async () => {
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    return { code: 0, stdout: JSON.stringify({ agent_type: "codex", results: [searchHit(0)], next_cursor: null }), stderr: "" };
+  });
+  const input = { workspaceId: "workspace.allowed", query: "search-token", limit: 5 };
+  const settled = await Promise.allSettled([1, 2, 3, 4].map(() => instance.search(input)));
+  assert.equal(peak(), 1);
+  assert.deepEqual(settled.map((item) => item.status), ["fulfilled", "fulfilled", "fulfilled", "rejected"]);
+  assert.match(settled[3].reason.message, /busy/);
+  const after = await instance.search(input);
+  assert.equal(after.results.length, 1);
+});
+
+test("a failed search releases its slot for the next one", async () => {
+  let first = true;
+  const { instance } = searchProvider({}, async () => {
+    if (first) { first = false; return { code: 1, stdout: "", stderr: "timed out" }; }
+    return { code: 0, stdout: JSON.stringify({ agent_type: "codex", results: [], next_cursor: null }), stderr: "" };
+  });
+  const input = { workspaceId: "workspace.allowed", query: "search-token", limit: 5 };
+  const [failed, next] = await Promise.allSettled([instance.search(input), instance.search(input)]);
+  assert.equal(failed.status, "rejected");
+  assert.equal(next.status, "fulfilled");
+});
+
+test("search stops at its wall-clock budget with a resumable cursor", async () => {
+  const { instance, calls } = searchProvider({ searchBudgetMs: 0 }, async (args) => {
+    const cursor = Number(args[args.indexOf("--cursor") + 1]);
+    return { code: 0, stdout: JSON.stringify({ agent_type: "codex", results: [],
+      next_cursor: cursor + 1, truncated: "deadline" }), stderr: "" };
+  });
+  const page = await instance.search({ workspaceId: "workspace.allowed", query: "search-token", limit: 5 });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(page.results, []);
+  assert.ok(page.next_cursor);
+  const resumed = await instance.search({ workspaceId: "workspace.allowed", query: "search-token", limit: 5, cursor: page.next_cursor });
+  assert.equal(calls.at(-1)[calls.at(-1).indexOf("--cursor") + 1], "1");
+  assert.ok(resumed.next_cursor);
+});
+
+test("search budget bounds every bridge call's deadline and host timeout", async () => {
+  let clock = 0;
+  const seen = [];
+  const run = async (command, args, options) => {
+    seen.push({ timeoutMs: options.timeoutMs, deadline: Number(options.env.AGENT_WATCH_SEARCH_DEADLINE_SECONDS), at: clock });
+    clock += 30_000;
+    const cursor = Number(args[args.indexOf("--cursor") + 1]);
+    return { code: 0, stdout: JSON.stringify({ agent_type: "codex", results: [], next_cursor: cursor + 1 }), stderr: "" };
+  };
+  const instance = new ShellAgentSessionProvider({
+    agentId: "agent.ingress.codex", agentType: "codex",
+    agentSessionPath: "/bridge/agent-session.sh", agentSendPath: "/bridge/agent-send.sh",
+    workspaceRoots: { "workspace.allowed": ["/workspace"] }, run, now: () => clock, searchBudgetMs: 40_000
+  });
+  const page = await instance.search({ workspaceId: "workspace.allowed", query: "search-token", limit: 5 });
+  assert.equal(seen.length, 2);
+  for (const call of seen) {
+    assert.ok(call.at + call.timeoutMs <= 40_000, `call at ${call.at} may run to ${call.at + call.timeoutMs}`);
+    assert.ok(call.deadline * 1000 < call.timeoutMs);
+  }
+  assert.ok(page.next_cursor);
+});
+
+test("search reports incomplete coverage summed across bridge pages", async () => {
+  const pages = [
+    { results: [], next_cursor: 1, incomplete: { skipped_oversized_records: 1 } },
+    { results: [], next_cursor: null, incomplete: { skipped_oversized_records: 2, unscoped_sessions: 1 } }
+  ];
+  const { instance } = searchProvider({}, async () =>
+    ({ code: 0, stdout: JSON.stringify({ agent_type: "codex", ...pages.shift() }), stderr: "" }));
+  const page = await instance.search({ workspaceId: "workspace.allowed", query: "search-token", limit: 5 });
+  assert.deepEqual(page, { results: [], next_cursor: null, incomplete: { skipped_oversized_records: 3, unscoped_sessions: 1 } });
+  const clean = searchProvider({}, async () =>
+    ({ code: 0, stdout: JSON.stringify({ agent_type: "codex", results: [], next_cursor: null }), stderr: "" }));
+  assert.equal("incomplete" in await clean.instance.search({ workspaceId: "workspace.allowed", query: "q", limit: 5 }), false);
+});
+
+test("malformed incomplete metadata from the bridge is rejected", async () => {
+  const { instance } = searchProvider({}, async () => ({ code: 0, stdout: JSON.stringify({
+    agent_type: "codex", results: [], next_cursor: null, incomplete: { secret_path: 1 } }), stderr: "" }));
+  await assert.rejects(instance.search({ workspaceId: "workspace.allowed", query: "q", limit: 5 }), /malformed/);
+});

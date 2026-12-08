@@ -68,9 +68,17 @@ export interface AgentSessionSearchResult extends AgentSessionSummary {
   matches: readonly AgentTranscriptEvent[];
 }
 
+/** Data the scan could not cover; absent when the searched range was read completely. */
+export interface AgentSessionSearchIncomplete {
+  skipped_oversized_records?: number;
+  unscoped_sessions?: number;
+  timed_out_sessions?: number;
+}
+
 export interface AgentSessionSearchPage {
   results: readonly AgentSessionSearchResult[];
   next_cursor: string | null;
+  incomplete?: AgentSessionSearchIncomplete;
 }
 
 export interface AgentSessionSendInput {
@@ -218,7 +226,13 @@ interface BridgeSearchResponse {
   agent_type: string;
   results: BridgeSearchResult[];
   next_cursor: number | null;
+  incomplete?: AgentSessionSearchIncomplete;
 }
+
+const INCOMPLETE_KEYS = ["skipped_oversized_records", "unscoped_sessions", "timed_out_sessions"] as const;
+// keep this much of the budget for the bridge to start and print after its own deadline
+const SEARCH_CALL_MARGIN_MS = 5_000;
+const SEARCH_MIN_CALL_MS = 10_000;
 
 export interface ProviderDiagnostic {
   stage: string;
@@ -250,6 +264,11 @@ export interface ShellAgentSessionProviderOptions {
   meshSocket?: string;
   timeoutSeconds?: number;
   scanLimit?: number;
+  /** Wall-clock budget for one search request before it returns a partial page with a cursor. */
+  searchBudgetMs?: number;
+  now?: () => number;
+  /** Searches allowed to wait behind the running one; further requests are rejected as busy. */
+  maxQueuedSearches?: number;
   run?: ShellRun;
   /** Private bounded metadata only; never raw stdout/stderr or credentials. */
   onDiagnostic?: (event: ProviderDiagnostic) => void;
@@ -277,6 +296,11 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private readonly freshTaskSessions: boolean;
   private readonly isolatedAccessMode?: "read-only" | "workspace-write";
   private readonly scanLimit: number;
+  private readonly searchBudgetMs: number;
+  private readonly now: () => number;
+  private readonly maxQueuedSearches: number;
+  private searchTail: Promise<void> = Promise.resolve();
+  private activeSearches = 0;
   private readonly meshSocket?: string;
   private readonly fullAccessMeshSocket?: string;
   private readonly agentNativeCallPath?: string;
@@ -341,6 +365,9 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     )) throw new Error("Full-access Codex creation requires a distinct trusted host tmux socket.");
     this.fullAccessMeshSocket = options.fullAccessMeshSocket;
     this.scanLimit = options.scanLimit ?? 500;
+    this.searchBudgetMs = options.searchBudgetMs ?? 40_000;
+    this.now = options.now ?? Date.now;
+    this.maxQueuedSearches = options.maxQueuedSearches ?? 2;
     this.meshSocket = options.meshSocket;
     this.agentNativeCallPath = options.agentNativeCallPath;
     this.agentManagedInboxRoot = options.agentManagedInboxRoot;
@@ -435,17 +462,49 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async search(input: { workspaceId: string; query: string; cursor?: string; limit: number }): Promise<AgentSessionSearchPage> {
+    // each search scans whole transcripts, parallel scans multiply memory and IO
+    if (this.activeSearches > this.maxQueuedSearches) {
+      throw new Error("Agent transcript search is busy; retry shortly.");
+    }
+    this.activeSearches++;
+    const prior = this.searchTail;
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolveCurrent) => { release = resolveCurrent; });
+    this.searchTail = prior.then(() => current);
+    try {
+      await prior;
+      return await this.searchUnlocked(input);
+    } finally {
+      this.activeSearches--;
+      release();
+    }
+  }
+
+  private async searchUnlocked(input: { workspaceId: string; query: string; cursor?: string; limit: number }): Promise<AgentSessionSearchPage> {
+    const started = this.now();
     const roots = this.roots(input.workspaceId);
     let candidateCursor = decodeCursor(input.cursor);
     const results: AgentSessionSearchResult[] = [];
+    const incomplete: AgentSessionSearchIncomplete = {};
     let nextCursor: number | null = candidateCursor;
+    let calls = 0;
     while (results.length < input.limit && nextCursor !== null) {
+      const remaining = this.searchBudgetMs - (this.now() - started);
+      if (calls > 0 && remaining < SEARCH_MIN_CALL_MS) break;
+      // the bridge gets the rest of the budget as its deadline, the host timeout only adds the margin
+      const deadlineSeconds = Math.max(1, Math.floor((remaining - SEARCH_CALL_MARGIN_MS) / 1000));
+      calls++;
       const response = await this.command([
         "--agent", this.provider, "search", input.query, "--json",
         "--cursor", String(candidateCursor), "--limit", String(input.limit - results.length),
         "--scan-limit", String(this.scanLimit)
-      ]);
+      ], false, this.meshSocket, deadlineSeconds * 1000 + SEARCH_CALL_MARGIN_MS,
+      { AGENT_WATCH_SEARCH_DEADLINE_SECONDS: String(deadlineSeconds) });
       const parsed = parseBridgeSearch(response.stdout, this.provider);
+      for (const key of INCOMPLETE_KEYS) {
+        const count = parsed.incomplete?.[key];
+        if (count) incomplete[key] = (incomplete[key] ?? 0) + count;
+      }
       for (const item of parsed.results) {
         if (!roots.some((root) => isWithin(item.cwd, root))) continue;
         results.push({
@@ -464,7 +523,11 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       }
       if (nextCursor !== null) candidateCursor = nextCursor;
     }
-    return { results, next_cursor: nextCursor === null ? null : encodeCursor(nextCursor) };
+    return {
+      results,
+      next_cursor: nextCursor === null ? null : encodeCursor(nextCursor),
+      ...(Object.keys(incomplete).length > 0 ? { incomplete } : {})
+    };
   }
 
   async send(input: AgentSessionSendInput): Promise<TmuxSendResult> {
@@ -913,8 +976,9 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     };
   }
 
-  private async command(args: readonly string[], allowFailure = false, socket = this.meshSocket, timeoutMs = 45_000) {
-    const env = { ...processEnv };
+  private async command(args: readonly string[], allowFailure = false, socket = this.meshSocket, timeoutMs = 45_000,
+    extraEnv: Record<string, string> = {}) {
+    const env = { ...processEnv, ...extraEnv };
     if (socket !== undefined) env.MESH_TMUX_SOCKET = socket;
     if (args[2] === "new") env.MESH_STRICT_READY = "1";
     if (args.includes("resume")) {
@@ -1025,7 +1089,10 @@ function parseBridgeSearch(value: string, expectedAgent: string): BridgeSearchRe
     return candidate.agent_type !== expectedAgent || typeof candidate.session_id !== "string" ||
       typeof candidate.cwd !== "string" || typeof candidate.updated_at !== "string" ||
       !Array.isArray(candidate.matches) || candidate.matches.some((event) => !validTranscriptEvent(event));
-  }) || (response.next_cursor !== null && (!Number.isSafeInteger(response.next_cursor) || Number(response.next_cursor) < 0))) {
+  }) || (response.next_cursor !== null && (!Number.isSafeInteger(response.next_cursor) || Number(response.next_cursor) < 0)) ||
+  (response.incomplete !== undefined && (typeof response.incomplete !== "object" || response.incomplete === null ||
+    Object.entries(response.incomplete).some(([key, value]) =>
+      !(INCOMPLETE_KEYS as readonly string[]).includes(key) || !Number.isSafeInteger(value) || Number(value) < 0)))) {
     throw new Error("Agent transcript search bridge returned malformed metadata.");
   }
   return response as BridgeSearchResponse;

@@ -16,9 +16,11 @@ import hashlib
 import json
 import os
 import re
+import resource
 import sqlite3
 import sys
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -35,6 +37,14 @@ MAX_BODY = 4096
 MAX_REASONING = 300
 CURSOR_ANCHOR_BYTES = 256
 DISCOVERY_BOOTSTRAP_BYTES = 262144
+MAX_RECORD_BYTES = int(os.environ.get("AGENT_WATCH_MAX_RECORD_BYTES", 32 * 1024 * 1024))
+SEARCH_DEADLINE_SECONDS = float(os.environ.get("AGENT_WATCH_SEARCH_DEADLINE_SECONDS", 30))
+READ_MEMORY_LIMIT_BYTES = int(os.environ.get("AGENT_WATCH_READ_MEMORY_BYTES", 1024 * 1024 * 1024))
+MATCHES_PER_SESSION = 3
+# keys are never escaped, so a record without these bytes can't move cwd
+CWD_KEY = b'"cwd"'
+EXIT_RESOURCE_LIMIT = 75
+INCOMPLETE_KEYS = ("skipped_oversized_records", "unscoped_sessions", "timed_out_sessions")
 # Codex mints v7 UUIDs, Claude v4. Don't pin the version nibble.
 SESSION_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
@@ -401,78 +411,215 @@ def discover_transcripts(agent: str, cache_path: Path | None = None, *, full: bo
     return facts, skipped
 
 
-def visible_transcript(agent: str, session_id: str, transcript: Path) -> list[dict[str, Any]]:
+class SearchDeadline(Exception):
+    pass
+
+
+OVERSIZED = object()
+OVERSIZED_WITH_CWD = object()
+
+
+def iter_record_lines(
+    transcript: Path, stats: dict[str, int] | None = None, deadline: float | None = None
+) -> Iterable[Any]:
+    """Yield raw JSONL lines; a record over MAX_RECORD_BYTES becomes a marker and is never buffered."""
+    with transcript.open("rb") as handle:
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SearchDeadline
+            line = handle.readline(MAX_RECORD_BYTES + 1)
+            if not line:
+                return
+            if len(line) > MAX_RECORD_BYTES and not line.endswith(b"\n"):
+                has_cwd = CWD_KEY in line
+                tail = line[-len(CWD_KEY):]
+                while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise SearchDeadline
+                    rest = handle.readline(1024 * 1024)
+                    has_cwd = has_cwd or CWD_KEY in tail + rest
+                    tail = rest[-len(CWD_KEY):]
+                    if not rest or rest.endswith(b"\n"):
+                        break
+                if stats is not None:
+                    stats["skipped_oversized_records"] = stats.get("skipped_oversized_records", 0) + 1
+                yield OVERSIZED_WITH_CWD if has_cwd else OVERSIZED
+                continue
+            yield line
+
+
+def parse_record(raw_line: bytes) -> dict[str, Any] | None:
+    try:
+        record = json.loads(raw_line.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def visible_items(
+    agent: str, session_id: str, record: dict[str, Any], previous: dict[str, Any] | None
+) -> Iterable[dict[str, Any]]:
+    for item in events_for(agent, record, session_id):
+        if item.get("kind") not in {"human_message", "agent_message"}:
+            continue
+        role = "user" if item["kind"] == "human_message" else "assistant"
+        public = {
+            "event_id": item["source_event_id"],
+            "role": role,
+            "timestamp": item.get("timestamp"),
+            "text": item.get("body", ""),
+        }
+        # Codex can persist equivalent event_msg and response_item records.
+        # Suppress only adjacent exact duplicates so distinct repeated turns survive.
+        if previous is not None and all(previous.get(key) == public.get(key) for key in ("role", "timestamp", "text")):
+            continue
+        previous = public
+        yield public
+
+
+def iter_visible_transcript(
+    agent: str, session_id: str, transcript: Path, stats: dict[str, int] | None = None
+) -> Iterable[dict[str, Any]]:
     """Return only user-visible turns; never expose reasoning, tools, context, or paths."""
-    items: list[dict[str, Any]] = []
-    for raw_line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            record = json.loads(raw_line)
-        except (TypeError, ValueError):
+    previous: dict[str, Any] | None = None
+    for raw_line in iter_record_lines(transcript, stats):
+        if raw_line is OVERSIZED or raw_line is OVERSIZED_WITH_CWD:
             continue
-        if not isinstance(record, dict):
+        record = parse_record(raw_line)
+        if record is None:
             continue
-        for item in events_for(agent, record, session_id):
-            if item.get("kind") not in {"human_message", "agent_message"}:
-                continue
-            role = "user" if item["kind"] == "human_message" else "assistant"
-            public = {
-                "event_id": item["source_event_id"],
-                "role": role,
-                "timestamp": item.get("timestamp"),
-                "text": item.get("body", ""),
-            }
-            # Codex can persist equivalent event_msg and response_item records.
-            # Suppress only adjacent exact duplicates so distinct repeated turns survive.
-            if items and all(items[-1].get(key) == public.get(key) for key in ("role", "timestamp", "text")):
-                continue
-            items.append(public)
-    return items
+        for public in visible_items(agent, session_id, record, previous):
+            previous = public
+            yield public
+
+
+def record_cwd(agent: str, record: dict[str, Any], cwd: str) -> tuple[str, bool]:
+    """Track cwd exactly as update_facts does; the flag says this record supplied a value."""
+    if agent == "codex" and record.get("type") in {"session_meta", "turn_context"}:
+        payload = record.get("payload") or {}
+        if isinstance(payload, dict):
+            return str(payload.get("cwd") or cwd or ""), bool(payload.get("cwd"))
+    elif agent == "claude":
+        return str(record.get("cwd") or cwd or ""), bool(record.get("cwd"))
+    return cwd, False
+
+
+def search_transcript(
+    agent: str, session_id: str, transcript: Path, needle: str, stats: dict[str, int],
+    deadline: float | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One pass: collect the first matches, then keep reading only records that can move cwd.
+
+    cwd is None when a skipped oversized record may have changed it after the last known value.
+    """
+    matches: list[dict[str, Any]] = []
+    cwd = ""
+    cwd_unknown = False
+    previous: dict[str, Any] | None = None
+    for raw_line in iter_record_lines(transcript, stats, deadline):
+        if raw_line is OVERSIZED_WITH_CWD:
+            cwd_unknown = True
+            continue
+        if raw_line is OVERSIZED:
+            continue
+        done = len(matches) >= MATCHES_PER_SESSION
+        if done and CWD_KEY not in raw_line:
+            continue
+        record = parse_record(raw_line)
+        if record is None:
+            continue
+        cwd, supplied = record_cwd(agent, record, cwd)
+        if supplied:
+            cwd_unknown = False
+        if done:
+            continue
+        for public in visible_items(agent, session_id, record, previous):
+            previous = public
+            if needle in str(public["text"]).casefold() and len(matches) < MATCHES_PER_SESSION:
+                matches.append(public)
+    return matches, None if cwd_unknown else cwd
 
 
 def transcript_page(agent: str, session_id: str, transcript: Path, cursor: int, limit: int) -> dict[str, Any]:
-    items = visible_transcript(agent, session_id, transcript)
-    page = items[cursor : cursor + limit]
+    events = iter_visible_transcript(agent, session_id, transcript)
+    window = list(islice(events, cursor, cursor + limit + 1))
+    page = window[:limit]
     next_cursor = cursor + len(page)
     return {
         "agent_type": agent,
         "session_id": session_id,
         "events": page,
-        "next_cursor": next_cursor if next_cursor < len(items) else None,
+        "next_cursor": next_cursor if len(window) > limit else None,
     }
 
 
-def search_transcripts(agent: str, query: str, cursor: int, limit: int, scan_limit: int) -> dict[str, Any]:
+def search_transcripts(
+    agent: str, query: str, cursor: int, limit: int, scan_limit: int,
+    deadline_seconds: float | None = None,
+) -> dict[str, Any]:
     needle = query.casefold()
     results: list[dict[str, Any]] = []
+    stats: dict[str, int] = {}
     candidates = transcript_candidates(agent)
     position = min(cursor, len(candidates))
+    start = position
     stop = min(position + scan_limit, len(candidates))
+    seconds = SEARCH_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    deadline = time.monotonic() + seconds
+    truncated = False
     while position < stop and len(results) < limit:
         session_id, transcript = candidates[position]
+        try:
+            matches, cwd = search_transcript(agent, session_id, transcript, needle, stats, deadline)
+        except SearchDeadline:
+            truncated = True
+            if position == start:
+                # the caller rejects a cursor that doesn't advance, so give up on this one and say so
+                stats["timed_out_sessions"] = stats.get("timed_out_sessions", 0) + 1
+                position += 1
+            break
         position += 1
-        item = transcript_facts(agent, session_id, transcript)
-        matches = []
-        for event_item in visible_transcript(agent, str(item["runtime_uuid"]), transcript):
-            if needle in str(event_item["text"]).casefold():
-                matches.append(event_item)
-                if len(matches) >= 3:
-                    break
         if not matches:
+            continue
+        if cwd is None:
+            stats["unscoped_sessions"] = stats.get("unscoped_sessions", 0) + 1
             continue
         results.append({
             "agent_type": agent,
-            "session_id": item["runtime_uuid"],
-            "cwd": item["cwd"],
+            "session_id": session_id,
+            "cwd": cwd,
             "updated_at": datetime.datetime.fromtimestamp(
                 transcript.stat().st_mtime, datetime.timezone.utc
             ).isoformat().replace("+00:00", "Z"),
             "matches": matches,
         })
-    return {
+    report: dict[str, Any] = {
         "agent_type": agent,
         "results": results,
         "next_cursor": position if position < len(candidates) else None,
     }
+    if truncated:
+        report["truncated"] = "deadline"
+    incomplete = {key: stats[key] for key in INCOMPLETE_KEYS if stats.get(key)}
+    if incomplete:
+        report["incomplete"] = incomplete
+    return report
+
+
+def limit_read_memory() -> None:
+    """Fail a read-only scan with MemoryError before it can pressure the host or its service cgroup."""
+    if READ_MEMORY_LIMIT_BYTES > 0:
+        try:
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            cap = READ_MEMORY_LIMIT_BYTES if hard == resource.RLIM_INFINITY else min(READ_MEMORY_LIMIT_BYTES, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
+        except (ValueError, OSError):
+            pass
+    try:
+        # make this reader the OOM killer's first pick, not the gateway
+        Path("/proc/self/oom_score_adj").write_text("1000", encoding="ascii")
+    except OSError:
+        pass
 
 
 def valid_session_id(value: str) -> bool:
@@ -845,10 +992,11 @@ def events_for(
 ) -> Iterable[dict[str, Any]]:
     rendered = codex_events(record, session_id) if agent == "codex" else claude_events(record, session_id, inbox)
     source_record_id = record.get("uuid")
-    if not isinstance(source_record_id, str) or not source_record_id:
-        canonical = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        source_record_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     for index, item in enumerate(rendered):
+        if not isinstance(source_record_id, str) or not source_record_id:
+            # hashing multi-MB records is slow, only do it for records that yield an event
+            canonical = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            source_record_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         yield {**item, "source_event_id": f"{source_record_id}:{index}"}
 
 
@@ -991,7 +1139,12 @@ def main() -> int:
         query = args.search.strip()
         if not query or len(query) > 512:
             parser.error("--search must contain from 1 to 512 characters")
-        matches = search_transcripts(args.agent, query, args.cursor, args.limit, args.scan_limit)
+        limit_read_memory()
+        try:
+            matches = search_transcripts(args.agent, query, args.cursor, args.limit, args.scan_limit)
+        except MemoryError:
+            print("ERROR: transcript search exceeded its memory limit", file=sys.stderr)
+            return EXIT_RESOURCE_LIMIT
         print(json.dumps(matches, ensure_ascii=False, sort_keys=True) if args.format == "jsonl" else json.dumps(matches, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
@@ -1010,7 +1163,12 @@ def main() -> int:
         return 0
 
     if args.transcript:
-        page = transcript_page(args.agent, args.session_id, transcript, args.cursor, args.limit)
+        limit_read_memory()
+        try:
+            page = transcript_page(args.agent, args.session_id, transcript, args.cursor, args.limit)
+        except MemoryError:
+            print("ERROR: transcript read exceeded its memory limit", file=sys.stderr)
+            return EXIT_RESOURCE_LIMIT
         print(json.dumps(page, ensure_ascii=False, sort_keys=True) if args.format == "jsonl" else json.dumps(page, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
 
