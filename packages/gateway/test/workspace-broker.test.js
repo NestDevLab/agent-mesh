@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, symlink, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, readdir, readFile, writeFile, lstat } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import "./ts-extension-resolver.mjs";
@@ -116,4 +117,37 @@ for (const legacy of [false, true]) test(`broker refuses an existing ${legacy ? 
   const task = { schema: "agent-mesh.mcp-task.v1", task_id: "existing-task", principal_id: cfg.principalId, target_agent_id: cfg.agentId, workspace_id: cfg.workspaceId, workspace_path: destination, access_mode: cfg.accessMode, worker_id: cfg.id };
   await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), /workspace_worker_unavailable/);
   assert.equal(await readFile(socket, "utf8"), "retained endpoint");
+});
+
+async function staleSocket(path) {
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(path)}, () => process.send("up"))`], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  await new Promise((ok, fail) => { child.once("message", ok); child.once("exit", fail); });
+  const exited = new Promise((ok) => child.once("exit", ok)); child.kill("SIGKILL"); await exited;
+}
+function ping(socketPath) {
+  return new Promise((ok, fail) => { const req = request({ socketPath, path: "/", method: "GET" }, (res) => { res.resume(); ok(res.statusCode); }); req.once("error", fail); req.end(); });
+}
+
+test("broker reclaims a listen socket left behind by an unclean exit", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  assert.equal((await lstat(cfg.socketPath)).isSocket(), true);
+  const broker = await startWorkspaceBroker(cfg); t.after(() => broker.close());
+  assert.equal(await ping(cfg.socketPath), 404);
+  assert.equal((await lstat(cfg.socketPath)).mode & 0o777, 0o600);
+});
+
+test("broker refuses a listen socket that a live broker still serves", async t => {
+  const { cfg } = await fixture(t);
+  const first = await startWorkspaceBroker(cfg); t.after(() => first.close());
+  await assert.rejects(startWorkspaceBroker(cfg), /already listening/);
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+test("broker never removes a non-socket file at its listen path", async t => {
+  const { cfg } = await fixture(t);
+  await writeFile(cfg.socketPath, "not a socket", { mode: 0o600 });
+  await assert.rejects(startWorkspaceBroker(cfg), /does not own/);
+  assert.equal(await readFile(cfg.socketPath, "utf8"), "not a socket");
 });

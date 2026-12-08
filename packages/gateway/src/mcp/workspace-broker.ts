@@ -1,4 +1,5 @@
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { mkdir, readFile, readdir, lstat, cp, chmod, unlink } from "node:fs/promises";
 import { statSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -28,6 +29,20 @@ async function assertTemplate(path: string): Promise<void> {
     if (info.isSymbolicLink() || (!info.isDirectory() && !info.isFile())) throw new Error("Provider home template must contain only regular files and directories.");
     if (info.isDirectory()) await assertTemplate(file);
   }
+}
+// An unclean exit (SIGKILL, OOM, host reset) leaves the listen path behind. ECONNREFUSED proves
+// nothing listens there; a live listener or a file we do not own still fails closed.
+async function claimListenPath(path: string): Promise<void> {
+  let info;
+  try { info = await lstat(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  if (!info.isSocket() || info.uid !== process.getuid?.()) throw new Error("Broker socket path is occupied by a file the broker does not own.");
+  const live = await new Promise<boolean>((ok, fail) => {
+    const probe = connect(path);
+    probe.once("connect", () => { probe.destroy(); ok(true); });
+    probe.once("error", (error: NodeJS.ErrnoException) => { if (error.code === "ECONNREFUSED") ok(false); else fail(error); });
+  });
+  if (live) throw new Error("Another workspace broker is already listening on this socket.");
+  await unlink(path);
 }
 function privateDirectory(path: string) {
   canonicalDirectory(path);
@@ -119,6 +134,7 @@ export async function startWorkspaceBroker(config: WorkspaceBrokerConfig) {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await result));
     } catch { res.writeHead(400).end(); }
   });
+  await claimListenPath(config.socketPath);
   await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(config.socketPath, ok); });
   await chmod(config.socketPath, 0o600);
   const close = async () => {
