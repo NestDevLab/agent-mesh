@@ -250,6 +250,10 @@ export interface ShellAgentSessionProviderOptions {
   meshSocket?: string;
   timeoutSeconds?: number;
   scanLimit?: number;
+  /** Wall-clock budget for one search request before it returns a partial page with a cursor. */
+  searchBudgetMs?: number;
+  /** Searches allowed to wait behind the running one; further requests are rejected as busy. */
+  maxQueuedSearches?: number;
   run?: ShellRun;
   /** Private bounded metadata only; never raw stdout/stderr or credentials. */
   onDiagnostic?: (event: ProviderDiagnostic) => void;
@@ -277,6 +281,10 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private readonly freshTaskSessions: boolean;
   private readonly isolatedAccessMode?: "read-only" | "workspace-write";
   private readonly scanLimit: number;
+  private readonly searchBudgetMs: number;
+  private readonly maxQueuedSearches: number;
+  private searchTail: Promise<void> = Promise.resolve();
+  private activeSearches = 0;
   private readonly meshSocket?: string;
   private readonly fullAccessMeshSocket?: string;
   private readonly agentNativeCallPath?: string;
@@ -341,6 +349,8 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     )) throw new Error("Full-access Codex creation requires a distinct trusted host tmux socket.");
     this.fullAccessMeshSocket = options.fullAccessMeshSocket;
     this.scanLimit = options.scanLimit ?? 500;
+    this.searchBudgetMs = options.searchBudgetMs ?? 40_000;
+    this.maxQueuedSearches = options.maxQueuedSearches ?? 2;
     this.meshSocket = options.meshSocket;
     this.agentNativeCallPath = options.agentNativeCallPath;
     this.agentManagedInboxRoot = options.agentManagedInboxRoot;
@@ -435,6 +445,26 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async search(input: { workspaceId: string; query: string; cursor?: string; limit: number }): Promise<AgentSessionSearchPage> {
+    // each search scans whole transcripts, parallel scans multiply memory and IO
+    if (this.activeSearches > this.maxQueuedSearches) {
+      throw new Error("Agent transcript search is busy; retry shortly.");
+    }
+    this.activeSearches++;
+    const prior = this.searchTail;
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolveCurrent) => { release = resolveCurrent; });
+    this.searchTail = prior.then(() => current);
+    try {
+      await prior;
+      return await this.searchUnlocked(input);
+    } finally {
+      this.activeSearches--;
+      release();
+    }
+  }
+
+  private async searchUnlocked(input: { workspaceId: string; query: string; cursor?: string; limit: number }): Promise<AgentSessionSearchPage> {
+    const started = Date.now();
     const roots = this.roots(input.workspaceId);
     let candidateCursor = decodeCursor(input.cursor);
     const results: AgentSessionSearchResult[] = [];
@@ -463,6 +493,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
         throw new Error("Agent transcript search bridge returned a non-advancing cursor.");
       }
       if (nextCursor !== null) candidateCursor = nextCursor;
+      if (Date.now() - started >= this.searchBudgetMs) break;
     }
     return { results, next_cursor: nextCursor === null ? null : encodeCursor(nextCursor) };
   }

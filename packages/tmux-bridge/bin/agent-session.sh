@@ -902,9 +902,16 @@ case "$cmd" in
         done
         WATCH_ARGS=(--agent "$AGENT_NAME" "$SESSION_ID" --transcript --cursor "$TRANSCRIPT_CURSOR" --limit "$TRANSCRIPT_LIMIT")
         [[ "$TRANSCRIPT_JSON" == "true" ]] && WATCH_ARGS+=(--format jsonl)
-        python3 "$SCRIPT_DIR/agent-watch.py" "${WATCH_ARGS[@]}" || {
-            code=$?; [[ "$code" -eq 1 ]] && exit 3; exit "$code"
-        }
+        # host timeout only signals this shell, forward it or the reader keeps running
+        python3 "$SCRIPT_DIR/agent-watch.py" "${WATCH_ARGS[@]}" &
+        WATCH_PID=$!
+        trap 'kill -TERM "$WATCH_PID" 2>/dev/null' TERM INT
+        code=0
+        wait "$WATCH_PID" || code=$?
+        while kill -0 "$WATCH_PID" 2>/dev/null; do wait "$WATCH_PID" || code=$?; done
+        trap - TERM INT
+        [[ "$code" -eq 1 ]] && exit 3
+        exit "$code"
         ;;
 
     search)
@@ -936,7 +943,7 @@ case "$cmd" in
         done
         WATCH_ARGS=(--agent "$AGENT_NAME" --search "$SEARCH_QUERY" --cursor "$SEARCH_CURSOR" --limit "$SEARCH_LIMIT" --scan-limit "$SEARCH_SCAN_LIMIT")
         [[ "$SEARCH_JSON" == "true" ]] && WATCH_ARGS+=(--format jsonl)
-        python3 "$SCRIPT_DIR/agent-watch.py" "${WATCH_ARGS[@]}"
+        exec python3 "$SCRIPT_DIR/agent-watch.py" "${WATCH_ARGS[@]}"
         ;;
 
     writer-status)
