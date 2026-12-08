@@ -239,11 +239,8 @@ class GroupStore:
         # Only the root ancestor conveys inherited coverage.
         if db is None:
             return [], current
-        rows = db.execute("SELECT group_id FROM members WHERE session_id = ? ORDER BY group_id",
-                          (session,)).fetchall()
-        if not rows and current != session:
-            rows = db.execute("SELECT group_id FROM members WHERE session_id = ? ORDER BY group_id",
-                              (current,)).fetchall()
+        rows = db.execute("SELECT DISTINCT group_id FROM members WHERE session_id IN (?, ?) ORDER BY group_id",
+                          (session, current)).fetchall()
         return [row["group_id"] for row in rows], current
 
     @staticmethod

@@ -139,6 +139,9 @@ remove memberships, rewrite graph links or update ledger items. Missing items ar
 skipped; source query failures are errors, never evidence that an item is open.
 Reconciliation adds a newly linked practice without removing previous memberships.
 It fetches metadata only for item references not represented by current groups.
+Codex coverage combines direct memberships with the root's current memberships;
+a direct practice assignment never hides inherited coverage, including groups
+joined by the root later. This does not grant conversation access or copy rosters.
 
 `ensure` reports the strategy and target groups. `reconcile` processes roots
 before children and reports strategy counts, `uncovered_before`,

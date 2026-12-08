@@ -160,6 +160,24 @@ class MeshGroupsTest(unittest.TestCase):
         self.assertEqual(responses, [])
         self.assertEqual(self.store.ensure_membership(self.admin, session, sessions, links, items, apply=True)["strategy"], "practice")
 
+    def test_child_practice_preserves_current_and_future_root_coverage(self):
+        root, child = "codex:root", "codex:child"
+        sessions = {root: {}, child: {"parent": root}}
+        inherited = self.assignment(root, sessions=sessions)["groups"]
+        ref = "tracker:CHILD-42"
+        links = [{"session": child, "ref": ref, "role": "owns", "until": None}]
+        items = {ref: {"title": "Child work", "status": "open"}}
+        result = self.assignment(child, sessions=sessions, links=links, items=items)
+        self.assertTrue(set(inherited).issubset(result["groups"]))
+        practice = self.store.list_groups(self.admin, ledger_ref=ref)[0]
+        self.assertIn(practice["group_id"], result["groups"])
+        later = self.store.create_group(self.admin, "Later root group")["group_id"]
+        self.store.add_member(self.admin, later, root)
+        again = self.assignment(child, sessions=sessions, links=links, items=items)
+        self.assertFalse(again["changed"])
+        self.assertEqual(set(again["groups"]), set(inherited + [practice["group_id"], later]))
+        self.assertNotIn(child, [member["session_id"] for member in self.store.get_group(self.admin, later)["members"]])
+
     def test_mandatory_practice_reuses_linked_group_and_preserves_lead(self):
         lead = self.store.create_group(self.admin, "Lead")["group_id"]
         other = self.store.create_group(self.admin, "Other")["group_id"]
