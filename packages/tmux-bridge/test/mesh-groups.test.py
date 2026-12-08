@@ -62,8 +62,10 @@ class MeshGroupsTest(unittest.TestCase):
         self.assertEqual(sessions[root]["domains"], ["release"])
         result = self.store.reconcile_membership(self.admin, sessions, links, items, apply=True)
         self.assertEqual(result["counts"], {"practice": 1, "covered": 1})
-        # Existing coverage must not depend on an available ledger adapter.
-        responses[:] = [graph, {"sessions": [{"sessionId": root}, {"sessionId": child}]}]
+        # Covered item metadata is not queried again; unknown schemes still
+        # need classification before deciding whether there is a new item.
+        responses[:] = [graph, {"sessions": [{"sessionId": root}, {"sessionId": child}]},
+                        {"adapters": [{"scheme": "tracker"}]}]
         with patch.object(cli.subprocess, "run", side_effect=run), patch.dict(os.environ, {"CODEX_STATE_DB": str(native)}):
             _, _, items = cli.assignment_inputs(store=self.store)
         self.assertEqual(items, {})
@@ -110,6 +112,53 @@ class MeshGroupsTest(unittest.TestCase):
         self.assertEqual(group["role_key"], ref.lower())
         self.assertEqual(group["ledger_links"], [{"ref": ref, "lead": True}])
         self.assertEqual(self.assignment(links=links)["strategy"], "covered")
+
+    def test_late_practice_assignment_preserves_existing_memberships(self):
+        ref = "tracker:ITEM-42"
+        for fallback in ("triage", "area", "manual"):
+            with self.subTest(fallback=fallback):
+                session = "codex:" + fallback
+                sessions = {session: {"domains": ["release"]}}
+                if fallback == "triage":
+                    initial = self.assignment(session, sessions=sessions)["groups"]
+                else:
+                    group = self.store.create_group(self.admin, fallback)["group_id"]
+                    if fallback == "area":
+                        self.store.link_ledger(self.admin, group, "area:release", lead=True)
+                        initial = self.assignment(session, sessions=sessions)["groups"]
+                    else:
+                        self.store.add_member(self.admin, group, session)
+                        initial = [group]
+                links = [{"session": session, "ref": ref, "role": "works-on", "until": None}]
+                items = {ref: {"title": "Release", "status": "active"}}
+                preview = self.assignment(session, sessions=sessions, links=links, items=items, apply=False)
+                self.assertEqual(preview["strategy"], "practice")
+                self.assertEqual(self.assignment(session, sessions=sessions)["groups"], initial)
+                applied = self.assignment(session, sessions=sessions, links=links, items=items)
+                self.assertEqual(applied["strategy"], "practice")
+                self.assertTrue(set(initial).issubset(applied["groups"]))
+                practice = self.store.list_groups(self.admin, ledger_ref=ref)[0]
+                self.assertIn(session, [member["session_id"] for member in practice["members"]])
+                self.assertFalse(self.assignment(session, sessions=sessions, links=links, items=items)["changed"])
+
+    def test_cli_loads_late_practice_metadata_for_triage_covered_session(self):
+        spec = importlib.util.spec_from_file_location("groups_cli_late_test", BIN / "mesh-groups.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        session, ref = "codex:root", "tracker:ITEM-42"
+        self.assignment(session)
+        graph = {"nodes": [], "links": [{"session": session, "ref": ref, "role": "owns", "until": None}]}
+        responses = [graph, {"sessions": [{"sessionId": session}]},
+                     {"adapters": [{"scheme": "tracker"}]},
+                     {"items": [{"ref": ref, "title": "Release", "status": "open"}], "errors": []}]
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, json.dumps(responses.pop(0)), "")
+        with patch.object(cli.subprocess, "run", side_effect=run), \
+             patch.dict(os.environ, {"CODEX_STATE_DB": str(Path(self.tmp.name) / "absent.sqlite")}):
+            sessions, links, items = cli.assignment_inputs(store=self.store)
+        self.assertIn(ref, items)
+        self.assertEqual(responses, [])
+        self.assertEqual(self.store.ensure_membership(self.admin, session, sessions, links, items, apply=True)["strategy"], "practice")
 
     def test_mandatory_practice_reuses_linked_group_and_preserves_lead(self):
         lead = self.store.create_group(self.admin, "Lead")["group_id"]

@@ -123,7 +123,9 @@ agent-mesh group reconcile --apply --json
 Both commands preview by default without initializing or changing the store.
 Assignment stops at the first applicable strategy:
 
-1. **Covered**: retain any existing membership, or a Codex child's root membership.
+1. **Covered**: retain existing membership, or a Codex child's root membership,
+   when it already represents every known open work-item link. New item links
+   are evaluated even when a session already has triage, area or manual coverage.
 2. **Practice**: for every open `owns` or `works-on` link to a non-closed ledger
    item, use a group linked to that exact ref (prefer its lead). Otherwise reuse
    the lowercased ref as role key or create `📌 <item id>: <item title>`, truncating
@@ -135,6 +137,8 @@ Assignment stops at the first applicable strategy:
 Assignments are serialized and idempotent. They never transfer an existing lead,
 remove memberships, rewrite graph links or update ledger items. Missing items are
 skipped; source query failures are errors, never evidence that an item is open.
+Reconciliation adds a newly linked practice without removing previous memberships.
+It fetches metadata only for item references not represented by current groups.
 
 `ensure` reports the strategy and target groups. `reconcile` processes roots
 before children and reports strategy counts, `uncovered_before`,
