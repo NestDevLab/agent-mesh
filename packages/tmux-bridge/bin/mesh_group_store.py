@@ -239,11 +239,8 @@ class GroupStore:
         # Only the root ancestor conveys inherited coverage.
         if db is None:
             return [], current
-        rows = db.execute("SELECT group_id FROM members WHERE session_id = ? ORDER BY group_id",
-                          (session,)).fetchall()
-        if not rows and current != session:
-            rows = db.execute("SELECT group_id FROM members WHERE session_id = ? ORDER BY group_id",
-                              (current,)).fetchall()
+        rows = db.execute("SELECT DISTINCT group_id FROM members WHERE session_id IN (?, ?) ORDER BY group_id",
+                          (session, current)).fetchall()
         return [row["group_id"] for row in rows], current
 
     @staticmethod
@@ -253,15 +250,24 @@ class GroupStore:
             raise ValueError("session is not registered in the catalog")
         groups, root = GroupStore._membership(db, session, sessions)
         result = {"session_id": session, "strategy": "covered", "groups": groups, "changed": False}
-        if groups:
+        # Fallback coverage can predate an explicit work-item assignment. Only
+        # references already represented by current groups are satisfied.
+        covered_refs = {row[0] for group_id in groups for row in db.execute(
+            "SELECT ref FROM ledger_links WHERE group_id = ?", (group_id,))}
+        pending_refs = sorted({link["ref"] for link in links if link.get("session") == session
+                               and link.get("until") is None and link.get("role") in {"owns", "works-on"}
+                               and link["ref"] not in covered_refs
+                               and link["ref"] in items
+                               and items.get(link["ref"], {}).get("status") not in
+                               {"done", "cancelled", "deleted", "closed", "dropped", "filed"}})
+        if groups and not pending_refs:
             if root != session:
                 result["root_session_id"] = root
             return result
         if sessions[session].get("archived") is True:
             return {**result, "strategy": "archived"}
         targets = []
-        for ref in sorted({link["ref"] for link in links if link.get("session") == session
-                           and link.get("until") is None and link.get("role") in {"owns", "works-on"}}):
+        for ref in pending_refs:
             item = items.get(ref)
             if not item or item.get("status") in {"done", "cancelled", "deleted", "closed", "dropped", "filed"}:
                 continue
@@ -306,7 +312,7 @@ class GroupStore:
         targets = sorted(set(targets))
         for group_id in targets:
             db.execute("INSERT OR IGNORE INTO members VALUES (?, ?, ?)", (group_id, session, _now()))
-        return {**result, "strategy": strategy, "groups": targets, "changed": True,
+        return {**result, "strategy": strategy, "groups": GroupStore._membership(db, session, sessions)[0], "changed": True,
                 "target_groups": [dict(db.execute("SELECT group_id, name, role_key FROM groups WHERE group_id = ?",
                                                   (key,)).fetchone()) for key in targets]}
 
