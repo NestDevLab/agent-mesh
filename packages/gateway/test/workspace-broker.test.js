@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, mkdir, rm, symlink, readdir, readFile, writeFile, lstat } from "node:fs/promises";
 import { request } from "node:http";
+import { Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import "./ts-extension-resolver.mjs";
@@ -166,6 +168,52 @@ test("a closed broker releases its start lock", async t => {
   await (await startWorkspaceBroker(cfg)).close();
   const again = await startWorkspaceBroker(cfg); t.after(() => again.close());
   assert.equal(await ping(cfg.socketPath), 404);
+});
+
+function startLockPath(socketPath) {
+  const key = createHash("sha256").update(socketPath).digest("hex");
+  return `\0agent-mesh-workspace-broker:${key}`;
+}
+
+test("broker closes while a lock client leaves its connection open", { timeout: 10_000 }, async t => {
+  const { cfg } = await fixture(t);
+  const broker = await startWorkspaceBroker(cfg);
+  const client = new Socket({ allowHalfOpen: true });
+  let closed;
+  t.after(async () => {
+    client.destroy();
+    await (closed ?? broker.close());
+  });
+  const signal = AbortSignal.timeout(5000);
+  const connected = once(client, "connect", { signal });
+  const ended = once(client, "end", { signal });
+  client.connect(startLockPath(cfg.socketPath));
+  await Promise.all([
+    connected.then(() => (closed = broker.close())),
+    ended,
+  ]);
+  assert.equal(client.writable, true);
+});
+
+test("failed broker startup closes a connection accepted by the start lock", { timeout: 10_000 }, async t => {
+  const { cfg } = await fixture(t);
+  await writeFile(cfg.socketPath, "occupied", { mode: 0o600 });
+  const lockPath = startLockPath(cfg.socketPath);
+  const client = new Socket({ allowHalfOpen: true });
+  t.after(() => client.destroy());
+  const listen = Server.prototype.listen;
+  t.mock.method(Server.prototype, "listen", function (path, ...args) {
+    if (path !== lockPath) return listen.call(this, path, ...args);
+    // Let startup reach its failure path only after the lock accepts the client.
+    const [onListening] = args;
+    this.once("connection", () => onListening.call(this));
+    return listen.call(this, path, () => client.connect(path));
+  });
+  await Promise.all([
+    assert.rejects(startWorkspaceBroker(cfg), /does not own/),
+    once(client, "end", { signal: AbortSignal.timeout(5000) }),
+  ]);
+  assert.equal(client.writable, true);
 });
 
 test("a socket replaced by a live listener during inspection is not removed", async t => {

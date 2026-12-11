@@ -34,7 +34,8 @@ async function assertTemplate(path: string): Promise<void> {
 // crashed broker never leaves this lock behind, and two starters cannot claim the same path.
 async function acquireStartLock(socketPath: string): Promise<Server> {
   const key = createHash("sha256").update(resolve(realpathSync(dirname(socketPath)), socketPath.split("/").pop()!)).digest("hex");
-  const lock = createNetServer();
+  // The listener only owns the address. Accepted sockets must not delay closing it.
+  const lock = createNetServer((socket) => socket.destroy());
   await new Promise<void>((ok, fail) => {
     lock.once("error", (error: NodeJS.ErrnoException) => fail(error.code === "EADDRINUSE" ? new Error("Another workspace broker is already starting or running on this socket.") : error));
     lock.listen(`\0agent-mesh-workspace-broker:${key}`, ok);
