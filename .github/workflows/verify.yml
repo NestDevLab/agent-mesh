@@ -33,3 +33,24 @@ jobs:
         run: npm ci
       - name: Verify
         run: npm run verify
+
+  workspace-broker-min-node:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20.8.0"
+          cache: npm
+      - name: Install isolation test dependencies
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap tmux
+      - name: Verify isolation support
+        run: bwrap --unshare-all --die-with-parent --ro-bind / / /bin/true
+      - name: Install gateway dependencies
+        run: npm ci --workspace @openclaw-agent-mesh/gateway
+      - name: Build gateway
+        run: npm run build --workspace @openclaw-agent-mesh/gateway
+      - name: Test workspace broker
+        run: node --test packages/gateway/test/workspace-broker.test.js

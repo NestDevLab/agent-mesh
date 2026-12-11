@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { appendFile, readFile, chmod } from "node:fs/promises";
-import { appendFileSync, readFileSync, openSync, closeSync, constants, statSync, realpathSync } from "node:fs";
+import { appendFileSync, createReadStream, readFileSync, openSync, closeSync, constants, statSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { resolve, dirname } from "node:path";
@@ -84,7 +84,9 @@ export async function startIsolatedWorker(config: IsolatedWorkerConfig, provider
 async function main() {
   if (process.argv[2] === "--inside") {
     const config = JSON.parse(Buffer.from(process.argv[3]!, "base64url").toString()) as IsolatedWorkerConfig;
-    const mounts = await readFile("/proc/self/mountinfo", "utf8");
+    // On Node 20.8, readFile can stop after a short procfs read. Read through EOF.
+    let mounts = "";
+    for await (const chunk of createReadStream("/proc/self/mountinfo", { encoding: "utf8" })) mounts += chunk;
     assertSandboxMounts(config, mounts);
     for (const file of config.readOnlyFiles ?? []) {
       if (file.jsonKeys === undefined) continue;

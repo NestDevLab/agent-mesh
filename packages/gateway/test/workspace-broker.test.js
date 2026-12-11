@@ -7,13 +7,13 @@ import { request } from "node:http";
 import { Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
-import "./ts-extension-resolver.mjs";
-const { selectWorkspacePath } = await import("../src/mcp/workspace-path-policy.ts");
-const { startWorkspaceBroker, claimListenPath } = await import("../src/mcp/workspace-broker.ts");
-const { WorkspaceWorkerRouter } = await import("../src/mcp/workspace-worker.ts");
-const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
-const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
-const { MeshMcpFacade } = await import("../src/mcp/mesh-mcp.ts");
+import { selectWorkspacePath } from "../dist/mcp/workspace-path-policy.js";
+import { startWorkspaceBroker, claimListenPath } from "../dist/mcp/workspace-broker.js";
+import { WorkspaceWorkerRouter } from "../dist/mcp/workspace-worker.js";
+import { MeshTaskCoordinator } from "../dist/mcp/mesh-task-coordinator.js";
+import { MeshTaskStore } from "../dist/mcp/mesh-task-store.js";
+import { MeshMcpFacade } from "../dist/mcp/mesh-mcp.js";
+import { sandboxArguments } from "../dist/mcp/workspace-sandbox.js";
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "mesh-broker-"));
   const cfg = { id: "broker.test", principalId: "owner", agentId: "agent.codex", workspaceId: "workspace.test", accessMode: "workspace-write", pathSelection: "client", provider: "codex", allowedRoots: ["/"], deniedRoots: [], codeRoot: resolve(new URL("../../..", import.meta.url).pathname), stateRoot: join(root,"state"), homeTemplate: join(root,"template"), socketPath: join(root,"control/broker.sock") };
@@ -63,7 +63,6 @@ test("broker launches a real isolated worker for a plain folder and rejects prot
 test("a selected directory with shell metacharacters is mounted at a fixed path without interpolation",async(t)=>{
   const {cfg,root}=await fixture(t);
   const destination=join(root,'project with $(printf injected) "quotes"'); await mkdir(destination,{mode:0o700});
-  const {sandboxArguments}=await import("../src/mcp/workspace-sandbox.ts");
   const {spawnSync}=await import("node:child_process");
   const home=join(root,"worker-home"),temporary=join(root,"worker-tmp");await mkdir(home,{mode:0o700});await mkdir(temporary,{mode:0o700});
   const args=sandboxArguments({repository:destination,codeRoot:cfg.codeRoot,home,temporary,accessMode:"workspace-write",mountPath:"/workspace"},process.execPath,["-e","require('fs').writeFileSync('/workspace/probe','ok')"]);
@@ -75,7 +74,6 @@ test("provider auth is an individual read-only file and its source home is not e
   const {cfg,root,destination}=await fixture(t);
   const {writeFile,readFile}=await import('node:fs/promises');
   const {spawnSync}=await import('node:child_process');
-  const {sandboxArguments}=await import('../src/mcp/workspace-sandbox.ts');
   const auth=join(root,'approved-auth.json');await writeFile(auth,'demo',{mode:0o600});
   const home=join(root,'auth-home'),temporary=join(root,'auth-tmp');await mkdir(home,{mode:0o700});await mkdir(temporary,{mode:0o700});
   const script=`const fs=require('fs');if(fs.readFileSync('/home/worker/.codex/auth.json','utf8')!=='demo')throw Error('missing auth');try{fs.writeFileSync('/home/worker/.codex/auth.json','changed');throw Error('auth writable')}catch(e){if(e.message==='auth writable')throw e;}if(fs.existsSync(${JSON.stringify(auth)}))throw Error('source exposed');`;
