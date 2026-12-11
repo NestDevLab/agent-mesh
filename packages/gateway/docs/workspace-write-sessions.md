@@ -165,6 +165,9 @@ Only that destination is RW; another fresh task can choose another approved dire
 sessions cannot change path or mode. No host-wide RW mount is made, even if `allowedRoots: ["/"]`
 is explicitly chosen by the owner.
 
+The broker and worker require Node.js 20.10.0 or later for the Linux abstract Unix
+socket lock and for flushing worker journal entries to disk before dispatch.
+
 Invariant exclusions reject system roots (`/etc`, `/usr`, `/var`, `/opt`, `/proc`, `/sys`, `/dev`,
 `/run`, `/boot`, `/root` and runtime library paths), the launching user's credential/harness homes,
 broker state, control sockets, provider templates, runtime binaries and the release itself. Ancestors
