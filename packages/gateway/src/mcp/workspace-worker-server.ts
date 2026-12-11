@@ -84,7 +84,7 @@ export async function startIsolatedWorker(config: IsolatedWorkerConfig, provider
 async function main() {
   if (process.argv[2] === "--inside") {
     const config = JSON.parse(Buffer.from(process.argv[3]!, "base64url").toString()) as IsolatedWorkerConfig;
-    // On Node 20.8, readFile can stop after a short procfs read. Read through EOF.
+    // Read through EOF because a procfs read can return short.
     let mounts = "";
     for await (const chunk of createReadStream("/proc/self/mountinfo", { encoding: "utf8" })) mounts += chunk;
     assertSandboxMounts(config, mounts);

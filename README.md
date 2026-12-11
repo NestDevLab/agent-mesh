@@ -83,7 +83,7 @@ See:
 
 ## Development
 
-The gateway requires Node.js 20.8.0 or later. Use Node.js 22 for the full verification suite, as CI does.
+The gateway requires Node.js 20.10.0 or later. Use Node.js 22 for the full verification suite, as CI does.
 
 ```bash
 npm ci
