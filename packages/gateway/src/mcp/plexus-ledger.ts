@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { MeshReadError } from "./mesh-read-error.js";
 import type { MeshMcpOptions, MeshMcpPrincipal } from "./mesh-mcp.js";
 
 const SESSION = /^(?:(?:codex|claude):[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|claude-cloud:[a-z][a-z0-9-]{0,63}:(?:session|cse)_[A-Za-z0-9]{1,128})$/i;
@@ -181,65 +182,104 @@ result = module['query_items'](request['refs'], max_result_bytes=int(sys.argv[2]
 print(json.dumps(result, ensure_ascii=True))
 `;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-export function registerPlexusLedgerTools(server: McpServer, options: MeshMcpOptions): void {
-  const mayRead = () => (options.principal.kind === "user" && options.principal.plexusLedgerOwner === true) ||
-    (options.principal.kind === "service" && options.principal.plexusLedgerReadDelegate === true &&
-      validLedgerReadGrants(options.principal.ledgerReadGrants, options.principal.allowedWorkspaceIds) &&
-      options.principal.ledgerReadGrants.length > 0);
-  if (!mayRead()) return;
-  const workspace = z.string().min(1).max(128).optional();
-  const invoke = async (tool: "mesh_plexus_work_items" | "mesh_plexus_ledger_sessions", input: Row) => {
+const workspace = z.string().min(1).max(128).optional();
+export const plexusWorkItemsSchema = z.object({
+  workspace_id: workspace, filter: z.record(z.string().max(2048), z.unknown()).optional(),
+  sort: z.array(z.string().min(1).max(2054)).min(1).max(8).optional(), include_closed: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).optional(), cursor: z.string().max(2048).optional(),
+  view: z.literal("plexus.ledger-view/v1").optional(), format: z.enum(["json", "md"]).optional(),
+  fallback: z.enum(["director", "project"]).optional()
+}).strict();
+export const plexusLedgerSessionsSchema = z.object({ workspace_id: workspace, ref: z.string().refine(validItemRef) }).strict();
+
+type LedgerReadTool = "mesh_plexus_work_items" | "mesh_plexus_ledger_sessions";
+type WorkItemsInput = z.infer<typeof plexusWorkItemsSchema>;
+type LedgerSessionsInput = z.infer<typeof plexusLedgerSessionsSchema>;
+
+function mayRead({ principal }: MeshMcpOptions): boolean {
+  return (principal.kind === "user" && principal.plexusLedgerOwner === true) ||
+    (principal.kind === "service" && principal.plexusLedgerReadDelegate === true &&
+      validLedgerReadGrants(principal.ledgerReadGrants, principal.allowedWorkspaceIds) &&
+      principal.ledgerReadGrants.length > 0);
+}
+
+async function readLedger(
+  options: MeshMcpOptions, tool: LedgerReadTool, input: WorkItemsInput | LedgerSessionsInput
+) {
+  const { principal, plexusLedgerReader: reader, rateLimiter } = options;
+  if (!mayRead(options) || !principal.allowedTools.includes(tool)) throw new MeshReadError("denied");
+  if (!reader) throw new MeshReadError("unavailable");
+  if (!rateLimiter.consume(principal.id, tool)) throw new MeshReadError("rate_limited");
+  if ("view" in input && input.view !== undefined && !(principal.kind === "user" && principal.plexusLedgerOwner === true)) {
+    throw new MeshReadError("denied");
+  }
+  if (!("ref" in input) && input.view === undefined && (input.format !== undefined || input.fallback !== undefined)) {
+    throw new MeshReadError("invalid_query");
+  }
+  const grants = principal.ledgerReadGrants;
+  if (!validLedgerReadGrants(grants, principal.allowedWorkspaceIds)) throw new MeshReadError("denied");
+  const id = input.workspace_id ?? (grants.length === 1 ? grants[0]!.workspace_id : undefined);
+  const grant = grants.find(g => g.workspace_id === id);
+  if (!grant || ("ref" in input && !grant.ledger_refs.includes(input.ref))) throw new MeshReadError("denied");
+  const operation = tool === "mesh_plexus_work_items" ? "items" : "ledger-sessions";
+  return { data: await reader.read(operation, input, grant), grant };
+}
+
+export async function readPlexusWorkItems(options: MeshMcpOptions, input: WorkItemsInput): Promise<Row> {
+  const { data, grant } = await readLedger(options, "mesh_plexus_work_items", input);
+  const policy = hash({ principal: options.principal.id, grant, authorizationRevision: options.principal.authorizationRevision });
+  const query = hash({ filter: input.filter ?? {}, sort: input.sort ?? null, include_closed: input.include_closed ?? false,
+    ...(input.view === undefined ? {} : { view: input.view, fallback: input.fallback ?? "director", format: input.format ?? "json" }) });
+  const revision = hash(data);
+  let offset = 0;
+  if (input.cursor) {
     try {
-      if (!mayRead() || !options.principal.allowedTools.includes(tool) || !options.plexusLedgerReader ||
-          !options.rateLimiter.consume(options.principal.id, tool)) throw new Error("Plexus read is not authorized.");
-      if (input.view !== undefined && !(options.principal.kind === "user" && options.principal.plexusLedgerOwner === true)) throw new Error("Ledger views require the owner principal.");
-      if (input.view === undefined && (input.format !== undefined || input.fallback !== undefined)) throw new Error("View options require an explicit schema version.");
-      const grants = options.principal.ledgerReadGrants;
-      if (!validLedgerReadGrants(grants, options.principal.allowedWorkspaceIds)) throw new Error("Plexus read grant is required.");
-      const id = input.workspace_id ?? (grants.length === 1 ? grants[0]!.workspace_id : undefined);
-      const grant = grants.find(g => g.workspace_id === id);
-      if (!grant || (tool === "mesh_plexus_ledger_sessions" && !grant.ledger_refs.includes(input.ref))) throw new Error("Plexus read is not authorized.");
-      const operation = tool === "mesh_plexus_work_items" ? "items" : "ledger-sessions";
-      const data = await options.plexusLedgerReader.read(operation, input, grant);
-      if (operation === "items") {
-        const policy = hash({ principal: options.principal.id, grant, authorizationRevision: options.principal.authorizationRevision });
-        const query = hash({ filter: input.filter ?? {}, sort: input.sort ?? null, include_closed: input.include_closed ?? false,
-          ...(input.view === undefined ? {} : { view: input.view, fallback: input.fallback ?? "director", format: input.format ?? "json" }) });
-        const revision = hash(data);
-        let offset = 0;
-        if (input.cursor) {
-          const token = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
-          if (token.policy !== policy || token.query !== query || token.revision !== revision ||
-              !Number.isSafeInteger(token.offset) || token.offset < 0) throw new Error("Cursor is stale or incompatible.");
-          offset = token.offset;
-        }
-        const limit = input.limit ?? 100;
-        const page = data.items.slice(offset, offset + limit);
-        const next = offset + page.length < data.items.length ? Buffer.from(JSON.stringify({ policy, query, revision, offset: offset + page.length })).toString("base64url") : null;
-        const result = { ...data, count: page.length, items: page, next_cursor: next, grant_revision: policy, result_revision: revision,
-          ...(input.view === undefined ? {} : { offset }) };
-        if (input.format === "md") {
-          if (!options.plexusLedgerReader.render) throw new Error("Ledger view renderer unavailable.");
-          return { structuredContent: result, content: [{ type: "text" as const, text: await options.plexusLedgerReader.render(result) }] };
-        }
-        return response(result);
-      }
-      return response(data);
-    } catch { return { isError: true as const, content: [{ type: "text" as const, text: "Plexus read denied, unavailable, or cursor stale." }] }; }
-  };
+      const token = JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8"));
+      if (token.policy !== policy || token.query !== query || token.revision !== revision ||
+          !Number.isSafeInteger(token.offset) || token.offset < 0) throw new MeshReadError("cursor_stale");
+      offset = token.offset;
+    } catch { throw new MeshReadError("cursor_stale"); }
+  }
+  const limit = input.limit ?? 100;
+  const page = data.items.slice(offset, offset + limit);
+  const next = offset + page.length < data.items.length
+    ? Buffer.from(JSON.stringify({ policy, query, revision, offset: offset + page.length })).toString("base64url")
+    : null;
+  return { ...data, count: page.length, items: page, next_cursor: next, grant_revision: policy, result_revision: revision,
+    ...(input.view === undefined ? {} : { offset }) };
+}
+
+export async function readPlexusLedgerSessions(options: MeshMcpOptions, input: LedgerSessionsInput): Promise<Row> {
+  const { data } = await readLedger(options, "mesh_plexus_ledger_sessions", input);
+  return data;
+}
+
+export function registerPlexusLedgerTools(server: McpServer, options: MeshMcpOptions): void {
+  if (!mayRead(options)) return;
   if (options.principal.allowedTools.includes("mesh_plexus_work_items")) server.registerTool("mesh_plexus_work_items", {
     title: "Read Plexus work items", description: "Join current ledger fields and independently visible session links. Core owns all filtering and sorting. Pages recheck exact grants; stale cursors fail closed.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: z.object({ workspace_id: workspace, filter: z.record(z.string().max(2048), z.unknown()).optional(),
-      sort: z.array(z.string().min(1).max(2054)).min(1).max(8).optional(), include_closed: z.boolean().optional(),
-      limit: z.number().int().min(1).max(200).optional(), cursor: z.string().max(2048).optional(),
-      view: z.literal("plexus.ledger-view/v1").optional(), format: z.enum(["json", "md"]).optional(),
-      fallback: z.enum(["director", "project"]).optional() }).strict()
-  }, input => invoke("mesh_plexus_work_items", input));
+    inputSchema: plexusWorkItemsSchema
+  }, async input => {
+    try {
+      const result = await readPlexusWorkItems(options, input);
+      if (input.format === "md") {
+        if (!options.plexusLedgerReader?.render) throw new MeshReadError("unavailable");
+        return { structuredContent: result, content: [{ type: "text" as const, text: await options.plexusLedgerReader.render(result) }] };
+      }
+      return response(result);
+    } catch { return readError(); }
+  });
   if (options.principal.allowedTools.includes("mesh_plexus_ledger_sessions")) server.registerTool("mesh_plexus_ledger_sessions", {
     title: "Read ledger session links", description: "Read independently authorized owns/works-on session identities for one exact ledger reference. Links grant no visibility or lease.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: z.object({ workspace_id: workspace, ref: z.string().refine(validItemRef) }).strict()
-  }, input => invoke("mesh_plexus_ledger_sessions", input));
+    inputSchema: plexusLedgerSessionsSchema
+  }, async input => {
+    try { return response(await readPlexusLedgerSessions(options, input)); }
+    catch { return readError(); }
+  });
+}
+function readError() {
+  return { isError: true as const, content: [{ type: "text" as const, text: "Plexus read denied, unavailable, or cursor stale." }] };
 }
 function response(value: unknown) { return { content: [{ type: "text" as const, text: JSON.stringify(value) }] }; }

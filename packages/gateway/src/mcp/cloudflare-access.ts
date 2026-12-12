@@ -97,12 +97,12 @@ export class CloudflareAccessAuthenticator {
 }
 
 /** Wraps an MCP handler so no request reaches it without origin-side JWT validation. */
-export function requireCloudflareAccess(
-  handler: McpHttpHandler,
+export function requireCloudflareAccess<T extends Pick<McpHttpHandler, "fetch">>(
+  handler: T,
   authenticator: CloudflareAccessRequestAuthenticator,
   reportAuthenticationError: CloudflareAccessAuthenticationErrorReporter =
     reportCloudflareAccessAuthenticationError
-): McpHttpHandler {
+): T {
   const fetch = handler.fetch;
   handler.fetch = async (request) => {
     try {
