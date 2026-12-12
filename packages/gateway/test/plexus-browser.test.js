@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, get } from "node:http";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -277,10 +277,36 @@ test("browser shares the MCP tool limiter and rechecks grants after a delayed so
 
 test("the serving entry point mounts v1 GET routes behind signed Access assertions", async t => {
   const directory = await mkdtemp(join(tmpdir(), "plexus-http-"));
+  let close;
+  t.after(async () => {
+    try { await close?.(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  });
   const config = join(directory, "config.json");
+  const agentSessionPath = join(directory, "session-fixture");
+  const title = "Fixture session";
+  const catalog = {
+    agent_type: "codex", metadata_available: true,
+    sessions: [{ session_id: uuid(0), agent_type: "codex", cwd: directory, updated_at: stamp, title }]
+  };
+  await writeFile(agentSessionPath, `#!/bin/sh
+[ "$3" = list ] || exit 1
+cat <<'EOF'
+${JSON.stringify(catalog)}
+EOF
+`, { mode: 0o700 });
   await writeFile(config, JSON.stringify({
-    stateDir: directory, agents: [], contexts: [], bindings: [{ kind: "user", selector: owner,
-      allowedTools: [], allowedAgentIds: [], allowedWorkspaceIds: [], allowedDomainIds: [] }]
+    stateDir: directory,
+    agents: [{ id: target, provider: "codex", name: "Synthetic provider", role: "fixture",
+      status: "online", phase_1_active: true, capabilities: [], enabled_contexts: [workspace] }],
+    contexts: [{ id: workspace, type: "workspace", name: "Fixture workspace", parent_id: null,
+      policy_profile: "private", status: "active" }],
+    agentSessions: {
+      agentSessionPath, agentSendPath: join(directory, "unused-send"),
+      providers: [{ target_agent_id: target, agent_type: "codex", workspace_roots: { [workspace]: [directory] } }]
+    },
+    bindings: [{ kind: "user", selector: owner, allowedTools: ["mesh_agent_sessions_list"],
+      allowedAgentIds: [target], allowedWorkspaceIds: [workspace], allowedDomainIds: [] }]
   }));
   const probe = createServer();
   await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
@@ -288,31 +314,56 @@ test("the serving entry point mounts v1 GET routes behind signed Access assertio
   await new Promise(resolve => probe.close(resolve));
   const issuer = "https://access.example.test";
   const audience = "fixture-audience";
-  const { publicKey, privateKey } = await generateKeyPair("ES256");
-  const key = { ...await exportJWK(publicKey), kid: "fixture-key", alg: "ES256" };
+  const oikumaAudience = "fixture-oikuma-audience";
+  const rsa = await generateKeyPair("RS256");
+  const ec = await generateKeyPair("ES256");
+  const keys = [
+    { ...await exportJWK(rsa.publicKey), kid: "fixture-rsa", alg: "RS256" },
+    { ...await exportJWK(ec.publicKey), kid: "fixture-ec", alg: "ES256" }
+  ];
+  const httpFetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async url => {
     assert.equal(String(url), `${issuer}/cdn-cgi/access/certs`);
-    return Response.json({ keys: [key] });
+    return Response.json({ keys });
   });
-  const sign = aud => new SignJWT({ email: owner }).setIssuer(issuer).setAudience(aud).setSubject("fixture-subject")
-    .setExpirationTime("1m").setProtectedHeader({ alg: "ES256", kid: "fixture-key" }).sign(privateKey);
-  const close = await startMeshMcpServer({
+  const now = Math.floor(Date.now() / 1000);
+  const assertion = claims => new SignJWT({ iss: issuer, aud: audience, sub: "fixture-subject",
+    email: owner, exp: now + 300, ...claims });
+  const sign = claims => assertion(claims)
+    .setProtectedHeader({ alg: "RS256", kid: "fixture-rsa" }).sign(rsa.privateKey);
+  close = await startMeshMcpServer({
     AGENT_MESH_MCP_PORT: String(port), AGENT_MESH_MCP_CONFIG: config,
-    AGENT_MESH_MCP_TEAM_DOMAIN: issuer, AGENT_MESH_MCP_AUDIENCE: audience
+    AGENT_MESH_MCP_TEAM_DOMAIN: issuer, AGENT_MESH_MCP_AUDIENCE: audience,
+    AGENT_MESH_MCP_OIKUMA_AUDIENCE: oikumaAudience,
+    AGENT_MESH_MCP_OIKUMA_AUTH_JOURNAL: join(directory, "authorization.jsonl")
   });
-  t.after(async () => { await close(); await rm(directory, { recursive: true, force: true }); });
-  const status = (path, token) => new Promise((resolve, reject) => {
+  const request = async (path, token) => {
     const headers = token ? { "cf-access-jwt-assertion": token } : {};
-    get(`http://127.0.0.1:${port}${path}`, { headers }, response => {
-      response.resume();
-      resolve(response.statusCode);
-    }).on("error", reject);
-  });
-  for (const path of ["/work-items", `/work-items/sessions?ref=${encodeURIComponent(firstRef)}`,
-    "/sessions?target_agent_id=agent.codex", `/sessions/${uuid(0)}`]) {
-    assert.equal(await status(prefix + path), 401);
-    assert.equal(await status(prefix + path, await sign(audience)), 403);
+    const response = await httpFetch(`http://127.0.0.1:${port}${path}`, { headers });
+    return { status: response.status, headers: response.headers, body: await response.json() };
+  };
+  const listPath = `${prefix}/sessions?${new URLSearchParams(listInput)}`;
+  const valid = await sign();
+  const result = await request(listPath, valid);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.equal(result.body.version, 1);
+  assert.deepEqual(result.body.sessions.map(row => [row.session_id, row.title]), [[uuid(0), title]]);
+
+  assert.equal((await request(listPath)).status, 401);
+  for (const path of ["/work-items", `/work-items/sessions?ref=${encodeURIComponent(firstRef)}`, `/sessions/${uuid(0)}`]) {
+    assert.equal((await request(prefix + path)).status, 401);
+    assert.equal((await request(prefix + path, valid)).status, 403);
   }
-  assert.equal(await status(prefix + "/work-items", await sign("wrong-audience")), 401);
-  assert.equal(await status("/api/plexus/v2/work-items"), 404);
+  for (const [label, token] of [
+    ["wrong issuer", await sign({ iss: "https://wrong.example.test" })],
+    ["expired", await sign({ exp: now - 60 })],
+    ["missing expiry", await sign({ exp: undefined })],
+    ["/oikuma audience", await sign({ aud: oikumaAudience })],
+    ["ES256 with a trusted key", await assertion()
+      .setProtectedHeader({ alg: "ES256", kid: "fixture-ec" }).sign(ec.privateKey)]
+  ]) {
+    assert.equal((await request(listPath, token)).status, 401, label);
+  }
+  assert.equal((await request("/api/plexus/v2/work-items")).status, 404);
 });

@@ -182,7 +182,11 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
   };
   const authenticator = new CloudflareAccessAuthenticator({ teamDomain, audience });
   handlers.set(AGENT_MESH_PATH, requireCloudflareAccess(createMeshMcpHandler(meshOptions), authenticator));
-  const plexusBrowser = createPlexusBrowserHandler(meshOptions, authenticator);
+  const plexusBrowser = createPlexusBrowserHandler(meshOptions, new CloudflareAccessAuthenticator({
+    teamDomain,
+    audience,
+    verification: { algorithms: ["RS256"], requiredClaims: ["exp"] }
+  }));
 
   const oikumaAudience = env.AGENT_MESH_MCP_OIKUMA_AUDIENCE?.trim();
   if (oikumaAudience) {

@@ -1,6 +1,6 @@
 import { isPlexusServicePrincipal, type LedgerReadGrant } from "./plexus-ledger.js";
 import { createHash, webcrypto } from "node:crypto";
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyOptions } from "jose";
 
 import type { AuthInfo, McpHttpHandler } from "@modelcontextprotocol/server";
 import type { MeshMcpPrincipal, MeshMcpTool } from "./mesh-mcp.js";
@@ -37,6 +37,7 @@ export interface CloudflareAccessBinding {
 export interface CloudflareAccessAuthenticatorOptions {
   teamDomain: string;
   audience: string;
+  verification?: Pick<JWTVerifyOptions, "algorithms" | "requiredClaims">;
 }
 
 export interface CloudflareAccessRequestAuthenticator {
@@ -54,19 +55,16 @@ export type CloudflareAccessAuthenticationErrorReporter = (error: unknown) => vo
  * checked against the rotating remote JWK set.
  */
 export class CloudflareAccessAuthenticator {
-  private readonly teamDomain: string;
-  private readonly audience: string;
+  private readonly verification: JWTVerifyOptions;
   private readonly jwks: ReturnType<typeof createRemoteJWKSet>;
 
   constructor(options: CloudflareAccessAuthenticatorOptions) {
-    this.teamDomain = options.teamDomain.replace(/\/+$/, "");
-    this.audience = options.audience;
-    if (!this.teamDomain.startsWith("https://") || this.audience.length === 0) {
+    const issuer = options.teamDomain.replace(/\/+$/, "");
+    if (!issuer.startsWith("https://") || options.audience.length === 0) {
       throw new Error("Cloudflare Access team domain and audience are required.");
     }
-    this.jwks = createRemoteJWKSet(
-      new URL(`${this.teamDomain}/cdn-cgi/access/certs`)
-    );
+    this.verification = { ...options.verification, issuer, audience: options.audience };
+    this.jwks = createRemoteJWKSet(new URL(`${issuer}/cdn-cgi/access/certs`));
   }
 
   async authenticate(request: Request): Promise<{
@@ -78,10 +76,7 @@ export class CloudflareAccessAuthenticator {
       throw new Error("Missing Cloudflare Access assertion.");
     }
 
-    const { payload } = await jwtVerify(token, this.jwks, {
-      issuer: this.teamDomain,
-      audience: this.audience
-    });
+    const { payload } = await jwtVerify(token, this.jwks, this.verification);
     const identity = cloudflareIdentityFromClaims(payload);
     return {
       authInfo: {
