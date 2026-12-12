@@ -35,7 +35,7 @@ const roots = join(tmpdir(), "plexus-fixture-workspace");
 function authInfo(selector) {
   const kind = selector === service ? "service" : "user";
   return {
-    token: "fixture", clientId: selector, scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 60,
+    token: "t", clientId: selector, scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 60,
     extra: { cloudflareAccessIdentity: { kind, selector, subject: selector } }
   };
 }
