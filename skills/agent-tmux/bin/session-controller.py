@@ -97,7 +97,7 @@ def observe(project, state, now, catalog=None, snapshots=None):
         state['last_input_at'] = now
         add(kind, value, [source, sequence])
 
-    baseline_complete = state.get('baseline_complete', False)
+    baseline_complete = state.get('baseline_complete', 'ledger' in state)
     hashes = {}
     for pattern in project.get('ledger', []):
         import glob
