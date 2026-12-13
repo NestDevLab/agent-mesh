@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 SCHEMA = 'agent-mesh.schedule-registry.v1'
 UTC = timezone.utc
 ID = re.compile(r'[a-z0-9][a-z0-9_.-]{0,95}')
+OBSERVATION_LIMIT = 50
+OBSERVATION_SUMMARY_LIMIT = 512
 REF = re.compile(r'[a-z][a-z0-9+.-]{0,63}:[^\s\x00-\x1f]{1,256}')
 
 
@@ -195,6 +197,12 @@ class ScheduleStore:
             if write:
                 db.execute('CREATE TABLE IF NOT EXISTS confirmations (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), session TEXT NOT NULL, evidence TEXT NOT NULL, verified_at REAL NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS dispatch_cursor (id INTEGER PRIMARY KEY CHECK(id=1), last_entry TEXT NOT NULL)')
+                db.execute("""CREATE TABLE IF NOT EXISTS observations (
+                    run_key TEXT NOT NULL REFERENCES runs(run_key), event_id TEXT NOT NULL,
+                    source TEXT NOT NULL, ref TEXT NOT NULL, kind TEXT NOT NULL,
+                    observed_at REAL NOT NULL, received_at REAL NOT NULL, summary TEXT NOT NULL,
+                    PRIMARY KEY(run_key,event_id))""")
+                db.execute('CREATE INDEX IF NOT EXISTS observations_recent ON observations(run_key,observed_at DESC,received_at DESC,event_id DESC)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_recent ON runs(entry_id,created_at DESC,run_key DESC)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_occurrence ON runs(entry_id,origin,occurrence)')
             yield db
@@ -467,15 +475,81 @@ class ScheduleStore:
             return {'run_key': key, 'session': session, 'evidence': evidence, 'verified_at': now, 'duplicate': False}
 
     @staticmethod
+    def prepare_observation(key, event_id, session, kind, observed_at, summary, *, now=None):
+        """Validate and bound the data before storage or durable retry staging."""
+        now = time.time() if now is None else finite(now, 'receipt clock')
+        text(key, 'run key', 64)
+        if not re.fullmatch('[a-f0-9]{64}', key):
+            raise ValueError('invalid observation run key')
+        text(event_id, 'source event id', 256)
+        text(session, 'source session', 256)
+        if not REF.fullmatch(session):
+            raise ValueError('invalid observation source ref')
+        if kind not in ('question', 'error'):
+            raise ValueError('invalid observation kind')
+        if observed_at is not None:
+            finite(observed_at, 'observation time')
+        if not isinstance(summary, str):
+            raise ValueError('invalid observation summary')
+        return {'key': key, 'event_id': event_id, 'session': session, 'kind': kind,
+                'observed_at': observed_at, 'summary': ' '.join(summary.split())[:OBSERVATION_SUMMARY_LIMIT], 'now': now}
+
+    def record_observation(self, key, event_id, session, kind, observed_at, summary, *, now=None):
+        """Append follower data only to a delivered or uncertain bound run.
+
+        This receipt never changes a run, confirmation, cursor or retry state.
+        The trusted local follower adapter supplies the exact source identity.
+        """
+        receipt = self.prepare_observation(key, event_id, session, kind, observed_at, summary, now=now)
+        summary, now = receipt['summary'], receipt['now']
+        if not self.path.exists():
+            raise ValueError('observation run not found')
+        with self.transaction(True) as db:
+            run = db.execute('SELECT * FROM runs WHERE run_key=?', (key,)).fetchone()
+            if run is None:
+                raise ValueError('observation run not found')
+            if run['state'] in ('delivered', 'succeeded'):
+                bound = run['destination'] == session
+            elif run['state'] in ('unknown', 'dispatching'):
+                route = json.loads(run['routing'] or '{}')
+                destinations = route.get('destinations', []) if isinstance(route, dict) else []
+                bound = isinstance(destinations, list) and session in destinations
+            else:
+                bound = False
+            if not bound:
+                raise ValueError('observation source is not bound to this run')
+            value = {'run_key': key, 'event_id': event_id, 'source': 'follower', 'ref': session,
+                     'kind': kind, 'observed_at': now if observed_at is None else observed_at, 'received_at': now, 'summary': summary}
+            previous = db.execute('SELECT * FROM observations WHERE run_key=? AND event_id=?', (key, event_id)).fetchone()
+            if previous:
+                if any(previous[field] != value[field] for field in value
+                       if field != 'received_at' and not (field == 'observed_at' and observed_at is None)):
+                    raise ValueError('observation conflicts with existing receipt')
+                return {**dict(previous), 'duplicate': True}
+            db.execute('INSERT INTO observations VALUES (:run_key,:event_id,:source,:ref,:kind,:observed_at,:received_at,:summary)', value)
+            return {**value, 'duplicate': False}
+
+    @staticmethod
     def _project_entry(db, row, limit=None, now=None):
         now = time.time() if now is None else now
         value = json.loads(row['definition'])
         latest_row = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT 1', (row['id'],)).fetchone()
         has_confirmations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='confirmations'").fetchone() is not None
+        has_observations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone() is not None
         def present(run):
             value = dict(run)
             row = db.execute('SELECT * FROM confirmations WHERE run_key=?', (value['run_key'],)).fetchone() if has_confirmations else None
             value['confirmation'] = dict(row) if row else None
+            observation = db.execute('SELECT * FROM observations WHERE run_key=? ORDER BY observed_at DESC,received_at DESC,event_id DESC LIMIT 1',
+                                     (value['run_key'],)).fetchone() if has_observations else None
+            value['attention'] = observation['kind'] if observation else None
+            value['last_observation'] = dict(observation) if observation else None
+            if limit is not None:
+                observations = db.execute('SELECT * FROM observations WHERE run_key=? ORDER BY observed_at DESC,received_at DESC,event_id DESC LIMIT ?',
+                                          (value['run_key'], OBSERVATION_LIMIT)).fetchall() if has_observations else []
+                value['observations'] = [dict(item) for item in reversed(observations)]
+                value['observation_count'] = db.execute('SELECT count(*) FROM observations WHERE run_key=?', (value['run_key'],)).fetchone()[0] if has_observations else 0
+                value['observations_truncated'] = value['observation_count'] > OBSERVATION_LIMIT
             return value
         latest = present(latest_row) if latest_row else None
         aggregate = dict(db.execute("""SELECT count(*) AS run_count, max(last_attempt) AS last_attempt,
@@ -483,7 +557,8 @@ class ScheduleStore:
                          FROM runs WHERE entry_id=?""", (row['id'],)).fetchone())
         result = {**value, 'retired': bool(row['retired']), 'destination': {'lead_group_of': value['item_ref']},
                   'next_run': None if row['retired'] else row['next_run'], **aggregate,
-                  'last_outcome': latest['outcome'] if latest else None, 'latest_run': latest}
+                  'last_outcome': latest['outcome'] if latest else None, 'latest_run': latest,
+                  'attention': latest['attention'] if latest else None}
         due = db.execute("SELECT * FROM runs WHERE entry_id=? AND origin='timed' AND state NOT IN ('suppressed','superseded') ORDER BY occurrence DESC LIMIT 1", (row['id'],)).fetchone()
         result['late'] = bool(due and due['last_verified_success'] is None and now > due['occurrence'] + value.get('grace_seconds', 3600))
         if limit is not None:

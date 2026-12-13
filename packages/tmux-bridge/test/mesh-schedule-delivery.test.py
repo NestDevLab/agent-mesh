@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib.util
+import hashlib
+import sqlite3
 import json
 import subprocess
 from pathlib import Path
@@ -537,6 +539,319 @@ class DeliveryTest(unittest.TestCase):
         events.write_text(json.dumps(rows[0]) + '\n')
         controller.observe(project, state, 61)
         self.assertFalse(state.get('pending'))
+
+
+    def receipt_fixture(self):
+        director = self.root / 'receipt-director.json'
+        director.write_text('{}')
+        events = self.root / 'receipt-events.jsonl'
+        events.write_text('')
+        project = {'id': 'example', 'event_files': [str(events)], 'director_state': str(director),
+                   'exclude_sessions': [FIRST]}
+        state = {}
+        catalog = {'sessions': [{'sessionId': FIRST, 'role': 'director'}]}
+        controller.observe(project, state, 60, catalog, schedule_store=self.store)
+        return project, state, catalog, events
+
+    def follower_receipts(self, key, *, source=FIRST, timestamp='1970-01-01T00:01:01+00:00'):
+        prompt = message(self.store.show('entry'), {**self.latest(), 'run_key': key})
+        rows, _ = follower.derive(source, {'mode': 'observe'}, [
+            {'kind': 'human_message', 'body': prompt},
+            {'kind': 'question', 'source_event_id': 'question-fixture', 'body': 'Which result should be checked?', 'timestamp': timestamp},
+            {'kind': 'turn_complete', 'source_event_id': 'error-fixture', 'outcome': 'error',
+             'error': {'message': 'Verification failed'}, 'timestamp': '1970-01-01T00:01:02+00:00'},
+        ], {})
+        return rows
+
+    def test_attention_follower_to_controller_to_list_show_is_separate_and_loop_free(self):
+        self.send()
+        key = self.latest()['run_key']
+        project, state, catalog, events = self.receipt_fixture()
+        before = self.latest()
+        with self.store.transaction() as db:
+            cursors = [tuple(row) for row in db.execute('SELECT * FROM cursors')]
+        rows = self.follower_receipts(key)
+        self.assertEqual([row['kind'] for row in rows], ['QUESTION', 'ERROR'])
+        events.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        with patch.object(controller, 'command') as command:
+            controller.observe(project, state, 63, catalog, schedule_store=self.store)
+        command.assert_not_called()
+        self.assertFalse(state.get('pending'))
+        projected = self.store.projection()['entries'][0]
+        self.assertEqual(projected['attention'], 'error')
+        self.assertEqual(projected['latest_run']['attention'], 'error')
+        self.assertNotIn('observations', projected['latest_run'])
+        shown = self.store.show('entry')['latest_run']
+        self.assertEqual([row['kind'] for row in shown['observations']], ['question', 'error'])
+        self.assertEqual(shown['observations'][0]['source'], 'follower')
+        self.assertEqual(shown['observations'][0]['ref'], FIRST)
+        self.assertEqual(shown['observations'][0]['event_id'], 'question-fixture')
+        self.assertEqual(shown['observations'][0]['observed_at'], 61)
+        self.assertEqual(shown['observations'][1]['summary'], 'Verification failed')
+        self.assertEqual(shown['observation_count'], 2)
+        self.assertIsNone(shown['confirmation'])
+        for field in before:
+            if field not in ('attention', 'last_observation', 'observations', 'observation_count'):
+                self.assertEqual(shown[field], before[field], field)
+        with self.store.transaction() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM cursors')], cursors)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
+        self.store.confirm(key, FIRST, 'proof:separate-confirmation', now=64)
+        self.assertEqual(self.latest()['state'], 'succeeded')
+        self.assertEqual(self.latest()['attention'], 'error', 'confirmation never erases an observation')
+
+    def test_attention_receipts_are_idempotent_by_run_and_event_with_missing_timestamp(self):
+        self.send()
+        key = self.latest()['run_key']
+        first = self.store.record_observation(key, 'event-fixture', FIRST, 'question', None, '  A question\nwith details  ', now=61)
+        repeated = self.store.record_observation(key, 'event-fixture', FIRST, 'question', None, '  A question\nwith details  ', now=65)
+        self.assertFalse(first['duplicate'])
+        self.assertTrue(repeated['duplicate'])
+        self.assertEqual(repeated['observed_at'], 61)
+        self.assertEqual(repeated['received_at'], 61)
+        self.assertEqual(repeated['summary'], 'A question with details')
+        self.assertEqual(self.latest()['observation_count'], 1)
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            self.store.record_observation(key, 'event-fixture', FIRST, 'error', None, 'Changed payload', now=66)
+        project, state, catalog, events = self.receipt_fixture()
+        row = self.follower_receipts(key)[0]
+        events.write_text(json.dumps(row) + '\n' + json.dumps(row) + '\n')
+        controller.observe(project, state, 67, catalog, schedule_store=self.store)
+        self.assertEqual(self.latest()['observation_count'], 2)
+        self.assertFalse(state.get('pending'))
+
+    def test_attention_rejects_wrong_source_unknown_run_and_never_changes_schedule_state(self):
+        self.send()
+        key = self.latest()['run_key']
+        project, state, catalog, events = self.receipt_fixture()
+        rows = self.follower_receipts(key, source=SECOND) + self.follower_receipts('a' * 64)
+        events.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        errors = []
+        controller.observe(project, state, 63, catalog, schedule_store=self.store, errors=errors)
+        self.assertEqual(len(errors), 4)
+        self.assertTrue(all(row['component'] == 'schedule-observation' for row in errors))
+        self.assertIsNone(self.latest()['attention'])
+        self.assertEqual(self.latest()['observation_count'], 0)
+        self.assertEqual(self.latest()['state'], 'delivered')
+        self.assertEqual(self.latest()['attempts'], 1)
+        self.assertFalse(state.get('pending'))
+        self.assertEqual(self.store.show('entry')['run_count'], 1)
+        with self.assertRaises(ValueError):
+            self.store.record_observation(key, 'bad-kind', FIRST, 'completion', 63, 'Not attention', now=63)
+
+    def test_attention_accepts_only_pinned_sources_for_unknown_or_dispatching_runs(self):
+        key = self.store.scan(60)[0]
+        with self.assertRaisesRegex(ValueError, 'not bound'):
+            self.store.record_observation(key, 'pending-event', FIRST, 'question', 61, 'No send yet', now=61)
+        self.store.begin_attempt(key, 60, routing={'destinations': [FIRST]})
+        self.store.record_observation(key, 'during-dispatch', FIRST, 'question', 61, 'Uncertain delivery', now=61)
+        self.store.finish_attempt(key, 'unknown', 62)
+        self.store.record_observation(key, 'unknown-error', FIRST, 'error', 63, 'Reported after crash', now=63)
+        with self.assertRaisesRegex(ValueError, 'not bound'):
+            self.store.record_observation(key, 'other-event', SECOND, 'error', 63, 'Wrong source', now=63)
+        self.assertEqual(self.latest()['state'], 'unknown')
+        self.assertEqual(self.latest()['attention'], 'error')
+        self.assertEqual(self.latest()['attempts'], 1)
+        self.assertIsNone(self.latest()['last_verified_success'])
+
+    def test_attention_new_latest_run_resets_summary_but_retains_old_timeline(self):
+        self.send()
+        old = self.latest()['run_key']
+        self.store.record_observation(old, 'old-question', FIRST, 'question', 61, 'Earlier question', now=61)
+        self.assertEqual(self.store.projection()['entries'][0]['attention'], 'question')
+        self.store.scan(120)
+        self.store.record_observation(old, 'late-old-error', FIRST, 'error', 121, 'Older run error', now=121)
+        self.assertIsNone(self.store.projection()['entries'][0]['attention'])
+        shown = self.store.show('entry')
+        self.assertEqual(shown['runs'][0]['attention'], 'error')
+        self.assertEqual(shown['runs'][0]['observation_count'], 2)
+        self.assertIsNone(shown['latest_run']['attention'])
+        self.assertEqual(shown['latest_run']['observations'], [])
+
+    def test_attention_timeline_and_summary_are_bounded_with_full_receipts_retained(self):
+        self.send()
+        key = self.latest()['run_key']
+        for number in range(55):
+            self.store.record_observation(key, f'event-{number:03}', FIRST, 'question' if number < 54 else 'error',
+                                          61 + number, 'Detail ' * 200, now=61 + number)
+        shown = self.latest()
+        self.assertEqual(shown['observation_count'], 55)
+        self.assertTrue(shown['observations_truncated'])
+        self.assertEqual(len(shown['observations']), 50)
+        self.assertEqual(shown['observations'][0]['event_id'], 'event-005')
+        self.assertEqual(shown['observations'][-1]['event_id'], 'event-054')
+        self.assertTrue(all(len(row['summary']) <= 512 for row in shown['observations']))
+        self.assertEqual(self.store.projection()['entries'][0]['attention'], 'error')
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM observations').fetchone()[0], 55)
+
+    def test_attention_readonly_legacy_registry_does_not_create_or_migrate_state(self):
+        missing = ScheduleStore(self.root / 'missing-attention')
+        self.assertEqual(missing.projection()['entries'], [])
+        self.assertFalse(missing.root.exists())
+        self.send()
+        with self.store.transaction(True) as db:
+            db.execute('DROP TABLE observations')
+        before = hashlib.sha256(self.store.path.read_bytes()).hexdigest()
+        listed = self.store.projection()['entries'][0]
+        shown = self.store.show('entry')
+        self.assertIsNone(listed['attention'])
+        self.assertEqual(shown['latest_run']['observations'], [])
+        self.assertEqual(shown['latest_run']['observation_count'], 0)
+        self.assertEqual(hashlib.sha256(self.store.path.read_bytes()).hexdigest(), before)
+        with sqlite3.connect(self.store.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master WHERE name='observations'").fetchone()[0], 0)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
+        self.store.record_observation(self.latest()['run_key'], 'migrated-write', FIRST, 'error', 61, 'New receipt', now=61)
+        self.assertEqual(self.latest()['attention'], 'error')
+
+    def test_attention_controller_step_ingests_director_receipt_without_model_or_new_wake(self):
+        self.send()
+        key = self.latest()['run_key']
+        project, state, catalog, events = self.receipt_fixture()
+        mode = self.root / 'attention-mode'
+        mode.write_text('codex')
+        state_path = self.root / 'attention-controller.json'
+        controller.save(state_path, {'projects': {'example': state}})
+        config = {**self.config, 'state': str(state_path), 'schedule_state': str(self.store.root),
+                  'mode_file': str(mode), 'projects': [project]}
+        events.write_text(''.join(json.dumps(row) + '\n' for row in self.follower_receipts(key)))
+        with patch.object(controller, 'command', return_value=json.dumps(catalog)) as command:
+            report = controller.step(config, now=63)
+        self.assertEqual(command.call_count, 1, 'only catalog read is allowed on a receipt-only cycle')
+        self.assertFalse(report['errors'])
+        self.assertEqual(report['projects']['example'], 'quiet')
+        self.assertEqual(self.latest()['attention'], 'error')
+        self.assertEqual(self.latest()['attempts'], 1)
+        self.assertEqual(self.store.show('entry')['run_count'], 1)
+        self.assertEqual(len(self.calls), 1)
+
+
+    def attention_storage_failure_recovery(self, error):
+        self.send()
+        key = self.latest()['run_key']
+        before = self.latest()
+        with self.store.transaction() as db:
+            cursors = [tuple(row) for row in db.execute('SELECT * FROM cursors')]
+        project, state, catalog, events = self.receipt_fixture()
+        row = self.follower_receipts(key)[0]
+        row['body'] = 'Question details ' * 200
+        ordinary = {'kind': 'CHANGED', 'event_id': 'independent-change', 'ref': SECOND, 'body': 'Independent external input'}
+        events.write_text(json.dumps(row) + '\n' + json.dumps(ordinary) + '\n')
+        errors = []
+        with patch.object(self.store, 'record_observation', side_effect=error) as failed:
+            controller.observe(project, state, 63, catalog, schedule_store=self.store, errors=errors)
+        failed.assert_called_once()
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value'], ordinary)
+        self.assertEqual(state['cursors'][str(events)], events.stat().st_size)
+        self.assertEqual(len(state['pending_schedule_observations']), 1)
+        pending = next(iter(state['pending_schedule_observations'].values()))
+        self.assertEqual(set(pending), {'key', 'event_id', 'session', 'kind', 'observed_at', 'summary', 'now'})
+        self.assertEqual(pending['key'], key)
+        self.assertEqual(pending['session'], FIRST)
+        self.assertEqual(pending['event_id'], row['event_id'])
+        self.assertEqual(pending['observed_at'], 61)
+        self.assertEqual(len(pending['summary']), 512)
+        self.assertEqual(errors[0]['component'], 'schedule-observation')
+        self.assertTrue(errors[0]['retry_pending'])
+        self.assertEqual(self.latest(), before)
+        saved = self.root / 'pending-observation-state.json'
+        controller.save(saved, state)
+        state = controller.read(saved)
+        independent = dict(state['pending'])
+        source_sequences = dict(state['source_sequences'])
+        errors = []
+        with patch.object(self.store, 'record_observation', side_effect=error) as failed:
+            controller.observe(project, state, 64, catalog, schedule_store=self.store, errors=errors)
+        failed.assert_called_once()
+        self.assertTrue(errors[0]['retry_pending'])
+        self.assertEqual(state['pending'], independent)
+        self.assertEqual(state['source_sequences'], source_sequences)
+        self.assertEqual(len(state['pending_schedule_observations']), 1)
+        controller.save(saved, state)
+        state = controller.read(saved)
+        with patch.object(self.store, 'record_observation', wraps=self.store.record_observation) as recovered:
+            controller.observe(project, state, 65, catalog, schedule_store=self.store)
+        recovered.assert_called_once()
+        self.assertFalse(state['pending_schedule_observations'])
+        self.assertEqual(state['pending'], independent)
+        self.assertEqual(state['source_sequences'], source_sequences)
+        self.assertEqual(self.latest()['observation_count'], 1)
+        self.assertEqual(self.latest()['last_observation']['received_at'], 63)
+        self.assertEqual(self.latest()['attention'], 'question')
+        self.assertEqual(self.latest()['attempts'], before['attempts'])
+        self.assertEqual(self.latest()['state'], before['state'])
+        self.assertIsNone(self.latest()['last_verified_success'])
+        with self.store.transaction() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM cursors')], cursors)
+        with patch.object(self.store, 'record_observation') as no_replay:
+            controller.observe(project, state, 66, catalog, schedule_store=self.store)
+        no_replay.assert_not_called()
+        self.assertEqual(state['pending'], independent)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_attention_sqlite_failure_preserves_receipt_and_does_not_block_independent_input(self):
+        self.attention_storage_failure_recovery(sqlite3.OperationalError('injected receipt SQLite failure'))
+
+    def test_attention_filesystem_failure_preserves_receipt_and_does_not_block_independent_input(self):
+        self.attention_storage_failure_recovery(OSError('injected receipt filesystem failure'))
+
+    def test_attention_retry_after_committed_but_unacknowledged_write_is_idempotent(self):
+        self.send()
+        key = self.latest()['run_key']
+        project, state, catalog, events = self.receipt_fixture()
+        row = self.follower_receipts(key)[0]
+        row['timestamp'] = None
+        events.write_text(json.dumps(row) + '\n')
+        actual = self.store.record_observation
+        def interrupted(**kwargs):
+            actual(**kwargs)
+            raise sqlite3.OperationalError('injected lost storage acknowledgement')
+        with patch.object(self.store, 'record_observation', side_effect=interrupted):
+            controller.observe(project, state, 63, catalog, schedule_store=self.store)
+        self.assertEqual(self.latest()['observation_count'], 1)
+        self.assertEqual(len(state['pending_schedule_observations']), 1)
+        controller.observe(project, state, 64, catalog, schedule_store=self.store)
+        self.assertFalse(state['pending_schedule_observations'])
+        self.assertEqual(self.latest()['observation_count'], 1)
+        self.assertEqual(self.latest()['last_observation']['received_at'], 63)
+        self.assertEqual(self.latest()['last_observation']['observed_at'], 63)
+        self.assertFalse(state.get('pending'))
+
+    def test_attention_invalid_receipt_is_not_retained_during_a_storage_outage(self):
+        self.send()
+        project, state, catalog, events = self.receipt_fixture()
+        row = self.follower_receipts(self.latest()['run_key'])[0]
+        row['ref'] = 'not-a-source-ref'
+        events.write_text(json.dumps(row) + '\n')
+        errors = []
+        with patch.object(self.store, 'record_observation', side_effect=OSError('injected outage')) as failed:
+            controller.observe(project, state, 63, catalog, schedule_store=self.store, errors=errors)
+        failed.assert_not_called()
+        self.assertFalse(state.get('pending_schedule_observations'))
+        self.assertFalse(errors[0]['retry_pending'])
+        self.assertFalse(state.get('pending'))
+
+
+    def test_attention_outage_attempts_storage_once_and_retains_later_receipts(self):
+        self.send()
+        key = self.latest()['run_key']
+        project, state, catalog, events = self.receipt_fixture()
+        rows = self.follower_receipts(key)
+        ordinary = {'kind': 'CHANGED', 'event_id': 'independent-during-outage', 'ref': SECOND}
+        events.write_text(''.join(json.dumps(row) + '\n' for row in [*rows, ordinary]))
+        with patch.object(self.store, 'record_observation', side_effect=sqlite3.OperationalError('persistent outage')) as failed:
+            controller.observe(project, state, 63, catalog, schedule_store=self.store)
+        failed.assert_called_once()
+        self.assertEqual(len(state['pending_schedule_observations']), 2)
+        self.assertEqual(len(state['pending']), 1)
+        controller.observe(project, state, 64, catalog, schedule_store=self.store)
+        self.assertFalse(state['pending_schedule_observations'])
+        self.assertEqual(self.latest()['observation_count'], 2)
+        self.assertEqual(self.latest()['attention'], 'error')
+        self.assertEqual(len(state['pending']), 1)
 
 
 if __name__ == '__main__':
