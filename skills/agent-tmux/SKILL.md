@@ -26,6 +26,18 @@ with its native timestamp; repeated unchanged observations do not refresh it. Ne
 maintain a session list or infer archive state from silence. For an immediate explicit
 update use `mesh-graph.mjs catalog update --session <agent:uuid> --summary "..."`.
 
+## Item schedules
+
+Use `bin/agent-mesh schedule list|show|add|pause|resume|run|remove --help` for the
+Mesh-owned item registry and `bin/mesh-graph.mjs query schedules` for its read-only
+projection. See [the controller reference](docs/session-controller.md) for private
+state configuration, trigger definitions, DST, catch-up and run evidence.
+The existing controller reserves timed occurrences; no extra daemon is needed.
+Until item responsible routing is available, managed runs stay pending with
+`undeliverable: no responsible`. Manual runs use a stable `--request-id` and never
+send or bypass pause/the controller fence. External schedules require a reason
+and remain observational. Removing an entry retires it and preserves history.
+
 ## Use Policy
 
 - In Codex Desktop, use native task capabilities for Codex-to-Codex work when

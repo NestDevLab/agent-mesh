@@ -28,8 +28,61 @@ class ControllerTest(unittest.TestCase):
                         'event_files': [str(self.events)], 'director_state': str(self.director)}
         self.now = dt.datetime(2026, 11, 3, 11, tzinfo=dt.timezone.utc).timestamp()
 
+    def test_new_event_file_after_baseline_keeps_first_complete_rows(self):
+        late = self.root / 'late.jsonl'
+        self.project['event_files'].append(str(late))
+        state = {}
+        c.observe(self.project, state, self.now)
+        self.assertEqual(state.get('pending', {}), {})
+        late.write_text('{"kind":"CHANGED","value":1}\n{"kind":"CHANGED","value":2}\n{"kind":')
+        c.observe(self.project, state, self.now + 1)
+        self.assertEqual([item['value']['value'] for item in state['pending'].values()], [1, 2])
+        c.observe(self.project, state, self.now + 2)
+        self.assertEqual(len(state['pending']), 2)
+
+    def test_legacy_baseline_keeps_first_rows_of_new_event_file(self):
+        late = self.root / 'late.jsonl'
+        self.project['event_files'] = [str(self.root / '*.jsonl')]
+        state = {}
+        c.observe(self.project, state, self.now)
+        state.pop('event_patterns')
+        state.pop('baseline_complete')  # state written by the previous controller
+        c.observe(self.project, state, self.now + 0.5)  # migrate pattern identities first
+        late.write_text('{"kind":"CHANGED","value":1}\n')
+        c.observe(self.project, state, self.now + 1)
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 1)
+
+    def test_new_pattern_baselines_old_rows_then_new_file_starts_at_zero(self):
+        state = {}
+        c.observe(self.project, state, self.now)
+        folder = self.root / 'incoming'
+        folder.mkdir()
+        (folder / 'old.jsonl').write_text('{"kind":"CHANGED","value":1}\n')
+        self.project['event_files'].append(str(folder / '*.jsonl'))
+        c.observe(self.project, state, self.now + 1)
+        self.assertFalse(state.get('pending'))
+        (folder / 'new.jsonl').write_text('{"kind":"CHANGED","value":2}\n')
+        c.observe(self.project, state, self.now + 2)
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 2)
+
+    def test_legacy_new_wildcard_does_not_replay_historical_sibling(self):
+        state = {}
+        c.observe(self.project, state, self.now)
+        state.pop('event_patterns')
+        state.pop('baseline_complete')
+        (self.root / 'historical.jsonl').write_text('{"kind":"CHANGED","value":1}\n')
+        self.project['event_files'].append(str(self.root / '*.jsonl'))
+        c.observe(self.project, state, self.now + 1)
+        self.assertFalse(state.get('pending'))
+        (self.root / 'new.jsonl').write_text('{"kind":"CHANGED","value":2}\n')
+        c.observe(self.project, state, self.now + 2)
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 2)
+
     def test_cycle_sync_after_handover_outside_plexus_and_observe_only_has_no_sync(self):
-        config = {'state': str(self.root / 'controller.json'), 'mesh_bin': str(self.root / 'installed-bin'),
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'), 'mesh_bin': str(self.root / 'installed-bin'),
                   'session': 'codex:controller', 'claim_id': 'claim-test', 'owner_project': 'global',
                   'projects': [self.project]}
         config_path = self.root / 'config.json'
@@ -140,7 +193,7 @@ class ControllerTest(unittest.TestCase):
         self.assertNotEqual(*keys)
         mode = self.root / 'mode'
         mode.write_text('claude')
-        config = {'state': str(self.root / 'controller.json'), 'mode_file': str(mode),
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'), 'mode_file': str(mode),
                   'mesh_bin': str(self.root), 'session': 'codex:self', 'projects': [alpha,beta]}
         c.save(config['state'], {'projects': {'alpha': states[0], 'beta': states[1]}})
         for project, identity, wake in zip([alpha,beta],keys,[False,True]):
@@ -161,7 +214,7 @@ class ControllerTest(unittest.TestCase):
     def test_refusal_and_explicit_unknown_receipt_reconciliation(self):
         mode = self.root / 'mode'
         mode.write_text('codex')
-        config = {'state': str(self.root / 'controller.json'), 'mode_file': str(mode),
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'), 'mode_file': str(mode),
                   'mesh_bin': str(self.root), 'session':'codex:self','projects':[self.project]}
         self.director.write_text(json.dumps({'threads': {'due': {'wait':{'until':self.now}}}}))
         catalog = {'sessions':[{'runtime':'codex','sessionId':'codex:target','claims':[{
@@ -268,7 +321,7 @@ class ControllerTest(unittest.TestCase):
     def test_durable_pending_and_no_blind_retry_after_unknown_enqueue(self):
         mode = self.root / 'mode'
         mode.write_text('codex')
-        config = {'state': str(self.root / 'controller.json'), 'mode_file': str(mode), 'mesh_bin': str(self.root),
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'), 'mode_file': str(mode), 'mesh_bin': str(self.root),
                   'session': 'codex:self', 'projects': [self.project]}
         catalog = {'sessions': [{'runtime': 'codex', 'sessionId': 'codex:target', 'claims': [{
             'role': 'director', 'project': 'example', 'status': 'active', 'expiresAt': self.now + 100}]}]}
