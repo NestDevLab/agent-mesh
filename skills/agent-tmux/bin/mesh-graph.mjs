@@ -60,6 +60,7 @@ const QUERIES = {
 const { values, positionals } = parseArgs({
   options: {
     state: { type: "string" },
+    "schedule-state": { type: "string" },
     session: { type: "string" },
     project: { type: "string" },
     archive: { type: "string" },
@@ -119,7 +120,7 @@ if (values.help || positionals.length === 0) {
 }
 const command = positionals[0];
 const subcommand = positionals[1];
-const SUBCOMMANDS = { links: ["verify"], cloud: ["register", "get"], catalog: ["register", "update", "list", "backfill"], role: ["claim", "heartbeat", "check", "release", "run", "maintain", "list"], ledger: ["sync"], ref: ["add", "remove"], edge: ["end"], query: [...Object.keys(QUERIES), "view", "changes"] };
+const SUBCOMMANDS = { links: ["verify"], cloud: ["register", "get"], catalog: ["register", "update", "list", "backfill"], role: ["claim", "heartbeat", "check", "release", "run", "maintain", "list"], ledger: ["sync"], ref: ["add", "remove"], edge: ["end"], query: [...Object.keys(QUERIES), "view", "changes", "schedules"] };
 if (SUBCOMMANDS[command]) {
   if (positionals.length !== 2) fail(`${command} requires exactly one operation: ${SUBCOMMANDS[command].join(", ")}`);
 } else if (command === "link" && positionals.length === 2) {
@@ -217,6 +218,14 @@ try {
       printResult(syncLedgerLinks(stateDir, values), { ...values, json: true });
       break;
     case "query": {
+      if (subcommand === "schedules") {
+        const script = fileURLToPath(new URL("./mesh-schedules.py", import.meta.url));
+        const args = ["-B", script, "list", "--json", ...(values["schedule-state"] ? ["--state", values["schedule-state"]] : [])];
+        const read = spawnSync("python3", args, { encoding: "utf8", timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+        if (read.status !== 0) throw new Error(read.stderr || "Schedule projection unavailable");
+        process.stdout.write(read.stdout);
+        break;
+      }
       if (values.format !== undefined && !["json", "md"].includes(values.format)) throw new Error("format must be json or md");
       if (values.format === "md" && (subcommand !== "view" || values.json)) throw new Error("Markdown format requires query view without --json");
       const profile = subcommand === "view" ? readViewProfile(values.config) : undefined;

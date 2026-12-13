@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Trusted local schedule administration. Run reserves work; it never sends."""
+import argparse
+import json
+import sqlite3
+import sys
+
+sys.dont_write_bytecode = True
+from mesh_schedule_store import ScheduleStore
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--state', help='Private Mesh schedule state directory')
+    common.add_argument('--json', action='store_true')
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest='command', required=True)
+    commands.add_parser('list', parents=[common])
+    for name in ('show', 'pause', 'resume', 'remove', 'run'):
+        sub = commands.add_parser(name, parents=[common])
+        sub.add_argument('id')
+        if name == 'run':
+            sub.add_argument('--request-id', required=True, help='Stable idempotency key for this manual request')
+    add = commands.add_parser('add', parents=[common])
+    add.add_argument('--file', required=True, help='JSON definition file, or - for stdin')
+    args = cli.parse_args()
+    store = ScheduleStore(args.state)
+    if args.command == 'list':
+        result = store.projection()
+    elif args.command == 'show':
+        result = store.show(args.id)
+    elif args.command == 'add':
+        if args.file == '-':
+            raw = sys.stdin.read(65537)
+        else:
+            with open(args.file) as stream:
+                raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError('definition too large')
+        result = store.add(json.loads(raw))
+    elif args.command == 'run':
+        result = {'run_key': store.run(args.id, args.request_id)}
+    else:
+        result = store.change(args.id, args.command)
+    # Stable machine-readable projection is also suitable for local Plexus readers.
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, sqlite3.Error) as error:
+        print('agent-mesh schedule: ' + str(error), file=sys.stderr)
+        sys.exit(2)
