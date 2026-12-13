@@ -42,14 +42,29 @@ class ControllerTest(unittest.TestCase):
 
     def test_legacy_baseline_keeps_first_rows_of_new_event_file(self):
         late = self.root / 'late.jsonl'
-        self.project['event_files'].append(str(late))
+        self.project['event_files'] = [str(self.root / '*.jsonl')]
         state = {}
         c.observe(self.project, state, self.now)
+        state.pop('event_patterns')
         state.pop('baseline_complete')  # state written by the previous controller
         late.write_text('{"kind":"CHANGED","value":1}\n')
         c.observe(self.project, state, self.now + 1)
         self.assertEqual(len(state['pending']), 1)
         self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 1)
+
+    def test_new_pattern_baselines_old_rows_then_new_file_starts_at_zero(self):
+        state = {}
+        c.observe(self.project, state, self.now)
+        folder = self.root / 'incoming'
+        folder.mkdir()
+        (folder / 'old.jsonl').write_text('{"kind":"CHANGED","value":1}\n')
+        self.project['event_files'].append(str(folder / '*.jsonl'))
+        c.observe(self.project, state, self.now + 1)
+        self.assertFalse(state.get('pending'))
+        (folder / 'new.jsonl').write_text('{"kind":"CHANGED","value":2}\n')
+        c.observe(self.project, state, self.now + 2)
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 2)
 
     def test_cycle_sync_after_handover_outside_plexus_and_observe_only_has_no_sync(self):
         config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'), 'mesh_bin': str(self.root / 'installed-bin'),

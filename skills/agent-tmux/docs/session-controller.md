@@ -137,7 +137,10 @@ node bin/mesh-graph.mjs query schedules --schedule-state '<private-registry>'
 `--state <private-registry>` selects a registry for each schedule subcommand.
 List/show and the Plexus query only read; they do not initialize missing state.
 The query exposes managed and external entries, their next run, last attempt,
-last delivery, last verified success, last outcome and run history. Removal
+last delivery, last verified success, last outcome, latest run and total run
+count. List/query never load the complete history. Show returns the most recent
+50 records by default; `show example --limit 100` selects 1..1000 recent records.
+All records stay on disk. Removal
 retires the definition without deleting history or allowing identity reuse.
 Repeat a manual request with the same request ID to recover its original run key.
 A new request ID represents a distinct intentional run.
@@ -181,8 +184,17 @@ A local time inside a DST gap advances to the first valid minute. A folded time
 runs at its first occurrence, once. After downtime, the controller coalesces to
 one latest occurrence: within `catchup_window` it stays pending; outside that
 window a missed record is retained. The next interval remains on its original
-anchor. Paused/disabled/retired entries cannot reserve or admit runs. Resume lets
-the next controller step apply the same catch-up rule.
+anchor. When a newer timed trigger is recorded, older never-attempted timed
+pending runs become terminal `superseded`; manual and attempted runs are retained.
+Only the latest timed occurrence can be admitted, even if an older proven refusal
+still has a backoff receipt. Exhausted retries are terminal `exhausted`.
+
+Paused triggers are recorded at their coalesced occurrence time as terminal
+`suppressed: paused`, and the cursor advances. Pausing also suppresses existing
+pending runs, so they cannot be delivered late after resume. In-flight, unknown
+and delivered runs are never superseded or cancelled by pause. Resume records any
+remaining paused triggers before resuming; it starts from the next occurrence,
+without paused catch-up. Disabled and retired definitions do not admit runs.
 
 The internal admission API commits `dispatching` before any future enqueue.
 Restarting an uncertain dispatch never makes it eligible again. Only a proven
@@ -201,5 +213,15 @@ change. A stopped-controller alarm requires an independently deployed observer;
 it is outside this controller and source change.
 
 On initial observation, existing event files baseline at their complete EOF.
-Files first appearing after that baseline start at byte zero, so their first
-complete rows are observed. Incomplete rows still wait for the next cycle.
+Each configured event pattern has its own baseline: files present when that
+pattern is first configured start at complete EOF. Files appearing later under a
+known pattern start at byte zero, preserving their first complete rows. Adding a
+new pattern never replays its historical files. Legacy state recognizes known
+patterns from saved file cursors without replaying new patterns. Incomplete rows
+still wait for the next cycle.
+
+Registry errors appear in `last_cycle.errors` without preventing existing project
+observations. Entry errors include the schedule ID; an entry savepoint preserves
+other entries and their reservations. A registry-wide error is reported with
+component `schedules`. Read-only callers receive explicit errors for invalid state;
+no error is silently treated as a successful cycle.

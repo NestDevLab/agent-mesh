@@ -174,10 +174,21 @@ class ScheduleStore:
                 db.execute('''CREATE TABLE runs (run_key TEXT PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES entries(id),
                             occurrence REAL NOT NULL, created_at REAL NOT NULL, state TEXT NOT NULL, outcome TEXT,
                             attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL, last_attempt REAL,
-                            last_delivery REAL, last_verified_success REAL, evidence TEXT)''')
-                db.execute('PRAGMA user_version=1')
-            elif version != 1:
+                            last_delivery REAL, last_verified_success REAL, evidence TEXT, origin TEXT NOT NULL)''')
+                version = 2
+                db.execute('PRAGMA user_version=2')
+            elif version == 1 and write:
+                db.execute("ALTER TABLE runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'")
+                for run in db.execute('SELECT run_key,entry_id,occurrence FROM runs').fetchall():
+                    if run['run_key'] == self._run_key(run['entry_id'], ['due', run['occurrence']]):
+                        db.execute("UPDATE runs SET origin='timed' WHERE run_key=?", (run['run_key'],))
+                version = 2
+                db.execute('PRAGMA user_version=2')
+            elif version not in (1, 2):
                 raise ValueError('unsupported schedule schema')
+            if write:
+                db.execute('CREATE INDEX IF NOT EXISTS runs_recent ON runs(entry_id,created_at DESC,run_key DESC)')
+                db.execute('CREATE INDEX IF NOT EXISTS runs_occurrence ON runs(entry_id,origin,occurrence)')
             yield db
             db.commit()
         finally:
@@ -198,7 +209,8 @@ class ScheduleStore:
             raise ValueError('schedule not found')
         return row, json.loads(row['definition'])
 
-    def change(self, identity, action):
+    def change(self, identity, action, now=None):
+        now = time.time() if now is None else finite(now, 'clock')
         with self.transaction(True) as db:
             row, value = self._entry(db, identity)
             if row['retired']:
@@ -206,6 +218,11 @@ class ScheduleStore:
             if action == 'remove':
                 db.execute('UPDATE entries SET retired=1 WHERE id=?', (identity,))
             elif action in {'pause', 'resume'}:
+                if action == 'resume' and value['paused']:
+                    due = db.execute('SELECT next_run FROM cursors WHERE entry_id=?', (identity,)).fetchone()[0]
+                    self._scan_entry(db, row, value, due, now)
+                if action == 'pause':
+                    db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending'", (identity,))
                 value['paused'] = action == 'pause'
                 db.execute('UPDATE entries SET definition=? WHERE id=?', (json.dumps(value, sort_keys=True), identity))
             else:
@@ -213,13 +230,24 @@ class ScheduleStore:
         return self.show(identity)
 
     @staticmethod
-    def _create_run(db, value, occurrence, identity, now, missed=False):
-        key = hashlib.sha256(json.dumps([value['id'], identity], separators=(',', ':')).encode()).hexdigest()
-        db.execute('''INSERT OR IGNORE INTO runs
-                    (run_key,entry_id,occurrence,created_at,state,outcome)
-                    VALUES (?, ?, ?, ?, ?, ?)''',
-                   (key, value['id'], occurrence, now, 'missed' if missed else 'pending',
-                    'missed: catch-up window' if missed else 'undeliverable: no responsible'))
+    def _run_key(identity, occurrence):
+        return hashlib.sha256(json.dumps([identity, occurrence], separators=(',', ':')).encode()).hexdigest()
+
+    @classmethod
+    def _create_run(cls, db, value, occurrence, identity, now, missed=False, suppressed=False):
+        key = cls._run_key(value['id'], identity)
+        origin = 'timed' if identity[0] == 'due' else 'manual'
+        if origin == 'timed':
+            db.execute("""UPDATE runs SET state='superseded',outcome='superseded: newer trigger',next_attempt=NULL
+                          WHERE entry_id=? AND origin='timed' AND state='pending' AND attempts=0 AND occurrence<?""",
+                       (value['id'], occurrence))
+        state = 'suppressed' if suppressed else 'missed' if missed else 'pending'
+        outcome = ('suppressed: paused' if suppressed else 'missed: catch-up window' if missed
+                   else 'undeliverable: no responsible')
+        db.execute("""INSERT OR IGNORE INTO runs
+                    (run_key,entry_id,occurrence,created_at,state,outcome,origin)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (key, value['id'], occurrence, now, state, outcome, origin))
         return key
 
     def run(self, identity, request_id, now=None):
@@ -232,32 +260,53 @@ class ScheduleStore:
             key = self._create_run(db, value, now, ['manual', request_id], now)
         return key
 
-    def scan(self, now=None):
-        """Reserve at most one coalesced latest occurrence per entry, without dispatch."""
+    def _scan_entry(self, db, row, value, due, now):
+        if row['retired'] or value['kind'] != 'managed' or not value['enabled'] or due is None or due > now:
+            return None
+        trigger = value['trigger']
+        if trigger['kind'] == 'interval':
+            occurrence = due + math.floor((now - due) / trigger['seconds']) * trigger['seconds']
+            following = occurrence + trigger['seconds']
+        elif trigger['kind'] == 'local':
+            zone = ZoneInfo(trigger['timezone'])
+            day = datetime.fromtimestamp(now, zone).date()
+            occurrence = local_instant(day, trigger['time'], zone)
+            if occurrence > now:
+                occurrence = local_instant(day - timedelta(days=1), trigger['time'], zone)
+            following = next_local(trigger, now)
+        else:
+            raise ValueError('event source cannot have a timed cursor')
+        key = self._create_run(db, value, occurrence, ['due', occurrence], now,
+                               missed=now - occurrence > value['catchup_window'], suppressed=value['paused'])
+        db.execute('UPDATE cursors SET next_run=? WHERE entry_id=?', (following, row['id']))
+        return key
+
+    def scan(self, now=None, *, errors=None):
+        """Reserve one coalesced latest trigger per entry; isolate malformed entries."""
         now = time.time() if now is None else finite(now, 'clock')
         if not self.path.exists() and not self.path.is_symlink():
             return []
+        own_errors = errors is None
+        errors = [] if errors is None else errors
         keys = []
         with self.transaction(True) as db:
-            for row in db.execute('SELECT e.*, c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id').fetchall():
-                value = json.loads(row['definition'])
-                due = row['next_run']
-                if row['retired'] or value['kind'] != 'managed' or value['paused'] or not value['enabled'] or due is None or due > now:
-                    continue
-                trigger = value['trigger']
-                if trigger['kind'] == 'interval':
-                    occurrence = due + math.floor((now - due) / trigger['seconds']) * trigger['seconds']
-                    following = occurrence + trigger['seconds']
-                else:
-                    zone = ZoneInfo(trigger['timezone'])
-                    day = datetime.fromtimestamp(now, zone).date()
-                    occurrence = local_instant(day, trigger['time'], zone)
-                    if occurrence > now:
-                        occurrence = local_instant(day - timedelta(days=1), trigger['time'], zone)
-                    following = next_local(trigger, now)
-                keys.append(self._create_run(db, value, occurrence, ['due', occurrence], now,
-                                             now - occurrence > value['catchup_window']))
-                db.execute('UPDATE cursors SET next_run=? WHERE entry_id=?', (following, row['id']))
+            rows = db.execute('SELECT e.*, c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id').fetchall()
+            for row in rows:
+                db.execute('SAVEPOINT schedule_entry')
+                try:
+                    value = definition(json.loads(row['definition']), now)
+                    if value['id'] != row['id']:
+                        raise ValueError('schedule identity mismatch')
+                    key = self._scan_entry(db, row, value, row['next_run'], now)
+                    if key is not None:
+                        keys.append(key)
+                except (ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as error:
+                    db.execute('ROLLBACK TO schedule_entry')
+                    errors.append({'schedule': row['id'], 'error': str(error)})
+                finally:
+                    db.execute('RELEASE schedule_entry')
+        if own_errors and errors:
+            raise ValueError('schedule scan errors: ' + json.dumps(errors))
         return keys
 
     def begin_attempt(self, key, now):
@@ -271,6 +320,10 @@ class ScheduleStore:
             if (row['retired'] or value['paused'] or not value['enabled'] or value['kind'] != 'managed'
                     or run['state'] != 'pending' or run['attempts'] >= value['max_attempts']
                     or run['next_attempt'] is not None and run['next_attempt'] > now):
+                return False
+            if run['origin'] == 'timed' and db.execute(
+                    "SELECT 1 FROM runs WHERE entry_id=? AND origin='timed' AND occurrence>? LIMIT 1",
+                    (run['entry_id'], run['occurrence'])).fetchone():
                 return False
             db.execute("UPDATE runs SET state='dispatching', attempts=attempts+1,last_attempt=?,next_attempt=NULL WHERE run_key=?", (now, key))
             return True
@@ -298,27 +351,41 @@ class ScheduleStore:
             elif outcome == 'refused' and proven_pre_enqueue is True:
                 exhausted = run['attempts'] >= value['max_attempts']
                 retry = None if exhausted else now + value['backoff_seconds'] * 2 ** (run['attempts'] - 1)
-                db.execute("UPDATE runs SET state='pending',outcome=?,next_attempt=? WHERE run_key=?", ('retry exhausted' if exhausted else 'refused before enqueue', retry, key))
+                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=? WHERE run_key=?", ('exhausted' if exhausted else 'pending', 'retry exhausted' if exhausted else 'refused before enqueue', retry, key))
             else:
                 db.execute("UPDATE runs SET state='unknown',outcome='unknown enqueue outcome',next_attempt=NULL WHERE run_key=?", (key,))
+
+    @staticmethod
+    def _project_entry(db, row, limit=None):
+        value = json.loads(row['definition'])
+        latest_row = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT 1', (row['id'],)).fetchone()
+        latest = dict(latest_row) if latest_row else None
+        aggregate = dict(db.execute("""SELECT count(*) AS run_count, max(last_attempt) AS last_attempt,
+                         max(last_delivery) AS last_delivery, max(last_verified_success) AS last_verified_success
+                         FROM runs WHERE entry_id=?""", (row['id'],)).fetchone())
+        result = {**value, 'retired': bool(row['retired']), 'destination': {'lead_group_of': value['item_ref']},
+                  'next_run': None if row['retired'] else row['next_run'], **aggregate,
+                  'last_outcome': latest['outcome'] if latest else None, 'latest_run': latest}
+        if limit is not None:
+            recent = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT ?',
+                                (row['id'], limit)).fetchall()
+            result['runs'] = [dict(run) for run in reversed(recent)]
+        return result
 
     def projection(self):
         with self.transaction() as db:
             result = []
             if db is not None:
-                for row in db.execute('SELECT e.*,c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id ORDER BY e.id'):
-                    value = json.loads(row['definition'])
-                    runs = [dict(r) for r in db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at,run_key', (row['id'],))]
-                    latest = runs[-1] if runs else {}
-                    result.append({**value, 'retired': bool(row['retired']), 'destination': {'lead_group_of': value['item_ref']},
-                                   'next_run': None if row['retired'] else row['next_run'],
-                                   **{field: max((r[field] for r in runs if r[field] is not None), default=None)
-                                      for field in ('last_attempt', 'last_delivery', 'last_verified_success')},
-                                   'last_outcome': latest.get('outcome'), 'runs': runs})
+                rows = db.execute('SELECT e.*,c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id ORDER BY e.id')
+                for row in rows:
+                    result.append(self._project_entry(db, row))
             return {'schema': SCHEMA, 'entries': result}
 
-    def show(self, identity):
-        for entry in self.projection()['entries']:
-            if entry['id'] == identity:
-                return entry
-        raise ValueError('schedule not found')
+    def show(self, identity, limit=50):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('history limit must be between 1 and 1000')
+        with self.transaction() as db:
+            row = db.execute('SELECT e.*,c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id WHERE e.id=?', (identity,)).fetchone() if db else None
+            if row is None:
+                raise ValueError('schedule not found')
+            return self._project_entry(db, row, limit)

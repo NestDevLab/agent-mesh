@@ -97,7 +97,7 @@ def observe(project, state, now, catalog=None, snapshots=None):
         state['last_input_at'] = now
         add(kind, value, [source, sequence])
 
-    baseline_complete = state.get('baseline_complete', 'ledger' in state)
+    legacy_baseline = 'event_patterns' not in state and 'ledger' in state
     hashes = {}
     for pattern in project.get('ledger', []):
         import glob
@@ -111,14 +111,26 @@ def observe(project, state, now, catalog=None, snapshots=None):
 
     # External inbox/follower/CI adapters append JSONL. Bootstrap at EOF to avoid
     # replaying historical work; incomplete rows remain for the next iteration.
-    shared = project.get('shared_event_files', [])
-    for filename in project.get('event_files', []) + shared:
-        path = Path(filename).expanduser()
-        if not path.exists():
-            continue
+    import fnmatch
+    import glob
+    patterns = state.setdefault('event_patterns', {})
+    paths = {}
+    for scope, configured in [('project', project.get('event_files', [])), ('shared', project.get('shared_event_files', []))]:
+        for pattern in configured:
+            expanded = os.path.expanduser(pattern)
+            identity = json.dumps([scope, expanded])
+            known = identity in patterns or (legacy_baseline and any(
+                fnmatch.fnmatch(path, expanded) for path in state.get('cursors', {})))
+            for filename in sorted(glob.glob(expanded, recursive=True)):
+                previous = paths.get(filename, {'known': False, 'shared': False})
+                paths[filename] = {'known': previous['known'] or known,
+                                   'shared': previous['shared'] or scope == 'shared'}
+            patterns[identity] = True
+    for filename, pattern_state in paths.items():
+        path = Path(filename)
         data = path.read_bytes()
         end = data.rfind(b'\n') + 1
-        cursor = state.setdefault('cursors', {}).get(str(path), 0 if baseline_complete else None)
+        cursor = state.setdefault('cursors', {}).get(str(path), 0 if pattern_state['known'] else None)
         if cursor is not None:
             if cursor > end:
                 raise RuntimeError(f'event log truncated: {path}')
@@ -131,7 +143,7 @@ def observe(project, state, now, catalog=None, snapshots=None):
                     continue
                 if item.get('kind') in {'OPENED', 'SELECTED'}:
                     continue
-                if filename in shared:
+                if pattern_state['shared']:
                     owner = next((r.get('project') for r in (catalog or {}).get('sessions', [])
                                   if r['sessionId'] == item.get('ref')), None)
                     if item.get('project', owner) != project['id']:
@@ -274,8 +286,12 @@ def step(config, deliver=True, now=None):
     report = {'at': now, 'mode': mode, 'projects': {}, 'errors': []}
     # This runs inside the existing role-run fence. No responsible resolver exists
     # yet: reserve durable pending work, never fall back to project routing.
-    registry = ScheduleStore(config.get('schedule_state'))
-    report['schedules'] = {'reserved': registry.scan(now), 'dispatch': 'undeliverable: no responsible'}
+    report['schedules'] = {'reserved': [], 'dispatch': 'undeliverable: no responsible'}
+    try:
+        registry = ScheduleStore(config.get('schedule_state'))
+        report['schedules']['reserved'] = registry.scan(now, errors=report['errors'])
+    except Exception as error:
+        report['errors'].append({'component': 'schedules', 'error': str(error)})
     dispatched = False
     for project in config['projects']:
         ps = state['projects'].setdefault(project['id'], {})

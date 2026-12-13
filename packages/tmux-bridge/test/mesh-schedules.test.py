@@ -40,6 +40,73 @@ class ScheduleTest(unittest.TestCase):
     def runs(self):
         return self.store.show('example')['runs']
 
+    def test_new_timed_occurrence_supersedes_only_unattempted_timed_pending(self):
+        self.store.add(entry(), 1)
+        manual = self.store.run('example', 'manual', 10)
+        first = self.store.scan(60)[0]
+        second = self.store.scan(120)[0]
+        records = {r['run_key']: r for r in self.runs()}
+        self.assertEqual(records[first]['state'], 'superseded')
+        self.assertEqual(records[manual]['state'], 'pending')
+        self.assertEqual(records[second]['state'], 'pending')
+        self.assertFalse(self.store.begin_attempt(first, 121))
+        self.store.begin_attempt(second, 121)
+        self.store.scan(180)
+        self.assertEqual({r['run_key']: r for r in self.runs()}[second]['state'], 'dispatching')
+
+    def test_exhausted_retry_is_terminal(self):
+        self.store.add(entry(max_attempts=1), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'refused', 61, proven_pre_enqueue=True)
+        self.assertEqual(self.runs()[0]['state'], 'exhausted')
+
+    def test_paused_trigger_is_recorded_and_pending_never_revives(self):
+        self.store.add(entry(), 1)
+        old = self.store.scan(60)[0]
+        self.store.change('example', 'pause')
+        self.store.scan(120)
+        self.assertEqual(self.runs()[-1]['state'], 'suppressed')
+        self.assertEqual(self.runs()[-1]['outcome'], 'suppressed: paused')
+        self.assertEqual(self.store.show('example')['next_run'], 180)
+        self.store.change('example', 'resume', now=121)
+        self.assertFalse(self.store.begin_attempt(old, 121))
+        self.assertEqual(self.store.scan(121), [])
+
+    def test_registry_failure_does_not_stop_project_observations(self):
+        config = self.config(1)
+        director = self.root / 'director.json'
+        director.write_text('{}')
+        config['projects'] = [{'id': 'example', 'director_state': str(director)}]
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'), \
+                patch.object(controller.ScheduleStore, 'scan', side_effect=ValueError('broken registry')):
+            report = controller.step(config, now=60)
+        self.assertEqual(report['projects']['example'], 'quiet')
+        self.assertIn('broken registry', str(report['errors']))
+
+    def test_invalid_entry_does_not_stop_other_entries(self):
+        self.store.add(entry(id='broken'), 1)
+        self.store.add(entry(), 1)
+        with self.store.transaction(True) as db:
+            db.execute("UPDATE entries SET definition='{}' WHERE id='broken'")
+        errors = []
+        self.assertEqual(len(self.store.scan(60, errors=errors)), 1)
+        self.assertEqual(errors[0]['schedule'], 'broken')
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_list_is_summary_show_is_bounded_and_disk_history_preserved(self):
+        self.store.add(entry(), 1)
+        for number in range(60):
+            self.store.run('example', 'request-' + str(number), 10 + number)
+        summary = self.store.projection()['entries'][0]
+        self.assertNotIn('runs', summary)
+        self.assertEqual(summary['run_count'], 60)
+        self.assertEqual(summary['latest_run']['occurrence'], 69)
+        self.assertEqual(len(self.store.show('example')['runs']), 50)
+        self.assertEqual(len(self.store.show('example', limit=3)['runs']), 3)
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM runs').fetchone()[0], 60)
+
     def test_amsterdam_spring_gap_first_valid_and_autumn_fold_once(self):
         trigger = {'kind': 'local', 'time': '02:30', 'timezone': 'Europe/Amsterdam'}
         for before, due, following in [
@@ -70,8 +137,8 @@ class ScheduleTest(unittest.TestCase):
         self.store.add(entry(catchup_window=5), 1)
         self.store.scan(63)
         self.store.scan(130)
-        self.assertEqual([r['state'] for r in self.runs()], ['pending', 'missed'])
-        self.assertEqual(self.runs()[0]['outcome'], 'undeliverable: no responsible')
+        self.assertEqual([r['state'] for r in self.runs()], ['superseded', 'missed'])
+        self.assertEqual(self.runs()[0]['outcome'], 'superseded: newer trigger')
         self.assertEqual(self.runs()[1]['occurrence'], 120)
         self.assertFalse(self.store.begin_attempt(self.runs()[1]['run_key'], 130))
         self.assertEqual(self.store.scan(130), [])
@@ -81,11 +148,11 @@ class ScheduleTest(unittest.TestCase):
         key = self.store.scan(60)[0]
         self.store.change('example', 'pause')
         self.assertFalse(self.store.begin_attempt(key, 60))
-        self.assertEqual(self.store.scan(120), [])
+        self.assertEqual(len(self.store.scan(120)), 1)
         with self.assertRaises(ValueError):
             self.store.run('example', 'paused', 120)
-        self.store.change('example', 'resume')
-        self.assertTrue(self.store.begin_attempt(key, 121))
+        self.store.change('example', 'resume', now=121)
+        self.assertFalse(self.store.begin_attempt(key, 121))
 
     def test_manual_idempotency_same_admission_path_and_retirement_keeps_history(self):
         self.store.add(entry(), 1)
@@ -175,6 +242,24 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(report['schedules']['reserved'], [])
         self.assertFalse(self.store.root.exists())
 
+    def test_resume_without_scans_consumes_paused_triggers(self):
+        self.store.add(entry(), 1)
+        self.store.change('example', 'pause', now=10)
+        self.store.change('example', 'resume', now=130)
+        self.assertEqual(self.runs()[-1]['state'], 'suppressed')
+        self.assertEqual(self.runs()[-1]['occurrence'], 120)
+        self.assertEqual(self.store.scan(131), [])
+        self.assertEqual(self.store.show('example')['next_run'], 180)
+
+    def test_new_trigger_does_not_retry_an_older_refusal(self):
+        self.store.add(entry(), 1)
+        old = self.store.scan(60)[0]
+        self.store.begin_attempt(old, 60)
+        self.store.finish_attempt(old, 'refused', 61, proven_pre_enqueue=True)
+        newer = self.store.scan(120)[0]
+        self.assertFalse(self.store.begin_attempt(old, 121))
+        self.assertTrue(self.store.begin_attempt(newer, 121))
+
     def test_external_and_event_definitions_visible_without_timed_dispatch(self):
         self.store.add(entry(kind='external', reason='Owned by a separate watchdog'), 1)
         self.store.add(entry(id='event-input', trigger={'kind': 'event', 'source': 'adapter:changes'}), 1)
@@ -207,7 +292,8 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(cli('list')['entries'], [])
         self.assertFalse(self.store.root.exists())
         cli('add', '--file', '-', value=entry())
-        cli('show', 'example')
+        self.assertEqual(cli('show', 'example', '--limit', '3')['runs'], [])
+        cli('show', 'example', '--limit', '1001', okay=False)
         one = cli('run', 'example', '--request-id', 'request-1')
         self.assertEqual(cli('run', 'example', '--request-id', 'request-1'), one)
         cli('pause', 'example')

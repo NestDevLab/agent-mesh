@@ -19,6 +19,8 @@ def main():
     for name in ('show', 'pause', 'resume', 'remove', 'run'):
         sub = commands.add_parser(name, parents=[common])
         sub.add_argument('id')
+        if name == 'show':
+            sub.add_argument('--limit', type=int, default=50, help='Recent run history, 1..1000 (default 50)')
         if name == 'run':
             sub.add_argument('--request-id', required=True, help='Stable idempotency key for this manual request')
     add = commands.add_parser('add', parents=[common])
@@ -28,7 +30,7 @@ def main():
     if args.command == 'list':
         result = store.projection()
     elif args.command == 'show':
-        result = store.show(args.id)
+        result = store.show(args.id, args.limit)
     elif args.command == 'add':
         if args.file == '-':
             raw = sys.stdin.read(65537)
