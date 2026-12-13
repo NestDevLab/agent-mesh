@@ -31,25 +31,36 @@ Ledger links require a granted ref and a visible session. The views omit
 paths, host labels, raw session summaries and link evidence.
 
 Read changes with the returned `next_cursor`. Cursor scope includes the
-principal, grants, workspace and normalized ref filter. Session seeds and
-depth select the snapshot's expansion. With a ref filter, the cursor also
-keeps the session membership of the returned snapshot across pages. Session
-and lineage effects can match a session in that original snapshot, including
-an expanded neighbour that no longer has a path to the ref, or a session
-with a current open link to a selected ref. Ledger-link effects still match
-the selected refs. Without a ref filter, the feed covers the authorized
-workspace. Current grants and the same alias and edge endpoint rules apply
-during replay. Each page returns at most `limit` events. A page may end within
-a source record, in which case the next request resumes at its remaining
-admitted effects.
+principal, grants, workspace and normalized ref filter. The cursor carries
+the original session seeds, depth, and snapshot size limit. Read changes
+using the same ref filter. A ref seed contributes a ledger row while it
+has an open link to an admitted session.
 
-`seq` counts admitted effects from this snapshot cursor. It starts at one
-and continues on subsequent pages. `eventId` identifies an effect across
-retries and page sizes, independent of other effects in its source record.
-Use it to deduplicate and refresh the subgraph when its relationships change.
-An empty page returns the supplied cursor unchanged, including when retained
-records contain only filtered effects. The reader streams retained records
-and reconstructs the graph state needed for admission.
+Session and lineage effects can match a member of the original ref-filtered
+snapshot or a session with an open link to a selected ref. A ledger-link
+effect can match any granted ref when its subject was in that snapshot.
+Without a ref filter, typed effects cover the authorized workspace.
+Current grants and the same alias and edge endpoint rules apply throughout.
+
+For each retained source record that changes the scoped snapshot, replay
+returns an admitted effect or a `snapshot.invalidated` event. This covers
+changes to session, lineage, link and ledger rows, and transitions across
+the snapshot size limit. The invalidation carries only `eventId`, `seq`,
+`at` and `type`. Treat a page with events as a signal to refresh the snapshot
+with its original selection. Typed events describe graph activity and can
+also arrive when the snapshot payload stays the same.
+
+Each page returns at most `limit` events. A page may end within a source
+record and the next request resumes at its remaining admitted effects.
+`seq` counts delivered effects from the snapshot cursor, beginning at one.
+`eventId` identifies an effect across retries and page sizes. An empty page
+returns the supplied cursor unchanged.
+
+The reader streams retained records over the compacted active baseline.
+It keeps current nodes, open links and active edges in memory, and skips
+historical rows. It checks the snapshot generation by file identity after
+reading the journal. If compaction replaces that generation during replay,
+the read fails and can be retried from the supplied cursor.
 
 HTTP 409 `cursor_stale` means the cursor is incompatible, predates retained
 history, or belongs to a previous gateway process. Obtain a fresh snapshot.

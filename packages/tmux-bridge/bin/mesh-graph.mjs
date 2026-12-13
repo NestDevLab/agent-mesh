@@ -31,6 +31,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import * as plexus from "./plexus.mjs";
+import { withReplaySnapshot } from "./replay-snapshot.mjs";
 import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId } from "./session-catalog.mjs";
 
 import { linkTargets, successor, verifyLinks } from "./session-links.mjs";
@@ -1793,18 +1794,14 @@ function runQuery(statePath, name, options, profile) {
   if (name === "changes") {
     // Quiet head uses the existing validated checkpoint, never a second cache.
     if (query.initial !== undefined) return plexus.changes(loadGraph(statePath), [], query, scope);
-    const snapshot = readSnapshot(statePath);
     if (scope?.exact) {
-      if (snapshot?.graph.unnumbered) throw new Error("numbered graph required for replay");
-      const events = readNumberedChanges(statePath, snapshot?.graph.lastSeq || 0);
-      const result = plexus.changes(snapshot?.graph || null, events, query, scope);
-      // Compaction replaces the snapshot before replacing the retained stream.
-      // Fail a mixed read so the caller can retry from the same cursor.
-      if (snapshot?.lastEventId !== readSnapshot(statePath)?.lastEventId) {
-        throw new Error("graph compacted during change read");
-      }
-      return result;
+      return withReplaySnapshot(join(statePath, "snapshot.json"), GRAPH_SCHEMA, graph => {
+        if (graph?.unnumbered) throw new Error("numbered graph required for replay");
+        const events = readNumberedChanges(statePath, graph?.lastSeq || 0);
+        return plexus.changes(graph, events, query, scope);
+      });
     }
+    const snapshot = readSnapshot(statePath);
     const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
     return plexus.changes(snapshot?.graph || null, events, query, scope);
   }
@@ -1813,8 +1810,8 @@ function runQuery(statePath, name, options, profile) {
     if (graph.unnumbered || !graph.migrated) throw new Error("numbered graph required for replay");
     const result = plexus.subgraph(graph, query, scope);
     if (result.tooLarge) return result;
-    const snapshotSessions = scope?.exact && Array.isArray(query.refs) ? result.sessions.map(session => session.sessionId) : undefined;
-    return { ...result, cursor: plexus.changes(graph, [], { initial: "head", snapshotSessions }, scope).cursor };
+    const snapshot = scope?.exact ? { ...query, members: result.sessions.map(session => session.sessionId) } : undefined;
+    return { ...result, cursor: plexus.changes(graph, [], { initial: "head", snapshot }, scope).cursor };
   }
   const handler = QUERIES[name];
   if (!handler) throw new Error(`unknown query '${name}'`);

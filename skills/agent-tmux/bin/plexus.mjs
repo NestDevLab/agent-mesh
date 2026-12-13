@@ -118,8 +118,8 @@ export function applyPlexusEvent(state, item) {
       effects.push({ kind: "link.added", link: item.link });
       break;
     case "link.touched": {
-      if (state.activeOnly) break;
       const link = state.links.get(item.linkId);
+      if (!link && state.activeOnly) break;
       if (!link) throw new Error(`link.touched names unknown link ${item.linkId}`);
       state.links.set(link.id, { ...link, lastActivityAt: maxTime(link.lastActivityAt, item.at), evidence: union(link.evidence, item.evidence) });
       break;
@@ -336,10 +336,10 @@ function linkView(link) {
   };
 }
 
-function context(graph, scope) {
+function context(graph, scope, activeRefs = false) {
   const view = makeScope(scope);
   const sessions = sessionIndex(graph, view.identifyNode);
-  const links = graph.links.filter((link) => !link.session.startsWith("pending:") &&
+  const links = graph.links.filter((link) => (!activeRefs || link.until === null) && !link.session.startsWith("pending:") &&
     (!view.scoped || view.cloud || !isCloudSessionId(link.session)) && view.refVisible(link.ref));
   // A ref is shown only if the principal sees at least one session linked to it.
   const shownRefs = new Set(links.filter((link) => visible(view, sessions.get(link.session))).map((link) => link.ref));
@@ -656,7 +656,7 @@ export function neighbours(graph, input = {}, scope = null, config = {}) {
 }
 
 export function subgraph(graph, input = {}, scope = null) {
-  const ctx = context(graph, scope);
+  const ctx = context(graph, scope, Boolean(scope?.exact));
   const depth = input.depth === undefined ? 1 : Number(input.depth);
   if (![0, 1, 2].includes(depth)) throw new Error("depth must be 0, 1 or 2");
   const refs = (input.refs || []).filter((ref) => ctx.shownRefs.has(ref));
@@ -847,6 +847,34 @@ function readReplaySelection(selection, grants) {
   return sessions.includes(undefined) ? null : new Set(sessions);
 }
 
+// Every write to an input of the exact snapshot goes through these maps.
+class ReplayProjectionMap extends Map {
+  constructor(entries, affectsSnapshot, changed) {
+    super();
+    for (const [id, value] of entries) super.set(id, value);
+    this.affectsSnapshot = affectsSnapshot;
+    this.changed = changed;
+  }
+
+  set(id, value) {
+    if (this.affectsSnapshot(this.get(id)) || this.affectsSnapshot(value)) this.changed();
+    return super.set(id, value);
+  }
+
+  delete(id) {
+    if (this.affectsSnapshot(this.get(id))) this.changed();
+    return super.delete(id);
+  }
+}
+
+function snapshotFingerprint(state, selection, scope) {
+  // Match the graph store's row order, including which link provides a ledger title.
+  const sorted = rows => [...rows.values()].sort((left, right) => left.id.localeCompare(right.id));
+  return JSON.stringify(subgraph({
+    nodes: sorted(state.nodes), links: sorted(state.links), edges: sorted(state.edges),
+  }, selection, scope));
+}
+
 /** Rebuild the projection from retained records and resume after the last delivered effect. */
 export function changes(snapshotGraph, events, input = {}, scope = null) {
   const host = hostLabel();
@@ -865,7 +893,14 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   };
   if (input.initial !== undefined) {
     if (input.initial !== "head" || input.sinceCursor !== undefined) throw new Error("initial must be head without sinceCursor");
-    if (exact && input.snapshotSessions !== undefined) selection = packReplaySelection(input.snapshotSessions, scope.exact.sessions);
+    if (exact && input.snapshot !== undefined) {
+      const { sessions, members, depth, limit } = input.snapshot;
+      selection = {
+        seeds: packReplaySelection((sessions || []).map(parseGraphSessionId), scope.exact.sessions),
+        members: packReplaySelection(members, scope.exact.sessions),
+        depth: depth ?? 1, limit: limit ?? 200,
+      };
+    }
     return { reset: false, events: [], cursor: cursorAt(head()) };
   }
   const [since, offset, visibleSeq, savedSelection] = input.sinceCursor
@@ -877,8 +912,15 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   }
   const view = makeScope(scope);
   const refsFilter = Array.isArray(input.refs) ? new Set(input.refs.filter(ref => view.refVisible(ref))) : null;
-  const snapshotSessions = exact && refsFilter && input.sinceCursor ? readReplaySelection(selection, scope.exact.sessions) : null;
-  if (exact && refsFilter && input.sinceCursor && !snapshotSessions) return reset(watermark);
+  let snapshotSessions, snapshotQuery;
+  if (exact && input.sinceCursor) {
+    const members = readReplaySelection(selection?.members, scope.exact.sessions);
+    const seeds = readReplaySelection(selection?.seeds, scope.exact.sessions);
+    if (!members || !seeds || ![0, 1, 2].includes(selection.depth) ||
+        !Number.isInteger(selection.limit) || selection.limit < 1 || selection.limit > 200) return reset(watermark);
+    snapshotSessions = members;
+    snapshotQuery = { refs: input.refs, sessions: [...seeds], depth: selection.depth, limit: selection.limit };
+  }
   // Feed transitions use current nodes and open relationships. The full graph
   // projection separately retains historical rows for its history queries.
   const state = {
@@ -887,6 +929,17 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
     links: new Map((snapshotGraph?.links || []).filter(link => link.until === null).map(link => [link.id, link])),
     edges: new Map((snapshotGraph?.edges || []).filter(edge => !edge.endedAt).map(edge => [edge.id, edge])),
   };
+  let fingerprint, dirty = true;
+  if (snapshotQuery) {
+    const changed = () => { dirty = true; };
+    const grantedSessions = new Set(scope.exact.sessions);
+    const admittedEdge = edge => edge && view.identifyNode(state.nodes.get(edge.from)) &&
+      view.identifyNode(state.nodes.get(edge.to));
+    state.nodes = new ReplayProjectionMap(state.nodes, view.identifyNode, changed);
+    state.links = new ReplayProjectionMap(state.links,
+      link => link && view.refVisible(link.ref) && grantedSessions.has(link.session), changed);
+    state.edges = new ReplayProjectionMap(state.edges, admittedEdge, changed);
+  }
   const output = [];
   let streamHead = watermark;
   let next = [since, offset];
@@ -899,17 +952,25 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
       continue;
     }
     if (!resumeFound && seq !== since) break;
+    if (snapshotQuery && fingerprint === undefined) {
+      fingerprint = snapshotFingerprint(state, snapshotQuery, scope);
+      dirty = false;
+    }
     const emitted = feedFor(state, item, view.identifyNode);
     applyReplay(state, item, emitted);
     const sessions = emitted.length ? sessionIndex({ nodes: state.nodes.values() }, view.identifyNode) : null;
+    const effects = emitted.filter(feed => admitted(feed, view, sessions, state, refsFilter, scope, snapshotSessions));
+    if (snapshotQuery && dirty) {
+      const after = snapshotFingerprint(state, snapshotQuery, scope);
+      if (after !== fingerprint && effects.length === 0) effects.push({ type: "snapshot.invalidated" });
+      fingerprint = after;
+      dirty = false;
+    }
     const skip = seq === since ? offset : 0;
-    let admittedCount = 0;
-    for (const feed of emitted) {
-      if (!admitted(feed, view, sessions, state, refsFilter, scope, snapshotSessions)) continue;
-      admittedCount++;
-      if (admittedCount <= skip) continue;
+    for (let index = skip; index < effects.length; index++) {
+      const feed = effects[index];
       if (output.length === limit) {
-        return { reset: false, events: output, cursor: cursorAt(seq, admittedCount - 1, visibleSeq + output.length) };
+        return { reset: false, events: output, cursor: cursorAt(seq, index, visibleSeq + output.length) };
       }
       const { subject, lastKnown: _lastKnown, ...payload } = feed;
       const eventId = createHash("sha256").update(JSON.stringify([
@@ -917,9 +978,9 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
       ])).digest("hex");
       output.push({ eventId, seq: exact ? visibleSeq + output.length + 1 : seq, at: item.at, host, ...payload });
     }
-    if (skip > 0 && admittedCount <= skip) return reset(streamHead);
+    if (skip > 0 && effects.length <= skip) return reset(streamHead);
     resumeFound = true;
-    if (!exact || admittedCount > skip) next = [seq, 0];
+    if (!exact || effects.length > skip) next = [seq, 0];
     if (output.length === limit) break;
   }
   if (!resumeFound || since > streamHead) return reset(streamHead);
@@ -1025,7 +1086,7 @@ function feedFor(state, item, identifyNode) {
 function admitted(feed, view, sessions, state, refsFilter, scope, snapshotSessions) {
   if (feed.ref !== undefined) {
     if (!view.refVisible(feed.ref)) return false;
-    if (refsFilter && !refsFilter.has(feed.ref)) return false;
+    if (refsFilter && !refsFilter.has(feed.ref) && !snapshotSessions?.has(feed.from)) return false;
   }
   const subjects = feed.ref !== undefined ? [feed.from] : [feed.session, feed.from, feed.to].filter(Boolean);
   if (scope && !view.cloud && subjects.some(isCloudSessionId)) return false;

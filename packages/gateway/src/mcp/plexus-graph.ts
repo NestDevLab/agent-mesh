@@ -80,6 +80,7 @@ const snapshot = z.object({
 });
 const eventFields = { eventId: z.string().min(1).max(1024), seq: z.number().int().positive(), at: identifier };
 const event = z.discriminatedUnion("type", [
+  z.object({ ...eventFields, type: z.literal("snapshot.invalidated") }),
   z.object({ ...eventFields, type: z.enum(["session.created", "session.updated", "session.removed", "session.ended"]), session: sessionId }),
   z.object({ ...eventFields, type: z.literal("session.state_changed"), session: sessionId, status: identifier, attention: identifier.nullable() }),
   z.object({ ...eventFields, type: z.literal("resume.changed"), session: sessionId, resumable: z.boolean().nullable() }),

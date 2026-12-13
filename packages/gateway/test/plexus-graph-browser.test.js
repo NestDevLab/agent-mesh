@@ -244,7 +244,6 @@ test("filtered-only and quiet reads match, and either transport can resume a pag
   await h.link(hiddenUuid, ref);
   await h.link(outsideUuid, ref);
   await h.link(nearbyUuid, hiddenRef);
-  await h.link(nearbyUuid, otherRef);
   const filtered = await h.request("/changes", { ...query, cursor: start });
   assert.deepEqual(filtered, quiet);
   assert.deepEqual((await h.mcp(changesTool, { ...mcpQuery, cursor: start })).structuredContent, quiet.body);
@@ -274,6 +273,155 @@ test("filtered-only and quiet reads match, and either transport can resume a pag
   const end = await h.request("/changes", { ...query, cursor: last.body.next_cursor });
   assert.deepEqual(end.body.events, []);
   assert.equal(end.body.next_cursor, last.body.next_cursor);
+});
+
+test("replay covers opening and closing an expanded neighbour's granted non-seed link", async t => {
+  const h = await fixture(t);
+  const start = (await h.request("", query)).body;
+  const { link } = JSON.parse(await h.link(nearbyUuid, otherRef, "--title", "Neighbour item", "--json"));
+  const added = (await h.mcp(changesTool, { ...mcpQuery, cursor: start.next_cursor })).structuredContent;
+  assert.deepEqual(added.events.map(event => [event.type, event.edgeId, event.ref]), [
+    ["edge.added", link.id, otherRef]
+  ]);
+  assert.deepEqual((await h.request("", query)).body.ledgers, [...start.ledgers, { ref: otherRef, title: "Neighbour item" }]);
+
+  await h.graph("link", "close", "--link-id", link.id);
+  const removed = await h.request("/changes", { ...query, cursor: added.next_cursor });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.body.events.map(event => [event.type, event.edgeId, event.ref]), [
+    ["edge.ended", link.id, otherRef]
+  ]);
+  assert.deepEqual(payload((await h.request("", query)).body), payload(start));
+});
+
+test("replay invalidates a snapshot when a granted link expands it beyond the original members", async t => {
+  const h = await fixture(t, { deniedNeighbours: false });
+  await h.graph("add", "--tmux-target", "fixture-3", "--domains", domain);
+  const start = (await h.request("", query)).body;
+  await h.link(allowedUuid, otherRef);
+  const first = await h.request("/changes", { ...query, cursor: start.next_cursor });
+  assert.deepEqual(first.body.events.map(event => event.type), ["edge.added"]);
+
+  await h.link(outsideUuid, otherRef);
+  const second = (await h.mcp(changesTool, { ...mcpQuery, cursor: first.body.next_cursor })).structuredContent;
+  assert.deepEqual(second.events.map(({ eventId, at, ...event }) => event), [
+    { type: "snapshot.invalidated", seq: 2 }
+  ]);
+  assert.deepEqual((await h.request("", query)).body.sessions.map(session => session.sessionId), [allowed, nearby, outside]);
+});
+
+test("replay followed by refresh reproduces fresh snapshots over random mutation sequences", async t => {
+  const h = await fixture(t, { deniedNeighbours: false });
+  await h.graph("add", "--tmux-target", "fixture-3", "--domains", domain);
+  const original = JSON.parse(await h.graph("show", "--json"));
+  const nodes = h.nodes.map(id => original.nodes.find(node => node.id === id));
+  const links = original.links.filter(link => link.until === null);
+  const edges = original.edges.filter(edge => !edge.endedAt);
+  let seq = original.lastSeq;
+  let random = 0x7ab319c5;
+  const pick = rows => {
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+    return rows[Math.floor((random / 2 ** 32) * rows.length)];
+  };
+  const schema = "agent-mesh.session-graph-event.v1";
+  const selections = [
+    { ...query, depth: 0 },
+    { ...query, depth: 1 },
+    { ...query, sessions: JSON.stringify([outside]), depth: 2 },
+    { workspace_id: workspace, sessions: JSON.stringify([allowed]), depth: 2 },
+  ];
+  async function snapshot(selection) {
+    const result = await h.request("", selection);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.ok(result.body.next_cursor);
+    return result.body;
+  }
+  const clients = await Promise.all(selections.map(snapshot));
+  const starts = [...clients];
+
+  function mutation() {
+    const next = seq + 1;
+    const at = new Date(Date.UTC(2026, 0, 1, 0, 0, next)).toISOString();
+    const id = `fixture-${next}`;
+    const nodeIndex = pick([0, 1, 2, 3]);
+    const node = nodes[nodeIndex];
+    const session = `codex:${node.runtimeUuid}`;
+    const refId = pick([ref, otherRef, hiddenRef]);
+    const kind = pick(["node.upserted", "node.purged", "link.opened", "link.closed",
+      "edge.added", "edge.ended", "role.changed"]);
+    const open = { id, session, ref: refId, role: "works-on", since: at, until: null,
+      title: `Item ${next}`, source: "operator" };
+    const updated = { ...node, catalogTitle: `Session ${next}`, status: pick(["active", "waiting", "quiet"]),
+      domains: [pick([domain, domain, "outside"])], updatedAt: at };
+    let event;
+    switch (kind) {
+      case "node.upserted":
+        nodes[nodeIndex] = updated;
+        event = { node: updated };
+        break;
+      case "node.purged":
+        for (let index = edges.length - 1; index >= 0; index--) {
+          if (edges[index].from === node.id || edges[index].to === node.id) edges.splice(index, 1);
+        }
+        event = { id: node.id };
+        break;
+      case "link.opened":
+        links.push(open);
+        event = { link: open };
+        break;
+      case "link.closed":
+        if (!links.length) return mutation();
+        event = { linkId: links.splice(pick(links.map((_, index) => index)), 1)[0].id };
+        break;
+      case "edge.added": {
+        const to = pick(nodes.filter(candidate => candidate.id !== node.id));
+        const edge = { id, from: node.id, to: to.id, type: "spawned-by", createdAt: at };
+        edges.push(edge);
+        event = { edge };
+        break;
+      }
+      case "edge.ended":
+        if (!edges.length) return mutation();
+        event = { edgeId: edges.splice(pick(edges.map((_, index) => index)), 1)[0].id };
+        break;
+      case "role.changed":
+        nodes[nodeIndex] = updated;
+        links.push(open);
+        event = { claim: { id }, nodes: [updated], links: [open], edges: [] };
+        break;
+    }
+    return { schema, id, type: kind, at, seq: ++seq, ...event };
+  }
+
+  async function replay(selection, client, context) {
+    // Change pages contain effects and invalidations. Either tells the consumer
+    // to refresh the snapshot using the original selection, as documented.
+    let cursor = client.next_cursor;
+    let seen = false;
+    for (;;) {
+      const page = await h.request("/changes", { workspace_id: workspace,
+        ...(selection.refs ? { refs: selection.refs } : {}), cursor, limit: 2 });
+      assert.equal(page.status, 200, `${context}: ${JSON.stringify(page.body)}`);
+      if (page.body.events.length === 0) return seen ? await snapshot(selection) : client;
+      assert.notEqual(page.body.next_cursor, cursor);
+      seen = true;
+      cursor = page.body.next_cursor;
+    }
+  }
+
+  for (let batch = 0; batch < 12; batch++) {
+    const records = Array.from({ length: pick([1, 2, 3, 5]) }, mutation);
+    await appendFile(h.journal, records.map(record => JSON.stringify(record) + "\n").join(""));
+    await Promise.all(selections.map(async (selection, index) => {
+      const fresh = await snapshot(selection);
+      clients[index] = await replay(selection, clients[index], `batch ${batch}, selection ${index}`);
+      assert.deepEqual(payload(clients[index]), payload(fresh), `batch ${batch}, selection ${index}`);
+    }));
+  }
+  await Promise.all(selections.map(async (selection, index) => {
+    const fresh = await snapshot(selection);
+    assert.deepEqual(payload(await replay(selection, starts[index], `full replay, selection ${index}`)), payload(fresh), `full replay, selection ${index}`);
+  }));
 });
 
 test("replay splits a compound record at 200 with stable IDs for admitted effects", async t => {
@@ -385,6 +533,34 @@ test("filtered replay fits a small heap while reconstructing effect-bearing sess
   const tail = await h.request("/changes", { ...query, cursor });
   assert.equal(tail.status, 200);
   assert.deepEqual(tail.body.events.map(event => [event.edgeId, event.seq]), [[edge.id, 1]]);
+});
+
+test("replay fits a small heap with hundreds of thousands of compacted renewals", async t => {
+  const h = await fixture(t);
+  const { lastSeq } = JSON.parse(await h.graph("show", "--json"));
+  const schema = "agent-mesh.session-graph-event.v1";
+  const at = "2026-01-01T00:00:00.000Z";
+  const count = 300_000;
+  const record = { schema, at, type: "session.renewed", from: allowed, to: nearby };
+  for (let first = 0; first < count; first += 1000) {
+    const batch = Array.from({ length: 1000 }, (_, offset) => {
+      const index = first + offset + 1;
+      return JSON.stringify({ ...record, id: `fixture-renew-${index}`, seq: lastSeq + index }) + "\n";
+    });
+    await appendFile(h.journal, batch.join(""));
+  }
+  const compacted = JSON.parse(await h.graph("compact", "--apply", "--all-history", "--json"));
+  assert.equal(compacted.events, lastSeq + count);
+  const { next_cursor: cursor } = (await h.request("", query)).body;
+  h.stateHooks.replayHeap = true;
+  const response = await h.request("/changes", { ...query, cursor });
+  assert.deepEqual(response, { status: 200, body: { version: 1, events: [], next_cursor: cursor } });
+
+  const edge = { id: "edge-after-compaction", from: h.nodes[0], to: h.nodes[1], type: "spawned-by" };
+  await appendFile(h.journal, JSON.stringify({ schema, at, seq: lastSeq + count + 1,
+    id: "retained-edge", type: "edge.added", edge }) + "\n");
+  const replay = (await h.mcp(changesTool, { ...mcpQuery, cursor })).structuredContent;
+  assert.deepEqual(replay.events.map(event => [event.edgeId, event.seq]), [[edge.id, 1]]);
 });
 
 test("workspace grants, access bindings, method and shared rate limits gate reads", async t => {
