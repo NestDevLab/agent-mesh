@@ -1812,7 +1812,9 @@ function runQuery(statePath, name, options, profile) {
     const graph = loadGraph(statePath);
     if (graph.unnumbered || !graph.migrated) throw new Error("numbered graph required for replay");
     const result = plexus.subgraph(graph, query, scope);
-    return { ...result, cursor: plexus.changes(graph, [], { initial: "head" }, scope).cursor };
+    if (result.tooLarge) return result;
+    const snapshotSessions = scope?.exact && Array.isArray(query.refs) ? result.sessions.map(session => session.sessionId) : undefined;
+    return { ...result, cursor: plexus.changes(graph, [], { initial: "head", snapshotSessions }, scope).cursor };
   }
   const handler = QUERIES[name];
   if (!handler) throw new Error(`unknown query '${name}'`);
