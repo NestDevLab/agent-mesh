@@ -100,7 +100,7 @@ async function fixture(t) {
     { ...binding, selector: deniedPrincipal, allowedTools: [] },
     { ...binding, kind: "service", selector: delegate, plexusLedgerReadDelegate: true }];
   function auth(selector) {
-    return { token: "fixture", clientId: selector, scopes: [], expiresAt: Date.now() / 1000 + 300,
+    return { token: selector, clientId: selector, scopes: [], expiresAt: Date.now() / 1000 + 300,
       extra: { cloudflareAccessAlgorithm: "RS256",
         cloudflareAccessIdentity: { subject: selector, selector, kind: selector === delegate ? "service" : "user" } } };
   }

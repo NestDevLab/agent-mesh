@@ -1150,6 +1150,13 @@ function* readEvents(statePath, offset = 0) {
   for (const record of readEventRecords(statePath, offset)) yield record.event;
 }
 
+function* readNumberedChanges(statePath, watermark) {
+  for (const item of readEvents(statePath)) {
+    if (!Number.isSafeInteger(item.seq) || item.seq < 1) throw new Error("numbered graph required for replay");
+    if (item.seq > watermark) yield item;
+  }
+}
+
 function* readEventRecords(statePath, offset = 0) {
   const path = join(statePath, "events.jsonl");
   if (!existsSync(path)) return;
@@ -1756,7 +1763,7 @@ function runQuery(statePath, name, options, profile) {
   let input = {};
   if (options.input !== undefined) {
     try {
-      input = JSON.parse(options.input);
+      input = JSON.parse(options.input === "-" ? readFileSync(0, "utf8") : options.input);
     } catch {
       throw new Error("--input must be a JSON object");
     }
@@ -1787,8 +1794,25 @@ function runQuery(statePath, name, options, profile) {
     // Quiet head uses the existing validated checkpoint, never a second cache.
     if (query.initial !== undefined) return plexus.changes(loadGraph(statePath), [], query, scope);
     const snapshot = readSnapshot(statePath);
+    if (scope?.exact) {
+      if (snapshot?.graph.unnumbered) throw new Error("numbered graph required for replay");
+      const events = readNumberedChanges(statePath, snapshot?.graph.lastSeq || 0);
+      const result = plexus.changes(snapshot?.graph || null, events, query, scope);
+      // Compaction replaces the snapshot before replacing the retained stream.
+      // Fail a mixed read so the caller can retry from the same cursor.
+      if (snapshot?.lastEventId !== readSnapshot(statePath)?.lastEventId) {
+        throw new Error("graph compacted during change read");
+      }
+      return result;
+    }
     const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
     return plexus.changes(snapshot?.graph || null, events, query, scope);
+  }
+  if (name === "subgraph" && query.includeCursor === true) {
+    const graph = loadGraph(statePath);
+    if (graph.unnumbered || !graph.migrated) throw new Error("numbered graph required for replay");
+    const result = plexus.subgraph(graph, query, scope);
+    return { ...result, cursor: plexus.changes(graph, [], { initial: "head" }, scope).cursor };
   }
   const handler = QUERIES[name];
   if (!handler) throw new Error(`unknown query '${name}'`);

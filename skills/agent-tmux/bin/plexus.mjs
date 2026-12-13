@@ -256,6 +256,18 @@ export function makeScope(scope) {
   const prefixes = Array.isArray(scope.refPrefixes) ? scope.refPrefixes.filter((item) => typeof item === "string" && item) : [];
   const targets = Array.isArray(scope.targets) ? scope.targets : [];
   if (typeof scope.handleKey !== "string" || scope.handleKey.length < 16) throw new Error("scope.handleKey must be at least 16 characters");
+  if (scope.exact !== undefined) {
+    const { refs, sessions, domains } = scope.exact;
+    const allowedRefs = new Set(refs), allowedSessions = new Set(sessions);
+    return {
+      scoped: true,
+      cloud: true,
+      refVisible: (ref) => allowedRefs.has(ref),
+      target: (session, id) => allowedSessions.has(id) &&
+        (!domains.length || domains.some(domain => session.domains?.includes(domain))) ? true : undefined,
+      handle: (id) => redactedHandle(scope, id),
+    };
+  }
   const clean = (path) => typeof path === "string" && path.startsWith("/") ? posix.resolve(path) : null;
   const within = (cwd, root) => {
     const [left, right] = [clean(cwd), clean(root)];
@@ -271,12 +283,16 @@ export function makeScope(scope) {
         (!Array.isArray(target.domains) || target.domains.some((domain) => session.domains.includes(domain))));
       return match ? match.id : undefined;
     },
-    handle: (id) => `h-${createHmac("sha256", scope.handleKey).update(id).digest("hex").slice(0, 24)}`,
+    handle: (id) => redactedHandle(scope, id),
   };
 }
 
-function visible(view, session) {
-  return session !== undefined && view.target(session) !== undefined;
+function redactedHandle(scope, id) {
+  return `h-${createHmac("sha256", scope.handleKey).update(id).digest("hex").slice(0, 24)}`;
+}
+
+function visible(view, session, id = session?.sessionId) {
+  return session !== undefined && view.target(session, id) !== undefined;
 }
 
 function sessionView(view, session, sessionId) {
@@ -309,7 +325,7 @@ function context(graph, scope) {
   const view = makeScope(scope);
   const sessions = sessionIndex(graph);
   const links = graph.links.filter((link) => !link.session.startsWith("pending:") &&
-    (!view.scoped || !isCloudSessionId(link.session)) && view.refVisible(link.ref));
+    (!view.scoped || view.cloud || !isCloudSessionId(link.session)) && view.refVisible(link.ref));
   // A ref is shown only if the principal sees at least one session linked to it.
   const shownRefs = new Set(links.filter((link) => visible(view, sessions.get(link.session))).map((link) => link.ref));
   return { view, sessions, links: links.filter((link) => shownRefs.has(link.ref)), shownRefs };
@@ -580,7 +596,7 @@ function scoreFrom(ctx, graph, id, options) {
       }
     }
   }
-  for (const edge of lineageEdges(graph, history, !ctx.view.scoped)) {
+  for (const edge of lineageEdges(graph, history, !ctx.view.scoped || ctx.view.cloud)) {
     if (kinds && !kinds.has(edge.type)) continue;
     const other = edge.from === id ? edge.to : edge.to === id ? edge.from : null;
     if (!other) continue;
@@ -636,28 +652,58 @@ export function subgraph(graph, input = {}, scope = null) {
   }
   const included = new Set(seeds);
   const redacted = new Map();
+  const limit = input.limit ?? Infinity;
+  if (included.size > limit) return { tooLarge: true };
+  const activeEdges = lineageEdges(graph, false, !ctx.view.scoped || ctx.view.cloud);
+  const activeLinks = ctx.links.filter(link => link.until === null);
+  // Only adjacency matters here. Neighbour ranking remains a separate query.
+  const adjacent = new Map();
+  const connect = (index, from, to) => {
+    if (!index.has(from)) index.set(from, new Set());
+    index.get(from).add(to);
+  };
+  const sessionRefs = new Map(), refSessions = new Map();
+  if (depth > 0) {
+    for (const edge of activeEdges) {
+      connect(adjacent, edge.from, edge.to);
+      connect(adjacent, edge.to, edge.from);
+    }
+    for (const link of activeLinks) {
+      connect(sessionRefs, link.session, link.ref);
+      connect(refSessions, link.ref, link.session);
+    }
+  }
+  const expandedRefs = new Set();
   let frontier = [...seeds];
   for (let hop = 0; hop < depth; hop++) {
     const next = [];
     for (const id of frontier) {
       if (scope && !visible(ctx.view, ctx.sessions.get(id))) continue;
-      for (const item of neighbours(graph, { session: id, depth: 1 }, scope).neighbours) {
-        if (item.redacted) {
-          redacted.set(item.handle, item);
-          continue;
+      const neighbours = new Set(adjacent.get(id));
+      for (const ref of sessionRefs.get(id) || []) {
+        if (expandedRefs.has(ref)) continue;
+        expandedRefs.add(ref);
+        for (const other of refSessions.get(ref)) neighbours.add(other);
+      }
+      for (const other of neighbours) {
+        if (included.has(other) || redacted.has(other)) continue;
+        if (!visible(ctx.view, ctx.sessions.get(other))) {
+          redacted.set(other, sessionView(ctx.view, ctx.sessions.get(other), other));
+        } else {
+          included.add(other);
+          next.push(other);
         }
-        const other = item.sessionId;
-        if (!other || included.has(other)) continue;
-        included.add(other);
-        next.push(other);
+        if (included.size + redacted.size > limit) return { tooLarge: true };
       }
     }
     frontier = next;
   }
   const shownSessions = [...included].filter((id) => !scope || visible(ctx.view, ctx.sessions.get(id))).sort();
-  const links = ctx.links.filter((link) => link.until === null && shownSessions.includes(link.session));
+  const shown = new Set(shownSessions);
+  const links = activeLinks.filter(link => shown.has(link.session));
   const ledgers = [...new Set([...refs, ...links.map((link) => link.ref)])].sort();
-  const edges = lineageEdges(graph, false, !ctx.view.scoped).filter((edge) => shownSessions.includes(edge.from) && shownSessions.includes(edge.to));
+  const edges = activeEdges.filter(edge => shown.has(edge.from) && shown.has(edge.to));
+  if (shown.size + redacted.size + ledgers.length + links.length + edges.length > limit) return { tooLarge: true };
   return {
     sessions: [...shownSessions.map((id) => sessionView(ctx.view, ctx.sessions.get(id), id)), ...[...redacted.values()].sort((a, b) => a.handle.localeCompare(b.handle))],
     ledgers: ledgers.map((ref) => ({ ref, ...(links.find((link) => link.ref === ref && link.title)?.title ? { title: links.find((link) => link.ref === ref && link.title).title } : {}) })),
@@ -758,21 +804,29 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   const host = hostLabel();
   const watermark = snapshotGraph?.lastSeq || 0;
   const limit = Math.min(Math.max(Number(input.limit) || 100, 1), 1000);
-  const lastSeq = events.reduce((max, item) => Math.max(max, item.seq || 0), watermark);
+  const cursorAt = seq => encodeCursor({ kind: "changes", host, seq });
+  const head = () => {
+    let seq = watermark;
+    for (const item of events) seq = Math.max(seq, item.seq || 0);
+    return seq;
+  };
+  const knownHead = Array.isArray(events) ? head() : undefined;
   if (input.initial !== undefined) {
     if (input.initial !== "head" || input.sinceCursor !== undefined) throw new Error("initial must be head without sinceCursor");
-    return { reset: false, events: [], cursor: encodeCursor({ kind: "changes", host, seq: lastSeq }) };
+    return { reset: false, events: [], cursor: cursorAt(knownHead ?? head()) };
   }
   let since = watermark;
   if (input.sinceCursor) {
     const cursor = decodeCursor(input.sinceCursor, "changes");
     if (cursor.host !== host) throw new Error("cursor belongs to another host");
     if (!Number.isSafeInteger(cursor.seq) || cursor.seq < 0) throw new Error("invalid cursor");
-    if (cursor.seq < watermark || cursor.seq > lastSeq) return { reset: true, events: [], cursor: encodeCursor({ kind: "changes", host, seq: lastSeq }) };
+    if (cursor.seq < watermark || (knownHead !== undefined && cursor.seq > knownHead)) {
+      return { reset: true, events: [], cursor: cursorAt(knownHead ?? watermark) };
+    }
     since = cursor.seq;
   }
   const view = makeScope(scope);
-  const refsFilter = Array.isArray(input.refs) ? new Set(input.refs) : null;
+  const refsFilter = Array.isArray(input.refs) ? new Set(input.refs.filter(ref => view.refVisible(ref))) : null;
   const state = {
     nodes: new Map((snapshotGraph?.nodes || []).map((node) => [node.id, node])),
     links: new Map((snapshotGraph?.links || []).map((link) => [link.id, link])),
@@ -783,7 +837,9 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   const sessionsNow = () => sessionIndex({ nodes: [...state.nodes.values()] });
   const output = [];
   let scanned = since;
+  let streamHead = watermark;
   for (const item of events) {
+    streamHead = Math.max(streamHead, item.seq || 0);
     if (!item.seq || item.seq <= since) {
       if (item.type === "node.upserted" && sessionIdOf(item.node)) seen.add(sessionIdOf(item.node));
       applyReplay(state, item);
@@ -804,7 +860,8 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
       output.push({ eventId: `${item.id}${item.type === "node.purged" ? `:${item.seq}` : ""}:${feed.type}${subject}`, seq: item.seq, at: item.at, host, ...payload });
     }
   }
-  return { reset: false, events: output, cursor: encodeCursor({ kind: "changes", host, seq: scanned }) };
+  if (since > streamHead) return { reset: true, events: [], cursor: cursorAt(streamHead) };
+  return { reset: false, events: output, cursor: cursorAt(scanned) };
 }
 
 function applyReplay(state, item, emitted) {
@@ -897,8 +954,8 @@ function admitted(feed, view, sessions, state, refsFilter, scope) {
     if (refsFilter && !refsFilter.has(feed.ref)) return false;
   }
   const subjects = feed.ref !== undefined ? [feed.from] : [feed.session, feed.from, feed.to].filter(Boolean);
-  if (scope && subjects.some(isCloudSessionId)) return false;
-  if (scope && subjects.some((id) => !visible(view, sessions.get(id)) && !(["session.removed", "session.updated"].includes(feed.type) && id === feed.session && feed.lastKnown && visible(view, feed.lastKnown)))) return false;
+  if (scope && !view.cloud && subjects.some(isCloudSessionId)) return false;
+  if (scope && subjects.some((id) => !visible(view, sessions.get(id)) && !(["session.removed", "session.updated"].includes(feed.type) && id === feed.session && feed.lastKnown && visible(view, feed.lastKnown, id)))) return false;
   if (refsFilter && feed.ref === undefined) {
     const linked = [...state.links.values()].some((link) => link.until === null && refsFilter.has(link.ref) && subjects.includes(link.session));
     if (!linked) return false;
