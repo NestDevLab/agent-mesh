@@ -47,15 +47,20 @@ read-only follower for one bounded observation pass, including worker turn resul
 PR/CI snapshots use read-only `gh pr list`. These adapters run outside the short
 Plexus lock; all enqueue attempts are fenced under the exact claim.
 
-Open `threads.*.wait.until` deadlines and six hours without observed project
-activity create events. Activity comes from native catalog `last_activity_at`,
-unresolved thread activity, or new ledger, external input and PR/CI transitions.
-Lease renewals, polling timestamps and recap watermarks do not count as activity.
-Unknown activity starts a six-hour observation window; future timestamps cannot
-postpone the safety check. Safety requests are limited to one per six hours.
-Pending legacy recap or stale safety observations move into `retired_pending`
-receipts without losing their payloads. Unknown in-flight batches still require
-explicit reconciliation before any further delivery.
+Open `threads.*.wait.until` deadlines create events. Project inactivity never
+creates a wake: cadence belongs to each item's schedule. Activity timestamps,
+lease renewals, polling timestamps and recap watermarks do not trigger this loop.
+The obsolete inactivity fields `activity_at`, `started_at`, `last_input_at` and
+`safety_requested_at` are removed from project state on observation.
+
+Pending legacy recap and inactivity safety observations move into
+`retired_pending` receipts with their full payloads and a retirement reason.
+A safety observation retires with reason `inactivity-wake-removed`; the existing
+legacy recap reason remains unchanged. Items named in an unknown `dispatching`
+batch remain intact, including mixed batches of safety and other observations.
+They require explicit reconciliation before any further delivery. A confirmed
+queued batch is acknowledged as before. After a confirmed refusal, the next
+observation retires its obsolete items and retains other pending work.
 
 This loop never schedules or sends a Director recap. A single global recap at
 08:30/13:30/18:30 Europe/Amsterdam belongs to the existing host digest workflow,
@@ -65,7 +70,7 @@ add a second sender or enable this loop as a substitute for that integration.
 Routine new digests receive one bounded `codex exec --sandbox read-only` triage,
 with schema-constrained output and no worker/schedule/message authorization. The
 Codex CLI keeps its configured model routing. Quiet digests are acknowledged
-without waking a Director. Actionable routine digests and judgment/deadline/safety
+without waking a Director. Actionable routine digests and judgment/deadline
 events go only to the affected project's currently claimed Director in the runtime
 selected by the authoritative fallback mode file. Claude mode routes to Claude;
 Codex mode routes to Codex. An absent, ambiguous or expired claim blocks delivery
