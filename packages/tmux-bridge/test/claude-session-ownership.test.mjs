@@ -70,3 +70,20 @@ test("a Remote Control child running the versioned binary is a verified writer",
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("fractional remaining inventory time is floored and invalid bounds are rejected", () => {
+  const root = mkdtempSync(join(tmpdir(), "mesh-inventory-budget-"));
+  try {
+    const proc = join(root, "proc");
+    mkdirSync(proc);
+    const claudeBin = join(root, "claude");
+    writeFileSync(claudeBin, "#!/bin/sh\necho '[]'\n");
+    chmodSync(claudeBin, 0o755);
+    const result = inspectClaudeSessionOwnership(SESSION, { procRoot: proc, claudeBin, inventoryTimeoutMs: 2500.5 });
+    assert.equal(result.discovery.complete, true);
+    assert.equal(result.state, "free");
+    for (const inventoryTimeoutMs of [NaN, 0, -1, "2500"]) {
+      assert.throws(() => inspectClaudeSessionOwnership(SESSION, { procRoot: proc, claudeBin, inventoryTimeoutMs }), /invalid ownership inventory timeout/);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

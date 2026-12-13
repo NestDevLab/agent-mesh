@@ -61,7 +61,7 @@ def next_local(trigger, after):
 def definition(raw, now):
     allowed = {'id', 'name', 'purpose', 'item_ref', 'trigger', 'harness', 'model_hint',
                'enabled', 'paused', 'owner', 'kind', 'reason', 'catchup_window',
-               'max_attempts', 'backoff_seconds'}
+               'max_attempts', 'backoff_seconds', 'grace_seconds'}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise ValueError('unknown schedule field')
     value = dict(raw)
@@ -84,6 +84,8 @@ def definition(raw, now):
         raise ValueError('invalid harness hint')
     if value.get('model_hint') is not None:
         text(value['model_hint'], 'model hint', 128)
+    value.setdefault('grace_seconds', 3600)
+    finite(value['grace_seconds'], 'confirmation grace')
     value.setdefault('catchup_window', 3600)
     value.setdefault('max_attempts', 3)
     value.setdefault('backoff_seconds', 60)
@@ -184,9 +186,15 @@ class ScheduleStore:
                         db.execute("UPDATE runs SET origin='timed' WHERE run_key=?", (run['run_key'],))
                 version = 2
                 db.execute('PRAGMA user_version=2')
-            elif version not in (1, 2):
+            elif version not in (1, 2, 3):
                 raise ValueError('unsupported schedule schema')
+            if write and version == 2:
+                for column in ('destination', 'group_id', 'routing'):
+                    db.execute('ALTER TABLE runs ADD COLUMN ' + column + ' TEXT')
+                db.execute('PRAGMA user_version=3')
             if write:
+                db.execute('CREATE TABLE IF NOT EXISTS confirmations (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), session TEXT NOT NULL, evidence TEXT NOT NULL, verified_at REAL NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS dispatch_cursor (id INTEGER PRIMARY KEY CHECK(id=1), last_entry TEXT NOT NULL)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_recent ON runs(entry_id,created_at DESC,run_key DESC)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_occurrence ON runs(entry_id,origin,occurrence)')
             yield db
@@ -260,7 +268,7 @@ class ScheduleStore:
             key = self._create_run(db, value, now, ['manual', request_id], now)
         return key
 
-    def _scan_entry(self, db, row, value, due, now):
+    def _scan_entry(self, db, row, value, due, now, *, item_state=None):
         if row['retired'] or value['kind'] != 'managed' or not value['enabled'] or due is None or due > now:
             return None
         trigger = value['trigger']
@@ -277,11 +285,12 @@ class ScheduleStore:
         else:
             raise ValueError('event source cannot have a timed cursor')
         key = self._create_run(db, value, occurrence, ['due', occurrence], now,
-                               missed=now - occurrence > value['catchup_window'], suppressed=value['paused'])
+                               missed=now - occurrence > value['catchup_window'] and not isinstance(item_state, str),
+                               suppressed=value['paused'] or item_state is True)
         db.execute('UPDATE cursors SET next_run=? WHERE entry_id=?', (following, row['id']))
         return key
 
-    def scan(self, now=None, *, errors=None):
+    def scan(self, now=None, *, errors=None, item_states=None):
         """Reserve one coalesced latest trigger per entry; isolate malformed entries."""
         now = time.time() if now is None else finite(now, 'clock')
         if not self.path.exists() and not self.path.is_symlink():
@@ -290,6 +299,8 @@ class ScheduleStore:
         errors = [] if errors is None else errors
         keys = []
         with self.transaction(True) as db:
+            # Preserve the pause verdict on existing pending runs before coalescing.
+            self._apply_item_states(db, item_states or {})
             rows = db.execute('SELECT e.*, c.next_run FROM entries e JOIN cursors c ON c.entry_id=e.id').fetchall()
             for row in rows:
                 db.execute('SAVEPOINT schedule_entry')
@@ -297,7 +308,8 @@ class ScheduleStore:
                     value = definition(json.loads(row['definition']), now)
                     if value['id'] != row['id']:
                         raise ValueError('schedule identity mismatch')
-                    key = self._scan_entry(db, row, value, row['next_run'], now)
+                    key = self._scan_entry(db, row, value, row['next_run'], now,
+                                           item_state=(item_states or {}).get(value['item_ref']))
                     if key is not None:
                         keys.append(key)
                 except (ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as error:
@@ -305,11 +317,13 @@ class ScheduleStore:
                     errors.append({'schedule': row['id'], 'error': str(error)})
                 finally:
                     db.execute('RELEASE schedule_entry')
+            # Reservation, timed cursors and observed pause effects commit together.
+            self._apply_item_states(db, item_states or {})
         if own_errors and errors:
             raise ValueError('schedule scan errors: ' + json.dumps(errors))
         return keys
 
-    def begin_attempt(self, key, now):
+    def begin_attempt(self, key, now, *, routing=None):
         """Future dispatch admission: commit uncertain intent before any external call."""
         finite(now, 'clock')
         with self.transaction(True) as db:
@@ -317,20 +331,21 @@ class ScheduleStore:
             if run is None:
                 raise ValueError('run not found')
             row, value = self._entry(db, run['entry_id'])
+            continuation = json.loads(run['routing'] or '{}').get('deferred') is True
             if (row['retired'] or value['paused'] or not value['enabled'] or value['kind'] != 'managed'
-                    or run['state'] != 'pending' or run['attempts'] >= value['max_attempts']
+                    or run['state'] != 'pending' or run['attempts'] >= value['max_attempts'] and not continuation
                     or run['next_attempt'] is not None and run['next_attempt'] > now):
                 return False
             if run['origin'] == 'timed' and db.execute(
                     "SELECT 1 FROM runs WHERE entry_id=? AND origin='timed' AND occurrence>? LIMIT 1",
                     (run['entry_id'], run['occurrence'])).fetchone():
                 return False
-            db.execute("UPDATE runs SET state='dispatching', attempts=attempts+1,last_attempt=?,next_attempt=NULL WHERE run_key=?", (now, key))
+            db.execute("UPDATE runs SET state='dispatching', outcome='dispatching: enqueue outcome unknown until receipt', attempts=attempts+?,last_attempt=?,next_attempt=NULL,routing=? WHERE run_key=?", (0 if continuation else 1, now, json.dumps(routing) if routing is not None else None, key))
             return True
 
-    def finish_attempt(self, key, outcome, now, *, proven_pre_enqueue=False, evidence=None):
+    def finish_attempt(self, key, outcome, now, *, proven_pre_enqueue=False, evidence=None, destination=None, group_id=None, reason=None):
         finite(now, 'clock')
-        if outcome not in {'delivered', 'refused', 'unknown', 'success'}:
+        if outcome not in {'delivered', 'refused', 'unknown', 'success', 'gate_refused', 'gate_expired', 'deferred'}:
             raise ValueError('invalid run outcome')
         with self.transaction(True) as db:
             run = db.execute('SELECT * FROM runs WHERE run_key=?', (key,)).fetchone()
@@ -338,38 +353,143 @@ class ScheduleStore:
                 raise ValueError('run not found')
             _, value = self._entry(db, run['entry_id'])
             if outcome == 'success':
-                text(evidence, 'verified success evidence', 1024)
-                if run['state'] != 'delivered':
-                    raise ValueError('success requires a delivered run')
-                db.execute("UPDATE runs SET state='succeeded',outcome='verified success',last_verified_success=?,evidence=? WHERE run_key=?", (now, evidence, key))
-                return
+                raise ValueError('verified success requires recipient confirmation')
             if run['state'] != 'dispatching':
                 raise ValueError('attempt is not dispatching')
             if outcome == 'delivered':
                 text(evidence, 'delivery receipt', 1024)
-                db.execute("UPDATE runs SET state='delivered',outcome='queued',last_delivery=?,evidence=? WHERE run_key=?", (now, evidence, key))
+                text(destination, 'delivery recipient')
+                text(group_id, 'delivery group')
+                db.execute("UPDATE runs SET state='delivered',outcome='queued',last_delivery=?,evidence=?,destination=?,group_id=? WHERE run_key=?", (now, evidence, destination, group_id, key))
+            elif outcome == 'deferred' and proven_pre_enqueue is True:
+                route = json.loads(run['routing'] or '{}')
+                route['deferred'] = True
+                db.execute("UPDATE runs SET state='pending',outcome='deferred: cycle_native_budget',next_attempt=?,routing=? WHERE run_key=?",
+                           (now + value['backoff_seconds'], json.dumps(route), key))
             elif outcome == 'refused' and proven_pre_enqueue is True:
                 exhausted = run['attempts'] >= value['max_attempts']
                 retry = None if exhausted else now + value['backoff_seconds'] * 2 ** (run['attempts'] - 1)
-                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=? WHERE run_key=?", ('exhausted' if exhausted else 'pending', 'retry exhausted' if exhausted else 'refused before enqueue', retry, key))
+                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=? WHERE run_key=?", ('exhausted' if exhausted else 'pending', ('retry exhausted' if exhausted else 'refused before enqueue') + (': ' + reason if reason else ''), retry, key))
+            elif outcome in {'gate_refused', 'gate_expired'}:
+                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=NULL WHERE run_key=?",
+                           (outcome, reason or outcome, key))
             else:
                 db.execute("UPDATE runs SET state='unknown',outcome='unknown enqueue outcome',next_attempt=NULL WHERE run_key=?", (key,))
 
+    def work_items(self, now):
+        """All due/pending item refs, in the same fair rotation as delivery."""
+        with self.transaction() as db:
+            if db is None:
+                return []
+            rows = db.execute("""SELECT e.id,e.definition FROM entries e JOIN cursors c ON c.entry_id=e.id
+                WHERE e.retired=0 AND (c.next_run<=? OR EXISTS
+                (SELECT 1 FROM runs r WHERE r.entry_id=e.id AND r.state='pending')) ORDER BY e.id""", (now,)).fetchall()
+            has_cursor = db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_cursor'").fetchone()
+            cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone() if has_cursor else None
+            if cursor:
+                rows.sort(key=lambda row: (row['id'] <= cursor[0], row['id']))
+            refs = []
+            for row in rows:
+                try:
+                    value = definition(json.loads(row['definition']), now)
+                    if value['kind'] == 'managed' and value['enabled']:
+                        refs.append(value['item_ref'])
+                except (ValueError, KeyError, TypeError):
+                    pass  # scan reports the malformed entry with its identity
+            return list(dict.fromkeys(refs))
+
     @staticmethod
-    def _project_entry(db, row, limit=None):
+    def _apply_item_states(db, states):
+        for row in db.execute('SELECT id,definition FROM entries WHERE retired=0').fetchall():
+            try:
+                state = states.get(json.loads(row['definition'])['item_ref'])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if state is True:
+                db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending'", (row['id'],))
+            elif isinstance(state, str):
+                db.execute("UPDATE runs SET outcome=? WHERE entry_id=? AND state='pending'", (state, row['id']))
+
+    def apply_item_states(self, states):
+        if not states or not self.path.exists():
+            return
+        with self.transaction(True) as db:
+            self._apply_item_states(db, states)
+
+    def pending_cycle(self, now):
+        """One entry per step, round-robin by ID; never a priority decision."""
+        if not self.path.exists():
+            return None
+        with self.transaction(True) as db:
+            entries = db.execute("""SELECT DISTINCT e.id FROM entries e JOIN runs r ON r.entry_id=e.id
+                WHERE e.retired=0 AND r.state='pending' AND (r.next_attempt IS NULL OR r.next_attempt<=?)
+                AND (r.origin!='timed' OR NOT EXISTS (SELECT 1 FROM runs newer
+                     WHERE newer.entry_id=r.entry_id AND newer.origin='timed' AND newer.occurrence>r.occurrence))
+                ORDER BY e.id""", (now,)).fetchall()
+            if not entries:
+                return None
+            cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone()
+            names = [entry['id'] for entry in entries]
+            identity = next((name for name in names if cursor and name > cursor[0]), names[0])
+            db.execute('INSERT INTO dispatch_cursor VALUES (1,?) ON CONFLICT(id) DO UPDATE SET last_entry=excluded.last_entry', (identity,))
+            raw = db.execute('SELECT definition FROM entries WHERE id=?', (identity,)).fetchone()[0]
+            row = db.execute("""SELECT * FROM runs r WHERE entry_id=? AND state='pending'
+                AND (next_attempt IS NULL OR next_attempt<=?) AND (origin!='timed' OR NOT EXISTS
+                (SELECT 1 FROM runs n WHERE n.entry_id=r.entry_id AND n.origin='timed' AND n.occurrence>r.occurrence))
+                ORDER BY created_at,run_key LIMIT 1""", (identity, now)).fetchone()
+            run = dict(row)
+        return definition(json.loads(raw), now), run
+
+    def pending_reason(self, key, reason, *, suppressed=False):
+        text(reason, 'pending reason', 1024)
+        with self.transaction(True) as db:
+            db.execute("UPDATE runs SET outcome=?,state=?,next_attempt=CASE WHEN ? THEN NULL ELSE next_attempt END WHERE run_key=? AND state='pending'",
+                       (reason, 'suppressed' if suppressed else 'pending', suppressed, key))
+
+    def confirm(self, key, session, evidence, now=None):
+        """Trusted local actor binding, matching the existing group CLI boundary."""
+        now = time.time() if now is None else finite(now, 'clock')
+        text(session, 'confirming session')
+        text(evidence, 'verification evidence', 1024)
+        if not REF.fullmatch(evidence):
+            raise ValueError('verification evidence must be a reference')
+        with self.transaction(True) as db:
+            run = db.execute('SELECT * FROM runs WHERE run_key=?', (key,)).fetchone()
+            if run is None or run['state'] not in ('delivered', 'succeeded') or run['destination'] != session:
+                raise ValueError('only the delivered recipient may confirm')
+            previous = db.execute('SELECT * FROM confirmations WHERE run_key=?', (key,)).fetchone()
+            if previous:
+                if previous['session'] != session or previous['evidence'] != evidence:
+                    raise ValueError('confirmation conflicts with existing evidence')
+                return {**dict(previous), 'duplicate': True}
+            db.execute('INSERT INTO confirmations VALUES (?,?,?,?)', (key, session, evidence, now))
+            db.execute("UPDATE runs SET state='succeeded',outcome='verified success',last_verified_success=? WHERE run_key=?", (now, key))
+            return {'run_key': key, 'session': session, 'evidence': evidence, 'verified_at': now, 'duplicate': False}
+
+    @staticmethod
+    def _project_entry(db, row, limit=None, now=None):
+        now = time.time() if now is None else now
         value = json.loads(row['definition'])
         latest_row = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT 1', (row['id'],)).fetchone()
-        latest = dict(latest_row) if latest_row else None
+        has_confirmations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='confirmations'").fetchone() is not None
+        def present(run):
+            value = dict(run)
+            row = db.execute('SELECT * FROM confirmations WHERE run_key=?', (value['run_key'],)).fetchone() if has_confirmations else None
+            value['confirmation'] = dict(row) if row else None
+            return value
+        latest = present(latest_row) if latest_row else None
         aggregate = dict(db.execute("""SELECT count(*) AS run_count, max(last_attempt) AS last_attempt,
                          max(last_delivery) AS last_delivery, max(last_verified_success) AS last_verified_success
                          FROM runs WHERE entry_id=?""", (row['id'],)).fetchone())
         result = {**value, 'retired': bool(row['retired']), 'destination': {'lead_group_of': value['item_ref']},
                   'next_run': None if row['retired'] else row['next_run'], **aggregate,
                   'last_outcome': latest['outcome'] if latest else None, 'latest_run': latest}
+        due = db.execute("SELECT * FROM runs WHERE entry_id=? AND origin='timed' AND state NOT IN ('suppressed','superseded') ORDER BY occurrence DESC LIMIT 1", (row['id'],)).fetchone()
+        result['late'] = bool(due and due['last_verified_success'] is None and now > due['occurrence'] + value.get('grace_seconds', 3600))
         if limit is not None:
             recent = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT ?',
                                 (row['id'], limit)).fetchall()
-            result['runs'] = [dict(run) for run in reversed(recent)]
+            result['runs'] = [present(run) for run in reversed(recent)]
         return result
 
     def projection(self):

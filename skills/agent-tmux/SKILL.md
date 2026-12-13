@@ -33,9 +33,10 @@ Mesh-owned item registry and `bin/mesh-graph.mjs query schedules` for its read-o
 projection. See [the controller reference](docs/session-controller.md) for private
 state configuration, trigger definitions, DST, catch-up and run evidence.
 The existing controller reserves timed occurrences; no extra daemon is needed.
-Until item responsible routing is available, managed runs stay pending with
-`undeliverable: no responsible`. Manual runs use a stable `--request-id` and never
-send or bypass pause/the controller fence. External schedules require a reason
+Managed runs reach active item responsible claims through the existing fenced
+controller and group delivery; unresolved authority stays pending. Manual runs use a stable `--request-id` and never
+bypass pause/the controller fence. Confirm with `schedule confirm` as the delivered
+recipient; delivery is distinct from verified completion. External schedules require a reason
 and remain observational. Removing an entry retires it and preserves history.
 
 ## Use Policy

@@ -28,7 +28,7 @@ def encode(value):
 
 
 @contextlib.contextmanager
-def locked():
+def locked(timeout=None):
     home = root()
     home.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = home.lstat()
@@ -36,7 +36,18 @@ def locked():
         raise ValueError('comms state must be private and owned')
     fd = os.open(home/'delivery.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('communications admission deadline exceeded')
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
         path = home/'comms.sqlite'
         if path.is_symlink():
             raise ValueError('comms database cannot be a symlink')
@@ -371,16 +382,28 @@ def admit(db, spec):
     return {'status': 'send' if state == 'unknown' else 'queued', 'id': ident}
 
 
-def lease(spec):
+def lease(spec, budget_ms=None):
     replay = replaying(spec)
     if replay:
         print(encode(replay), flush=True)
         result = json.loads(sys.stdin.readline())
         replay_complete(replay, result.get('accepted') is True, result.get('rejected') is True, result.get('outcome'))
         return
-    with locked() as (db, fd):
-        flush(db, fd)
-        receipt = admit(db, spec)
+    with locked(None if budget_ms is None else budget_ms / 1000) as (db, fd):
+        if budget_ms is None:
+            flush(db, fd)
+        else:
+            # Bounded admission must not launch unrelated queued replays. The
+            # existing dispatcher owns replay; admit still enforces policy/FIFO.
+            refresh(db)
+            expire(db)
+        try:
+            receipt = admit(db, spec)
+        except ValueError as error:
+            if budget_ms is None:
+                raise
+            receipt = {'status': 'unknown' if 'outcome unknown' in str(error) else 'refused',
+                       'id': identity(spec), 'reason': str(error)}
         print(encode(receipt), flush=True)
         if receipt['status'] != 'send':
             return
@@ -519,7 +542,10 @@ def main():
     parser.add_argument('--reason')
     parser.add_argument('--by')
     parser.add_argument('--request')
+    parser.add_argument('--budget-ms', type=int)
     args = parser.parse_args()
+    if args.budget_ms is not None and (args.action != 'lease' or not 1 <= args.budget_ms <= 600000):
+        parser.error('--budget-ms requires lease and 1 to 600000 milliseconds')
     if args.action == 'mcp':
         mcp()
     elif args.action == 'complete':
@@ -528,7 +554,7 @@ def main():
     elif args.action == 'verify':
         print(encode(replaying(json.loads(args.request if args.request is not None else sys.stdin.readline()))))
     elif args.action == 'lease':
-        lease(json.loads(args.request if args.request is not None else sys.stdin.readline()))
+        lease(json.loads(args.request if args.request is not None else sys.stdin.readline()), args.budget_ms)
     elif args.action in ('on', 'queue', 'off'):
         print(encode(change(args.action, args.scope, args.reason, args.by)))
     else:

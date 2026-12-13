@@ -1,4 +1,4 @@
-/** Session labels and fenced singleton claims. The graph event log is authoritative. */
+/** Session labels and fenced role claims. The graph event log is authoritative. */
 import { randomUUID } from 'node:crypto';
 import { parseSessionId, parseCloudSessionId, sessionIdOf } from './plexus.mjs';
 
@@ -14,12 +14,32 @@ function text(value, name) {
   if (typeof value !== 'string' || !value.trim() || value.length > 512 || /[\r\n\x00-\x1f]/.test(value)) throw new Error(`invalid ${name}`);
   return value.trim();
 }
-export function roleKey(role, project, session) {
-  slug(role, 'role'); slug(project, 'project');
+function responsibleScope(options) {
+  const itemRef = text(options.ref, 'item ref');
+  if (!/^[a-z][a-z0-9+.-]*:\S+$/i.test(itemRef)) throw new Error('item ref must be scheme:identifier');
+  const order = Number(options.order);
+  if (!Number.isSafeInteger(order) || ![1, 2].includes(order)) throw new Error('responsible order must be 1 or 2');
+  return { itemRef, order };
+}
+export function roleKey(role, project, session, itemRef, order) {
+  slug(role, 'role');
+  if (role === 'responsible') {
+    const scope = responsibleScope({ ref: itemRef, order });
+    return `responsible:${scope.itemRef}:${scope.order}`;
+  }
+  slug(project, 'project');
   return role === 'director' ? `${role}:${project}` : SINGLETONS.has(role) ? role : `${role}:${project}:${session}`;
 }
-export function claimState(claim, at = Date.now()) {
-  return claim.status !== 'active' ? claim.status : Date.parse(claim.expiresAt) <= at ? 'stale' : 'active';
+export function claimState(claim, at = Date.now(), graph = null) {
+  if (claim.status !== 'active') return claim.status;
+  if (claim.role === 'responsible') {
+    const nodes = (graph?.nodes || []).filter(node => sessionIdOf(node) === claim.session);
+    if (nodes.some(node => node.catalogStatus === 'superseded')) return 'superseded';
+    if (nodes.some(node => node.catalogStatus === 'closed' || node.status === 'closed')) return 'closed';
+    if (nodes.some(node => node.surface?.archived === true)) return 'archived';
+    if (claim.expiresAt == null) return 'active';
+  }
+  return Date.parse(claim.expiresAt) <= at ? 'stale' : 'active';
 }
 export function parseCatalogSessionId(value) {
   if (typeof value === 'string' && value.startsWith('claude-cloud:')) {
@@ -77,7 +97,7 @@ export function catalogList(graph, options = {}) {
       link: node.sessionLink.link ?? null, status: node.sessionLink.status ?? null,
       lastKnown: node.sessionLink.lastKnown ?? null, checkedAt: node.sessionLink.checkedAt ?? null,
     } } : {}),
-    claims: claims.filter(c => c.session === session).map(c => ({ ...c, status: claimState(c) })),
+    claims: claims.filter(c => c.session === session).map(c => ({ ...c, status: claimState(c, Date.now(), graph) })),
   })).filter(row => catalogMatches(row, options) && (!options.project || row.project === options.project) && (!options.role || row.role === options.role) && (!options.status || row.status === options.status)).sort((a,b) => a.sessionId.localeCompare(b.sessionId)) };
 }
 export function catalogUpdate(graph, session, options, makeEvent) {
@@ -98,7 +118,7 @@ export function catalogUpdate(graph, session, options, makeEvent) {
   for (const node of cloud ? [] : nodes) {
     const targetRole = role ?? node.catalogRole;
     const targetProject = project ?? node.catalogProject;
-    if (options['label-only'] && (graph.roleClaims || []).some(c => c.session === session && claimState(c) === 'active' && (c.role !== targetRole || c.project !== targetProject))) throw new Error('catalog label conflicts with own live claim');
+    if (options['label-only'] && (graph.roleClaims || []).some(c => c.session === session && c.role !== 'responsible' && claimState(c) === 'active' && (c.role !== targetRole || c.project !== targetProject))) throw new Error('catalog label conflicts with own live claim');
     if (!options['label-only'] && SINGLETONS.has(targetRole) && !(graph.roleClaims || []).some(c => c.session === session && c.role === targetRole && c.project === targetProject && claimState(c) === 'active')) throw new Error('singleton labels require an active role claim');
   }
   const events = nodes.map(node => makeEvent('node.upserted', { node: { ...node,
@@ -111,14 +131,17 @@ export function catalogUpdate(graph, session, options, makeEvent) {
 
 /** One append-only event commits each whole transition, including inherited graph relationships. */
 export function roleOperation(graph, operation, options, makeEvent) {
-  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role)).map(c => ({ ...c, status: claimState(c) })) } };
+  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role) && (!options.ref || c.itemRef === options.ref)).map(c => ({ ...c, status: claimState(c, Date.now(), graph) })).sort((a, b) => String(a.itemRef || '').localeCompare(String(b.itemRef || '')) || (a.order || 0) - (b.order || 0)) } };
   const session = parseCatalogSessionId(options.session);
   const nodes = members(graph, session);
-  const role = slug(options.role, 'role'), project = slug(options.project, 'project');
-  const key = roleKey(role, project, session), at = new Date().toISOString();
+  const role = slug(options.role, 'role');
+  const responsible = role === 'responsible';
+  const scope = responsible ? responsibleScope(options) : {};
+  const project = responsible ? undefined : slug(options.project, 'project');
+  const key = roleKey(role, project, session, scope.itemRef, scope.order), at = new Date().toISOString();
   const active = (graph.roleClaims || []).find(c => c.key === key && c.status === 'active');
-  const ttl = Number(options.ttl ?? DEFAULT_TTL);
-  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400) throw new Error('ttl must be 1..86400 seconds');
+  const ttl = responsible && options.ttl === undefined ? null : Number(options.ttl ?? DEFAULT_TTL);
+  if (ttl !== null && (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400)) throw new Error('ttl must be 1..86400 seconds');
   if (operation === 'maintain') {
     if (role !== 'global-controller' || nodes.some(n => n.catalogStatus === 'superseded') ||
         !active || active.session !== session || active.id !== options['claim-id'] || claimState(active) !== 'active') {
@@ -133,23 +156,24 @@ export function roleOperation(graph, operation, options, makeEvent) {
     return { events, result: { maintained: events.length } };
   }
   if (['heartbeat','release','check'].includes(operation)) {
-    if (nodes.some(n => n.catalogStatus === 'superseded') || !active || active.session !== session || active.id !== options['claim-id'] || (operation !== 'release' && claimState(active) !== 'active')) throw new Error(`claim fenced or expired; current holder: ${active?.session || 'none'} claim: ${active?.id || 'none'}`);
+    if (nodes.some(n => n.catalogStatus === 'superseded') || !active || active.session !== session || active.id !== options['claim-id'] || (operation !== 'release' && claimState(active, Date.now(), graph) !== 'active')) throw new Error(`claim fenced or expired; current holder: ${active?.session || 'none'} claim: ${active?.id || 'none'}`);
     if (operation === 'check') return { events: [], result: { claim: active, valid: true } };
-    const claim = { ...active, ...(operation === 'release' ? { status: 'released', releasedAt: at } : { heartbeatAt: at, expiresAt: new Date(Date.now() + active.ttl * 1000).toISOString() }) };
+    const claim = { ...active, ...(operation === 'release' ? { status: 'released', releasedAt: at } : { heartbeatAt: at, expiresAt: responsible && active.expiresAt == null ? null : new Date(Date.now() + active.ttl * 1000).toISOString() }) };
     return { events: [makeEvent('role.changed', { claim, nodes: [], links: [], edges: [] })], result: { claim, changed: true } };
   }
   if (operation !== 'claim') throw new Error('role operation must be claim, heartbeat, check, release or list');
-  if (nodes.some(n => n.catalogStatus === 'superseded' || n.status === 'closed')) throw new Error('closed or superseded session cannot claim a role');
+  if (nodes.some(n => n.catalogStatus === 'superseded' || n.status === 'closed' || (responsible && (n.catalogStatus === 'closed' || n.surface?.archived === true)))) throw new Error('closed, superseded or archived session cannot claim a role');
   if (active) {
     if (active.session === session && claimState(active) === 'active' && !options['take-over']) return { events: [], result: { claim: active, changed: false } };
     if (options['take-over'] !== active.id) throw new Error(`role held by ${active.session} claim ${active.id} (${claimState(active)}); explicit --take-over ${active.id} required`);
     text(options.reason, 'takeover reason');
   } else if (options['take-over']) throw new Error('takeover claim is no longer current');
-  if ((graph.roleClaims || []).some(c => c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
-  const claim = { id: `claim-${randomUUID()}`, key, role, project, session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
-  const replacements = nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
+  if (responsible && (graph.roleClaims || []).some(c => c.role === 'responsible' && c.itemRef === scope.itemRef && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another responsible slot for this item');
+  if (!responsible && (graph.roleClaims || []).some(c => c.role !== 'responsible' && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
+  const claim = { id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: ttl === null ? null : new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
+  const replacements = responsible ? [] : nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
   const links = [], edges = [];
-  if (active && active.session !== session) {
+  if (!responsible && active && active.session !== session) {
     const oldNodes = graph.nodes.filter(n => sessionIdOf(n) === active.session);
     const oldIds = new Set(oldNodes.map(n => n.id));
     replacements.push(...oldNodes.map(n => ({ ...n, catalogStatus: 'superseded', supersededBy: session, updatedAt: at })));
