@@ -1,5 +1,7 @@
 import { AuthorizationJournal } from "./authorization-journal.js";
-import { isPlexusServicePrincipal, ShellPlexusLedgerReader, validLedgerReadGrants, type PlexusLedgerConfig } from "./plexus-ledger.js";
+import { isPlexusReadTool, isPlexusServicePrincipal, ShellPlexusLedgerReader, validLedgerReadGrants, type PlexusLedgerConfig } from "./plexus-ledger.js";
+import { PlexusGraphReads } from "./plexus-graph.js";
+import { createPlexusGraphBrowserHandler, PLEXUS_GRAPH_CHANGES_PATH, PLEXUS_GRAPH_PATH } from "./plexus-graph-browser.js";
 import { MaintenanceAdmission } from "./maintenance-admission.js";
 import { createOikumaPlexusHandler } from "./oikuma-plexus-profile.js";
 import { WorkspaceWorkerRouter, type WorkspaceWorkerRoute } from "./workspace-worker.js";
@@ -162,27 +164,24 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
   });
   const targets = meshSendTargets(config);
   const sendTargets = targets === undefined ? {} : { meshSendTargets: targets };
-  const handlers = new Map<string, ReturnType<typeof requireCloudflareAccess>>();
-  const meshHandler = requireCloudflareAccess(
-    createMeshMcpHandler({
-      gateway,
-      agents: config.agents.map(({ id, name, provider, capabilities }) => ({
-        id,
-        name,
-        provider,
-        capabilities
-      })),
-      ...sendTargets,
-      taskCoordinator,
-      ...(plexusLedgerReader === undefined ? {} : { plexusLedgerReader }),
-      ...(workspaceWorkers === undefined ? {} : { workspaceWorkers }),
-      ...(sessionRegistry === undefined ? {} : { sessionRegistry }),
-      rateLimiter: new FixedWindowMeshMcpRateLimiter(),
-      resolvePrincipal
+  const handlers = new Map<string, ReturnType<typeof createMeshMcpHandler>>();
+  const meshOptions = {
+    gateway,
+    agents: config.agents.map(({ id, name, provider, capabilities }) => ({ id, name, provider, capabilities })),
+    ...sendTargets,
+    taskCoordinator,
+    ...(plexusLedgerReader === undefined ? {} : {
+      plexusLedgerReader, plexusGraphReads: new PlexusGraphReads(plexusLedgerReader)
     }),
-    new CloudflareAccessAuthenticator({ teamDomain, audience })
-  );
-  handlers.set(AGENT_MESH_PATH, meshHandler);
+    ...(workspaceWorkers === undefined ? {} : { workspaceWorkers }),
+    ...(sessionRegistry === undefined ? {} : { sessionRegistry }),
+    rateLimiter: new FixedWindowMeshMcpRateLimiter(),
+    resolvePrincipal
+  };
+  const authenticator = new CloudflareAccessAuthenticator({ teamDomain, audience });
+  handlers.set(AGENT_MESH_PATH, requireCloudflareAccess(createMeshMcpHandler(meshOptions), authenticator));
+  const graphBrowser = createPlexusGraphBrowserHandler(meshOptions, authenticator);
+  const browserHandlers = new Map([[PLEXUS_GRAPH_PATH, graphBrowser], [PLEXUS_GRAPH_CHANGES_PATH, graphBrowser]]);
 
   const oikumaAudience = env.AGENT_MESH_MCP_OIKUMA_AUDIENCE?.trim();
   if (oikumaAudience) {
@@ -238,7 +237,7 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
   const admission = new MaintenanceAdmission(stateDir, () => taskCoordinator.nonterminalTaskCount());
   await admission.start();
   const server = createServer((request, response) => {
-    admission.handle(request, response, () => serveRequest(request, response, handlers, host, port));
+    admission.handle(request, response, () => serveRequest(request, response, handlers, browserHandlers, host, port));
   });
   try {
     await taskCoordinator.resume();
@@ -264,19 +263,21 @@ async function serveRequest(
   incoming: IncomingMessage,
   outgoing: ServerResponse,
   handlers: ReadonlyMap<string, { fetch(request: Request): Promise<Response> }>,
+  browserHandlers: ReadonlyMap<string, { fetch(request: Request): Promise<Response> }>,
   host: string,
   port: number
 ): Promise<void> {
   try {
     const url = new URL(incoming.url ?? "/", `http://${host}:${port}`);
-    const handler = handlers.get(url.pathname);
+    const browserHandler = browserHandlers.get(url.pathname);
+    const handler = browserHandler ?? handlers.get(url.pathname);
     if (handler === undefined) {
       sendJson(outgoing, 404, { error: "Not found." });
       return;
     }
     const method = incoming.method ?? "GET";
     const body =
-      method === "GET" || method === "HEAD"
+      browserHandler !== undefined || method === "GET" || method === "HEAD"
         ? undefined
         : adaptMcpRequestBody(
             await readBody(incoming),
@@ -670,7 +671,7 @@ export function validateBinding(
       binding.kind !== "service" || !binding.ledgerReadGrants?.length || !binding.allowedTools.length)) ||
     (isPlexusServicePrincipal(binding) && (
       (binding.allowedGoogleAccounts !== undefined && binding.allowedGoogleAccounts.length > 0) ||
-      binding.allowedTools.some(tool => tool !== "mesh_plexus_work_items" && tool !== "mesh_plexus_ledger_sessions"))) ||
+      binding.allowedTools.some(tool => !isPlexusReadTool(tool)))) ||
     (binding.allowedGoogleAccounts !== undefined &&
       (!Array.isArray(binding.allowedGoogleAccounts) ||
         binding.allowedGoogleAccounts.some((value) => value !== "work" && value !== "personal")))

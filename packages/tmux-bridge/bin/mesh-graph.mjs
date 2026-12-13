@@ -1756,7 +1756,7 @@ function runQuery(statePath, name, options, profile) {
   let input = {};
   if (options.input !== undefined) {
     try {
-      input = JSON.parse(options.input);
+      input = JSON.parse(options.input === "-" ? readFileSync(0, "utf8") : options.input);
     } catch {
       throw new Error("--input must be a JSON object");
     }
@@ -1788,7 +1788,23 @@ function runQuery(statePath, name, options, profile) {
     if (query.initial !== undefined) return plexus.changes(loadGraph(statePath), [], query, scope);
     const snapshot = readSnapshot(statePath);
     const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
+    if (scope?.exact) {
+      // Compaction replaces the snapshot before replacing the retained stream.
+      // Fail a mixed read so the caller can retry from the same cursor.
+      if (snapshot?.lastEventId !== readSnapshot(statePath)?.lastEventId) {
+        throw new Error("graph compacted during change read");
+      }
+      if (snapshot?.graph.unnumbered || events.some(item => !Number.isSafeInteger(item.seq) || item.seq < 1)) {
+        throw new Error("numbered graph required for replay");
+      }
+    }
     return plexus.changes(snapshot?.graph || null, events, query, scope);
+  }
+  if (name === "subgraph" && query.includeCursor === true) {
+    const graph = loadGraph(statePath);
+    if (graph.unnumbered || !graph.migrated) throw new Error("numbered graph required for replay");
+    const result = plexus.subgraph(graph, query, scope);
+    return { ...result, cursor: plexus.changes(graph, [], { initial: "head" }, scope).cursor };
   }
   const handler = QUERIES[name];
   if (!handler) throw new Error(`unknown query '${name}'`);
