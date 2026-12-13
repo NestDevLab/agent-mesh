@@ -47,6 +47,7 @@ class ControllerTest(unittest.TestCase):
         c.observe(self.project, state, self.now)
         state.pop('event_patterns')
         state.pop('baseline_complete')  # state written by the previous controller
+        c.observe(self.project, state, self.now + 0.5)  # migrate pattern identities first
         late.write_text('{"kind":"CHANGED","value":1}\n')
         c.observe(self.project, state, self.now + 1)
         self.assertEqual(len(state['pending']), 1)
@@ -62,6 +63,20 @@ class ControllerTest(unittest.TestCase):
         c.observe(self.project, state, self.now + 1)
         self.assertFalse(state.get('pending'))
         (folder / 'new.jsonl').write_text('{"kind":"CHANGED","value":2}\n')
+        c.observe(self.project, state, self.now + 2)
+        self.assertEqual(len(state['pending']), 1)
+        self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 2)
+
+    def test_legacy_new_wildcard_does_not_replay_historical_sibling(self):
+        state = {}
+        c.observe(self.project, state, self.now)
+        state.pop('event_patterns')
+        state.pop('baseline_complete')
+        (self.root / 'historical.jsonl').write_text('{"kind":"CHANGED","value":1}\n')
+        self.project['event_files'].append(str(self.root / '*.jsonl'))
+        c.observe(self.project, state, self.now + 1)
+        self.assertFalse(state.get('pending'))
+        (self.root / 'new.jsonl').write_text('{"kind":"CHANGED","value":2}\n')
         c.observe(self.project, state, self.now + 2)
         self.assertEqual(len(state['pending']), 1)
         self.assertEqual(next(iter(state['pending'].values()))['value']['value'], 2)

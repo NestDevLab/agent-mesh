@@ -97,7 +97,6 @@ def observe(project, state, now, catalog=None, snapshots=None):
         state['last_input_at'] = now
         add(kind, value, [source, sequence])
 
-    legacy_baseline = 'event_patterns' not in state and 'ledger' in state
     hashes = {}
     for pattern in project.get('ledger', []):
         import glob
@@ -111,7 +110,6 @@ def observe(project, state, now, catalog=None, snapshots=None):
 
     # External inbox/follower/CI adapters append JSONL. Bootstrap at EOF to avoid
     # replaying historical work; incomplete rows remain for the next iteration.
-    import fnmatch
     import glob
     patterns = state.setdefault('event_patterns', {})
     paths = {}
@@ -119,8 +117,9 @@ def observe(project, state, now, catalog=None, snapshots=None):
         for pattern in configured:
             expanded = os.path.expanduser(pattern)
             identity = json.dumps([scope, expanded])
-            known = identity in patterns or (legacy_baseline and any(
-                fnmatch.fnmatch(path, expanded) for path in state.get('cursors', {})))
+            # Old state has file cursors but no provable pattern identities.
+            # Keep those offsets; baseline unseen files conservatively at EOF.
+            known = identity in patterns
             for filename in sorted(glob.glob(expanded, recursive=True)):
                 previous = paths.get(filename, {'known': False, 'shared': False})
                 paths[filename] = {'known': previous['known'] or known,

@@ -216,9 +216,12 @@ On initial observation, existing event files baseline at their complete EOF.
 Each configured event pattern has its own baseline: files present when that
 pattern is first configured start at complete EOF. Files appearing later under a
 known pattern start at byte zero, preserving their first complete rows. Adding a
-new pattern never replays its historical files. Legacy state recognizes known
-patterns from saved file cursors without replaying new patterns. Incomplete rows
-still wait for the next cycle.
+new pattern never replays its historical files. Legacy state without pattern identities preserves existing file offsets and
+conservatively baselines unseen files at EOF on its first upgraded observation.
+Old file cursors cannot prove which wildcard was configured previously. Thus
+files already present at migration do not replay, while files appearing after
+migration under those now-known patterns start at zero. Incomplete rows still
+wait for the next cycle.
 
 Registry errors appear in `last_cycle.errors` without preventing existing project
 observations. Entry errors include the schedule ID; an entry savepoint preserves
