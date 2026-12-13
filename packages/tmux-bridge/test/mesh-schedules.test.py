@@ -14,6 +14,7 @@ from unittest.mock import patch
 BIN = Path(__file__).resolve().parents[1] / 'bin'
 sys.path.insert(0, str(BIN))
 from mesh_schedule_store import ScheduleStore, local_instant, next_local
+import mesh_schedule_dispatch as sd
 
 spec = importlib.util.spec_from_file_location('schedule_controller', BIN / 'session-controller.py')
 controller = importlib.util.module_from_spec(spec)
@@ -36,6 +37,9 @@ class ScheduleTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.store = ScheduleStore(self.root / 'schedules')
+        mock_reader = patch.object(sd, 'read_item', side_effect=lambda mesh, ref, remaining: {'ref': ref, 'fields': {}})
+        mock_reader.start()
+        self.addCleanup(mock_reader.stop)
 
     def runs(self):
         return self.store.show('example')['runs']
@@ -185,12 +189,12 @@ class ScheduleTest(unittest.TestCase):
         self.assertFalse(restarted.begin_attempt(key, 1000))
         other = self.store.run('example', 'queued-request', 62)
         self.assertTrue(self.store.begin_attempt(other, 62))
-        self.store.finish_attempt(other, 'delivered', 63, evidence='transport:receipt-1')
+        self.store.finish_attempt(other, 'delivered', 63, evidence='transport:receipt-1', destination='codex:example', group_id='group-example')
         self.assertFalse(ScheduleStore(self.store.root).begin_attempt(other, 1000))
         value = self.store.show('example')
         self.assertEqual(value['last_delivery'], 63)
         self.assertIsNone(value['last_verified_success'])
-        self.store.finish_attempt(other, 'success', 64, evidence='verification:result-1')
+        self.store.confirm(other, 'codex:example', 'verification:result-1', now=64)
         self.assertEqual(self.store.show('example')['last_verified_success'], 64)
 
     def test_only_proven_refusal_retries_with_bounded_backoff(self):

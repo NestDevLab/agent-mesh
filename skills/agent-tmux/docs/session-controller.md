@@ -173,12 +173,43 @@ belongs to an item; its destination is that item's lead group, never a stored
 session ID. `owner` is one accountable actor. Item-scoped operational responsible
 claims and their resolver belong to a subsequent change.
 
-Consequently every runnable timed or manual occurrence currently stays `pending`
-with `undeliverable: no responsible`. Reserving a run neither attempts delivery
-nor increments attempts. There is no Director fallback, model start or native
-send for these entries. Existing project observations and routing are unchanged.
-Manual and timed reservations share the same run-record path and admission rules;
-manual administration cannot dispatch or bypass the controller's role fence.
+Runnable occurrences are delivered by the existing guarded step through group
+delivery. Configure `groups_state` for the private group store, or use the existing
+`MESH_GROUPS_STATE`/standard group state default. The sender is the controller's
+configured session: it must already be a member of the item's lead group. This
+change never creates memberships, role claims or live sessions.
+
+At dispatch, resolve exactly one lead group visible to that sender and the
+currently active ordered item responsible claims. See
+[item responsible claims](item-responsibles.md). Recipients must also be active
+members; absent/ambiguous groups or claims and lost membership leave a precise
+pending reason. Expired claims are ineligible. There is no Director fallback and
+entries never contain recipient session IDs. Group delivery rechecks membership
+immediately before each native call.
+
+Before applying the delivery budget, the controller validates the full ancestry
+of every affected due/pending item, caching shared ancestors within that cycle.
+Observed pause suppresses all affected pending runs, including entries not selected
+for delivery; errors remain pending with their reason. The complete chain is
+validated even after a paused ancestor, so broken ancestry is still reported.
+The controller considers one schedule entry per guarded step in a persisted
+round-robin by entry ID, with no front priority logic. An unavailable entry cannot
+starve another. Group delivery uses the run key as stable message ID and tries the
+first active responsible first; only proven pre-enqueue unavailability allows the
+second. Unknown/blocked/held outcomes never switch or resend. There are at most two
+schedule native calls plus the existing one project native call per cycle. Each
+schedule native subprocess is bounded to five seconds; ancestry reads have a
+four-second total deadline. Quiet cycles start no model or transport.
+
+Read `fields.paused` on the item and each `fields.parent` through the existing
+exact ledger reader. Absent is false; only a boolean is valid. An ancestor's true
+value suppresses the run. `parked` is not pause. Cycles, missing/unreadable parents,
+invalid fields, depth over 32 or a reader timeout leave pending work with visible
+reasons and no wake. This code reads only and makes no ledger schema change.
+
+Messages identify item, entry name, purpose, due time, run key and confirmation
+command. Their data-only header explicitly grants no permission: the recipient
+works solely within its existing mandate.
 
 A local time inside a DST gap advances to the first valid minute. A folded time
 runs at its first occurrence, once. After downtime, the controller coalesces to
@@ -196,14 +227,43 @@ and delivered runs are never superseded or cancelled by pause. Resume records an
 remaining paused triggers before resuming; it starts from the next occurrence,
 without paused catch-up. Disabled and retired definitions do not admit runs.
 
-The internal admission API commits `dispatching` before any future enqueue.
-Restarting an uncertain dispatch never makes it eligible again. Only a proven
-pre-enqueue refusal allows bounded exponential backoff; unknown results remain
-unknown and acknowledged delivery is distinct from verified success. A success
-transition requires separate verification evidence after a delivery receipt.
-This API does not itself call a transport and has no CLI bypass; future responsible
-routing must invoke it only under the existing controller fence. No attempt is
-currently made while the responsible resolver is absent.
+Admission commits an uncertain `dispatching` marker before the group call.
+Restarting an uncertain dispatch never makes it eligible again. Group delivery
+also persists intent before enqueue, so two controller attempts cannot duplicate
+it. A proven pre-enqueue refusal can use bounded backoff. Only a final group
+`unavailable` receipt, with proof that no recipient was enqueued, may reopen that
+same delivery intent; it reuses message ID, payload and ordered recipients
+without appending another group message. Each admitted retry durably advances
+its transport attempt and uses a distinct correlation, so a cached pre-enqueue
+refusal cannot masquerade as delivery. A changed route or payload is rejected.
+Unknown, dispatching, accepted, held and blocked outcomes
+cannot be reopened. A later due occurrence has its own identity.
+
+Delivery/held acknowledgement is never verified completion. The trusted local
+CLI uses the same actor-binding boundary as `mesh-group-send`:
+
+```sh
+agent-mesh schedule confirm <run-key> --session <recipient-session-id> --evidence proof:<verification-reference>
+```
+
+Only the stored delivered recipient may confirm. The caller must bind `--session`
+to its actual local session; this is a trusted host CLI, not an unauthenticated
+remote endpoint. Confirmation is a separate immutable record; the same session
+and evidence are idempotent, conflicting evidence is rejected. Delivery evidence
+is retained separately. `grace_seconds` is per entry (default 3600); list/show mark
+an entry `late` when its latest due run remains unconfirmed beyond that grace.
+Confirmation itself creates no run, event or group message. Uncertain interrupted
+dispatches remain unavailable for blind retries or confirmation until their
+transport receipt is reconciled by an operator.
+
+Wake-caused turns and receipts do not feed a wake loop. The built-in follower
+propagates the schedule run key from the data header into its question/completion
+observations. The controller consumes these as receipts, without producing a new
+event or message. Other adapters must preserve `schedule_run_key` or use the
+`SCHEDULE_WAKE`, `SCHEDULE_RECEIPT` and `SCHEDULE_CONFIRMED` kinds. This controller
+emits no automatic parent report; a recipient may make at most one substantive
+report under its existing mandate. Existing project work observations still use
+their established routing.
 
 Use `kind: external` with a required `reason` to describe a separately owned
 scheduler. It is listed with next-run information but never executed by this

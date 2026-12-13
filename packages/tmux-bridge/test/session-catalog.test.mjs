@@ -297,3 +297,79 @@ test('catalog exposes stored link fields for native and cloud identities without
  assert.equal(rows.find(r=>r.sessionId===a).sessionLink.lastKnown,true);
  assert.equal(catalogList(graph,{role:'director',project:'example'}).sessions[0].sessionLink.status,'ok');
 });
+
+const responsible = (session, ref, order, ...extra) => ['role', 'claim', '--role', 'responsible', '--session', session, '--ref', ref, '--order', String(order), ...extra];
+const responsibleAction = (operation, held, ...extra) => ['role', operation, '--role', 'responsible', '--session', held.session, '--ref', held.itemRef, '--order', String(held.order), '--claim-id', held.id, ...extra];
+
+test('item responsibles have two stable ordered slots, reject a third and retain catalog claims', () => fixture(async state => {
+ const ref='work:ITEM-42';
+ assert.deepEqual((await ok(state,'role','list','--role','responsible','--ref',ref)).claims,[]);
+ const second=(await ok(state,...responsible(b,ref,2))).claim;
+ assert.equal((await ok(state,'role','list','--role','responsible','--ref',ref)).claims.length,1);
+ const first=(await ok(state,...responsible(a,ref,1))).claim;
+ assert.equal(first.itemRef,ref); assert.equal(first.order,1); assert.equal(first.role,'responsible');
+ assert.equal((await ok(state,...responsible(a,ref,1))).claim.id,first.id);
+ const third='codex:33333333-3333-4333-8333-333333333333';
+ await ok(state,'add','--agent','codex','--runtime-uuid',third.split(':')[1],'--tmux-target','fixture-third','--cwd',state);
+ assert.notEqual((await run(state,...responsible(third,ref,3))).code,0);
+ assert.notEqual((await run(state,...responsible(third,ref,1))).code,0);
+ assert.notEqual((await run(state,...responsible(a,'work:ITEM-43',0))).code,0);
+ assert.notEqual((await run(state,...responsible(a,'invalid',1))).code,0);
+ const rows=(await ok(state,'role','list','--role','responsible','--ref',ref)).claims;
+ assert.deepEqual(rows.map(c=>c.id),[first.id,second.id]);
+ for (const held of [first,second]) assert.ok((await ok(state,'catalog','list')).sessions.find(row=>row.sessionId===held.session).claims.some(c=>c.id===held.id));
+ assert.deepEqual((await ok(state,'role','list','--role','responsible','--ref','work:ITEM-43')).claims,[]);
+}));
+
+test('responsible takeover fences only its slot, preserves Director, links and other items and survives compaction', () => fixture(async state => {
+ const director=(await ok(state,...claim(a))).claim;
+ const first=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ const other=(await ok(state,...responsible(a,'work:ITEM-43',1))).claim;
+ await ok(state,'link','open','--agent','claude','--runtime-uuid',a.split(':')[1],'--ref','work:ITEM-42');
+ const nodes=(await ok(state,'show')).nodes;
+ await ok(state,'link','--from',nodes.find(n=>n.agent==='claude').id,'--to',nodes.find(n=>n.agent==='codex').id,'--type','delegates-to');
+ const before=await ok(state,'show');
+ assert.notEqual((await run(state,...responsible(b,first.itemRef,1,'--take-over',first.id))).code,0);
+ const next=(await ok(state,...responsible(b,first.itemRef,1,'--take-over',first.id,'--reason','Replacement'))).claim;
+ for(const op of ['heartbeat','check','release']) assert.notEqual((await run(state,...responsibleAction(op,first))).code,0);
+ assert.equal((await ok(state,...action('check',a,director.id))).valid,true);
+ assert.equal((await ok(state,...responsibleAction('check',other))).valid,true);
+ assert.equal((await ok(state,...responsibleAction('heartbeat',next))).claim.id,next.id);
+ const after=await ok(state,'show');
+ assert.deepEqual(after.nodes,before.nodes);assert.deepEqual(after.links,before.links);assert.deepEqual(after.edges,before.edges);
+ const rows=(await ok(state,'role','list','--role','responsible','--ref',first.itemRef)).claims;
+ assert.equal(rows.find(c=>c.id===first.id).status,'superseded');
+ await ok(state,...responsibleAction('release',next));
+ assert.notEqual((await run(state,...responsibleAction('heartbeat',next))).code,0);
+ const replacement=(await ok(state,...responsible(a,first.itemRef,1))).claim;
+ assert.notEqual(replacement.id,next.id);
+ await rm(join(state,'checkpoint.json'));
+ assert.equal((await ok(state,...responsibleAction('check',replacement))).valid,true);
+ await ok(state,'compact','--all-history','--apply');
+ assert.equal((await ok(state,'role','list','--role','responsible','--ref',first.itemRef)).claims.length,3);
+}));
+
+test('responsible exact scope and expired fence use existing explicit lease takeover rules', () => {
+ const graph={nodes:[{id:'a',agent:'claude',runtimeUuid:a.split(':')[1],status:'active'},{id:'b',agent:'codex',runtimeUuid:b.split(':')[1],status:'active'}],links:[],edges:[],roleClaims:[]};
+ const ev=(type,fields)=>({type,...fields});
+ const opts={session:a,role:'responsible',ref:'work:ITEM-42',order:1};
+ const first=roleOperation(graph,'claim',opts,ev).result.claim;
+ graph.roleClaims=[{...first,expiresAt:new Date(0).toISOString()}];
+ assert.equal(roleOperation(graph,'list',{role:'responsible',ref:opts.ref},ev).result.claims[0].status,'stale');
+ for(const op of ['check','heartbeat']) assert.throws(()=>roleOperation(graph,op,{...opts,'claim-id':first.id},ev),/expired/);
+ assert.throws(()=>roleOperation(graph,'claim',{...opts,session:b},ev),/take-over/);
+ assert.throws(()=>roleOperation(graph,'claim',{...opts,order:2},ev),/another responsible slot/);
+ for(const mutation of [{ref:'work:ITEM-43'},{order:2},{order:undefined},{ref:undefined}]) assert.throws(()=>roleOperation(graph,'release',{...opts,...mutation,'claim-id':first.id},ev));
+ const next=roleOperation(graph,'claim',{...opts,session:b,'take-over':first.id,reason:'Expired lease'},ev);
+ assert.equal(next.events[0].previous.staleAtTakeover,true);assert.deepEqual(next.events[0].nodes,[]);
+ assert.equal(roleOperation(graph,'release',{...opts,'claim-id':first.id},ev).result.claim.status,'released');
+});
+
+test('a responsible claim does not prevent subsequent Director grant or allow another ordinary role', () => fixture(async state => {
+ await ok(state,...responsible(a,'work:ITEM-42',2));
+ const director=(await ok(state,...claim(a))).claim;
+ assert.notEqual((await run(state,'role','claim','--session',a,'--role','daily','--project','example')).code,0);
+ await ok(state,'catalog','update','--session',a,'--role','director','--project','example','--label-only');
+ assert.equal((await ok(state,...action('check',a,director.id))).valid,true);
+ assert.equal((await ok(state,'catalog','list')).sessions.find(s=>s.sessionId===a).claims.length,2);
+}));

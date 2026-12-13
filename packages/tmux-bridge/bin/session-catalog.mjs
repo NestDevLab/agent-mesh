@@ -1,4 +1,4 @@
-/** Session labels and fenced singleton claims. The graph event log is authoritative. */
+/** Session labels and fenced role claims. The graph event log is authoritative. */
 import { randomUUID } from 'node:crypto';
 import { parseSessionId, parseCloudSessionId, sessionIdOf } from './plexus.mjs';
 
@@ -14,8 +14,20 @@ function text(value, name) {
   if (typeof value !== 'string' || !value.trim() || value.length > 512 || /[\r\n\x00-\x1f]/.test(value)) throw new Error(`invalid ${name}`);
   return value.trim();
 }
-export function roleKey(role, project, session) {
-  slug(role, 'role'); slug(project, 'project');
+function responsibleScope(options) {
+  const itemRef = text(options.ref, 'item ref');
+  if (!/^[a-z][a-z0-9+.-]*:\S+$/i.test(itemRef)) throw new Error('item ref must be scheme:identifier');
+  const order = Number(options.order);
+  if (!Number.isSafeInteger(order) || ![1, 2].includes(order)) throw new Error('responsible order must be 1 or 2');
+  return { itemRef, order };
+}
+export function roleKey(role, project, session, itemRef, order) {
+  slug(role, 'role');
+  if (role === 'responsible') {
+    const scope = responsibleScope({ ref: itemRef, order });
+    return `responsible:${scope.itemRef}:${scope.order}`;
+  }
+  slug(project, 'project');
   return role === 'director' ? `${role}:${project}` : SINGLETONS.has(role) ? role : `${role}:${project}:${session}`;
 }
 export function claimState(claim, at = Date.now()) {
@@ -98,7 +110,7 @@ export function catalogUpdate(graph, session, options, makeEvent) {
   for (const node of cloud ? [] : nodes) {
     const targetRole = role ?? node.catalogRole;
     const targetProject = project ?? node.catalogProject;
-    if (options['label-only'] && (graph.roleClaims || []).some(c => c.session === session && claimState(c) === 'active' && (c.role !== targetRole || c.project !== targetProject))) throw new Error('catalog label conflicts with own live claim');
+    if (options['label-only'] && (graph.roleClaims || []).some(c => c.session === session && c.role !== 'responsible' && claimState(c) === 'active' && (c.role !== targetRole || c.project !== targetProject))) throw new Error('catalog label conflicts with own live claim');
     if (!options['label-only'] && SINGLETONS.has(targetRole) && !(graph.roleClaims || []).some(c => c.session === session && c.role === targetRole && c.project === targetProject && claimState(c) === 'active')) throw new Error('singleton labels require an active role claim');
   }
   const events = nodes.map(node => makeEvent('node.upserted', { node: { ...node,
@@ -111,11 +123,14 @@ export function catalogUpdate(graph, session, options, makeEvent) {
 
 /** One append-only event commits each whole transition, including inherited graph relationships. */
 export function roleOperation(graph, operation, options, makeEvent) {
-  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role)).map(c => ({ ...c, status: claimState(c) })) } };
+  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role) && (!options.ref || c.itemRef === options.ref)).map(c => ({ ...c, status: claimState(c) })).sort((a, b) => String(a.itemRef || '').localeCompare(String(b.itemRef || '')) || (a.order || 0) - (b.order || 0)) } };
   const session = parseCatalogSessionId(options.session);
   const nodes = members(graph, session);
-  const role = slug(options.role, 'role'), project = slug(options.project, 'project');
-  const key = roleKey(role, project, session), at = new Date().toISOString();
+  const role = slug(options.role, 'role');
+  const responsible = role === 'responsible';
+  const scope = responsible ? responsibleScope(options) : {};
+  const project = responsible ? undefined : slug(options.project, 'project');
+  const key = roleKey(role, project, session, scope.itemRef, scope.order), at = new Date().toISOString();
   const active = (graph.roleClaims || []).find(c => c.key === key && c.status === 'active');
   const ttl = Number(options.ttl ?? DEFAULT_TTL);
   if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400) throw new Error('ttl must be 1..86400 seconds');
@@ -145,11 +160,12 @@ export function roleOperation(graph, operation, options, makeEvent) {
     if (options['take-over'] !== active.id) throw new Error(`role held by ${active.session} claim ${active.id} (${claimState(active)}); explicit --take-over ${active.id} required`);
     text(options.reason, 'takeover reason');
   } else if (options['take-over']) throw new Error('takeover claim is no longer current');
-  if ((graph.roleClaims || []).some(c => c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
-  const claim = { id: `claim-${randomUUID()}`, key, role, project, session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
-  const replacements = nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
+  if (responsible && (graph.roleClaims || []).some(c => c.role === 'responsible' && c.itemRef === scope.itemRef && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another responsible slot for this item');
+  if (!responsible && (graph.roleClaims || []).some(c => c.role !== 'responsible' && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
+  const claim = { id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
+  const replacements = responsible ? [] : nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
   const links = [], edges = [];
-  if (active && active.session !== session) {
+  if (!responsible && active && active.session !== session) {
     const oldNodes = graph.nodes.filter(n => sessionIdOf(n) === active.session);
     const oldIds = new Set(oldNodes.map(n => n.id));
     replacements.push(...oldNodes.map(n => ({ ...n, catalogStatus: 'superseded', supersededBy: session, updatedAt: at })));

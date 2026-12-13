@@ -23,6 +23,10 @@ def main():
             sub.add_argument('--limit', type=int, default=50, help='Recent run history, 1..1000 (default 50)')
         if name == 'run':
             sub.add_argument('--request-id', required=True, help='Stable idempotency key for this manual request')
+    confirm = commands.add_parser('confirm', parents=[common])
+    confirm.add_argument('run_key')
+    confirm.add_argument('--session', required=True)
+    confirm.add_argument('--evidence', required=True)
     add = commands.add_parser('add', parents=[common])
     add.add_argument('--file', required=True, help='JSON definition file, or - for stdin')
     args = cli.parse_args()
@@ -40,6 +44,8 @@ def main():
         if len(raw) > 65536:
             raise ValueError('definition too large')
         result = store.add(json.loads(raw))
+    elif args.command == 'confirm':
+        result = store.confirm(args.run_key, args.session, args.evidence)
     elif args.command == 'run':
         result = {'run_key': store.run(args.id, args.request_id)}
     else:

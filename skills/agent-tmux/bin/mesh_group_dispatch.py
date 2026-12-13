@@ -40,14 +40,14 @@ def _identity(session_id):
     raise DispatchError("unsupported or unverified destination")
 
 
-def native_transport(session_id, correlation, text, *, inbox_root=None, timeout=45):
+def native_transport(session_id, correlation, text, *, inbox_root=None, timeout=45, process_timeout=None):
     argv = ["node", str(Path(__file__).with_name("agent-native-call.mjs")), *_identity(session_id),
             "--correlation-id", correlation, "--message", text, "--timeout", str(timeout)]
     if inbox_root and session_id.startswith("claude:"):
         argv.extend(["--managed-inbox-root", str(inbox_root)])
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=timeout + 20, check=False)
+                                timeout=process_timeout if process_timeout is not None else timeout + 20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"outcome": "unknown"}
     try:
@@ -76,7 +76,13 @@ def native_transport(session_id, correlation, text, *, inbox_root=None, timeout=
         return {"outcome": "blocked", "reason": str(receipt.get("reason", "blocked"))}
     if result.returncode == 0 and receipt.get("held") is True:
         if receipt.get("agent") == runtime and receipt.get("sessionId") == exact_id and receipt.get("correlationId") == correlation:
-            return {"outcome": "held", "receipt": receipt}
+            # The native wrapper marks cached gate refusals held as well.
+            # Refusal is not a queued delivery and cannot count as acceptance.
+            if receipt.get("status") in ("refused", "expired"):
+                return {"outcome": "blocked", "reason": "transport_" + receipt["status"], "receipt": receipt}
+            if receipt.get("status") in ("queued", "delivered"):
+                return {"outcome": "held", "receipt": receipt}
+            return {"outcome": "unknown"}
         return {"outcome": "unknown"}
     if result.returncode == 0 and receipt.get("status") in ("queued", "steered"):
         if receipt.get("agent") == runtime and receipt.get("sessionId") == exact_id and receipt.get("correlationId") == correlation:
@@ -84,11 +90,14 @@ def native_transport(session_id, correlation, text, *, inbox_root=None, timeout=
     return {"outcome": "unknown"}
 
 
-def dispatch(store, actor, group_id, message_id, message, destinations, transport=native_transport):
+def dispatch(store, actor, group_id, message_id, message, destinations, transport=native_transport, *, retry_unavailable=False):
     """Return the existing receipt or attempt each proven-unavailable member once.
 
     `destinations` is an explicit ordered preference list. A timeout, a crash, a
     held message or an ambiguous response never causes another delivery attempt.
+    An internal scheduler may explicitly retry a persisted final unavailable
+    receipt after admitting its own bounded retry. The exact payload and route
+    remain bound, and the original group history message is reused.
     The local store and the actor binding are trusted host boundaries.
     """
     if not isinstance(actor, GroupActor) or not actor.session_id:
@@ -140,30 +149,48 @@ def dispatch(store, actor, group_id, message_id, message, destinations, transpor
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA synchronous=FULL")
-        db.execute("CREATE TABLE IF NOT EXISTS deliveries (group_id TEXT, message_id TEXT, digest TEXT NOT NULL, state TEXT NOT NULL, position INTEGER NOT NULL, receipt TEXT, PRIMARY KEY(group_id, message_id))")
         db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS deliveries (group_id TEXT, message_id TEXT, digest TEXT NOT NULL, state TEXT NOT NULL, position INTEGER NOT NULL, receipt TEXT, PRIMARY KEY(group_id, message_id))")
+        # Schema inspection and migration share the admission write lock, so
+        # concurrent old-store openers cannot both add the attempt column.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
+        if "attempt" not in columns:
+            db.execute("ALTER TABLE deliveries ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
         previous = db.execute("SELECT * FROM deliveries WHERE group_id=? AND message_id=?", (group_id, message_id)).fetchone()
+        attempt = previous["attempt"] if previous else 1
         if previous:
             if previous["digest"] != digest:
                 raise DispatchError("message id conflicts with existing delivery")
+            receipt = json.loads(previous["receipt"]) if previous["receipt"] else None
+            if (retry_unavailable is True and previous["state"] == "unavailable"
+                    and isinstance(receipt, dict) and receipt.get("outcome") == "unavailable"):
+                # BEGIN IMMEDIATE serializes admission: another caller sees
+                # dispatching and cannot retry, including across a crash here.
+                attempt += 1
+                db.execute("UPDATE deliveries SET state='dispatching', position=0, receipt=NULL, attempt=? WHERE group_id=? AND message_id=? AND state='unavailable'",
+                           (attempt, group_id, message_id))
+                db.commit()
+                record = {"seq": None}
+            else:
+                db.commit()
+                return {"status": "unknown" if previous["state"] in ("preparing", "dispatching") else previous["state"],
+                        "receipt": receipt, "duplicate": True, "message_seq": None,
+                        "destination": destinations[previous["position"]] if previous["state"] not in ("preparing", "dispatching") else None}
+        else:
+            # Bind recipients and payload before history or any external call. A
+            # crash leaves an uncertain intent rather than permitting substitution.
+            db.execute("INSERT INTO deliveries (group_id, message_id, digest, state, position, receipt) VALUES (?, ?, ?, 'preparing', 0, NULL)", (group_id, message_id, digest))
             db.commit()
-            return {"status": "unknown" if previous["state"] in ("preparing", "dispatching") else previous["state"],
-                    "receipt": json.loads(previous["receipt"]) if previous["receipt"] else None,
-                    "duplicate": True, "message_seq": None}
-        # Bind recipients and payload before history or any external call. A
-        # crash leaves an uncertain intent rather than permitting substitution.
-        db.execute("INSERT INTO deliveries VALUES (?, ?, ?, 'preparing', 0, NULL)", (group_id, message_id, digest))
-        db.commit()
-        appended = store.append_message(actor, group_id, message, message_id=message_id)
-        if appended["duplicate"]:
+            appended = store.append_message(actor, group_id, message, message_id=message_id)
+            if appended["duplicate"]:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE deliveries SET state='blocked' WHERE group_id=? AND message_id=?", (group_id, message_id))
+                db.commit()
+                raise DispatchError("message exists without a matching delivery intent")
+            record = appended["message"]
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE deliveries SET state='blocked' WHERE group_id=? AND message_id=?", (group_id, message_id))
+            db.execute("UPDATE deliveries SET state='dispatching' WHERE group_id=? AND message_id=? AND state='preparing'", (group_id, message_id))
             db.commit()
-            raise DispatchError("message exists without a matching delivery intent")
-        record = appended["message"]
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("UPDATE deliveries SET state='dispatching' WHERE group_id=? AND message_id=? AND state='preparing'", (group_id, message_id))
-        db.commit()
         for position, destination in enumerate(destinations):
             # Admission is evaluated at the last group check before each send.
             # Removal after this point cannot revoke an already admitted call.
@@ -182,6 +209,11 @@ def dispatch(store, actor, group_id, message_id, message, destinations, transpor
                 return {"status": "blocked", "receipt": outcome, "duplicate": False,
                         "message_seq": record["seq"], "destination": destination, "read_back": False}
             correlation = "group-" + hashlib.sha256((group_id + "\0" + message_id + "\0" + destination).encode()).hexdigest()[:32]
+            # Preserve the original first-attempt correlation. Proven refusals
+            # stay cached in the native gate; a newly admitted retry needs a
+            # distinct token bound durably before any external transport call.
+            if attempt > 1:
+                correlation += f"-attempt-{attempt}"
             prompt = (f"[Agent Mesh group {group_id}; message {message_id}; from {actor.session_id}]\n"
                       f"Use the group history for shared context; post replies to the group history.\n{message}")
             try:

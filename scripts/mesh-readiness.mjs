@@ -45,6 +45,8 @@ const agentTmuxBundleFiles = [
   "bin/session-controller.py",
   "bin/mesh-schedules.py",
   "bin/mesh_schedule_store.py",
+  "bin/mesh_schedule_dispatch.py",
+  "docs/item-responsibles.md",
   "docs/session-controller.md",
   "bin/mesh-ledger.py",
   "bin/ledger_item_lock.py",
