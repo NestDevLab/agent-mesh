@@ -20,22 +20,27 @@ delegation. Graph grants are independent of session catalog access.
 
 Snapshots return `sessions`, `ledgers`, `links`, `edges` and a
 `next_cursor` at the head of the same graph projection. The combined number
-of returned rows cannot exceed `limit`. HTTP 422 `snapshot_too_large` means
-the selection or depth needs to be reduced. A denied neighbour may appear
-as an opaque, principal- and workspace-specific placeholder without its
-identity or incident edges. Ledger links require a granted ref and a visible
+of admitted rows cannot exceed `limit`. HTTP 422 `snapshot_too_large` means
+the selection or depth needs to be reduced. The snapshot traverses only
+admitted relationships. Denied neighbours, their incident edges, and their
+ledger links are omitted. Ledger links require a granted ref and a visible
 session. The views omit paths, host labels, raw session summaries and
 link evidence.
 
 Read changes with the returned `next_cursor`. Cursor scope includes the
 principal, grants, workspace and normalized ref filter. Session seeds and
 depth select the snapshot's expansion. The feed carries ordered changes for
-the corresponding authorized workspace and optional ref filter. Use
-`eventId` to deduplicate and refresh the subgraph when its relationships
-change. A replay batch can exceed the requested page size to keep a single
-source event's effects together. Store the returned cursor even for an
-empty batch. A cursor can advance across events the caller cannot see.
-The reader streams retained history to reconstruct graph state for replay.
+the corresponding authorized workspace and optional ref filter. Each page
+returns at most `limit` events. A page may end within a source record, in
+which case the next request resumes at its remaining admitted effects.
+
+`seq` counts admitted effects from this snapshot cursor. It starts at one
+and continues on subsequent pages. `eventId` identifies an effect across
+retries and page sizes, independent of other effects in its source record.
+Use it to deduplicate and refresh the subgraph when its relationships change.
+An empty page returns the supplied cursor unchanged, including when retained
+records contain only filtered effects. The reader streams retained records
+and reconstructs the graph state needed for admission.
 
 HTTP 409 `cursor_stale` means the cursor is incompatible, predates retained
 history, or belongs to a previous gateway process. Obtain a fresh snapshot.

@@ -68,13 +68,10 @@ const sessionSummary = z.object({
   sessionId, harness: identifier, title: title.optional(), status: identifier.nullable().optional(),
   attention: identifier.nullable().optional(), lastSeenAt: identifier.nullable().optional()
 });
-const redactedSession = z.object({
-  redacted: z.literal(true), handle: z.string().regex(/^h-[a-f0-9]{24}$/), harness: identifier
-});
 const edge = z.object({ id: identifier, from: sessionId, to: sessionId, type: identifier });
 const snapshot = z.object({
   cursor: sourceCursor,
-  sessions: z.array(z.union([redactedSession, sessionSummary])),
+  sessions: z.array(sessionSummary),
   ledgers: z.array(z.object({ ref: refId, title: title.optional() })),
   links: z.array(z.object({
     id: identifier, session: sessionId, ref: refId, role: identifier, since: identifier
@@ -124,8 +121,11 @@ export class PlexusGraphReads {
       sinceCursor: page.position, refs, limit: input.limit
     }, scope));
     if (data.reset) throw new MeshReadError("cursor_stale");
+    if (data.events.length > input.limit || (data.events.length > 0 && data.cursor === page.position)) {
+      throw new MeshReadError("unavailable");
+    }
     return { version: 1, events: data.events,
-      next_cursor: data.cursor === page.position ? input.cursor : page.next(data.cursor) };
+      next_cursor: data.events.length === 0 ? input.cursor : page.next(data.cursor) };
   }
 
   private admit(options: MeshMcpOptions, tool: GraphTool, input: z.output<typeof graphSnapshotQuery> | z.output<typeof graphChangesQuery>) {

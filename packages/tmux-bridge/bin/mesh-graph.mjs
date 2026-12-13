@@ -1004,7 +1004,7 @@ function purgeNode(statePath, options) {
   const id = requiredSingleLine(options.id, "--id");
   return mutate(statePath, (graph) => {
     if (!graph.nodes.some((node) => node.id === id)) throw new Error(`node not found: ${id}`);
-    return { graph, event: event("node.purged", { id }), result: { node: { id }, changed: true } };
+    return { graph, event: event("node.purged", { id, purgeEventId: randomUUID() }), result: { node: { id }, changed: true } };
   });
 }
 

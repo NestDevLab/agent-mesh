@@ -263,13 +263,12 @@ root, in one of its `allowedWorkspaceIds`, that contains the session cwd; and, w
 that target id. A session no target maps is visible to nobody. Domain alone never grants access,
 since several workspaces can share a domain.
 
-The session and ref filters apply together to every query, every traversal hop, every ref in a score breakdown and
-every feed event. An out-of-scope neighbour is returned **redacted**, never dropped, so the graph
-shape stays honest: `{handle, harness, redacted: true}`, where `handle` is an HMAC of the session id
-keyed per principal. It is stable for that principal and reveals neither the native id nor links
-across principals. A redacted node is never expanded at depth 2, and a ref is shown only if the
-principal can see at least one session linked to it. Titles, cwd and summaries never leave through
-an unscoped call.
+The session and ref filters apply together to every query, traversal hop, score breakdown and
+feed event. Legacy target-scoped reads represent an out-of-scope neighbour with
+`{handle, harness, redacted: true}`. The per-principal HMAC handle hides the native id and avoids
+correlation across principals. Traversal stops at redacted nodes. A ref is shown only if the
+principal can see at least one session linked to it. Exact-grant graph reads omit denied neighbours
+as described in the [graph reads contract](plexus-graph-reads.md).
 
 ### Queries
 
@@ -297,7 +296,7 @@ Q7 exposes the consumer's event vocabulary, projected from the graph stream:
 
 | Feed event | Graph source |
 |---|---|
-| `session.created` | first `node.upserted` for a new `<agent>:<runtimeUuid>` |
+| `session.created` | `node.upserted` for an identity absent from the current projection |
 | `launch.resolved` / `launch.failed` / `launch.uncertain` | outcome of a W2 launch; `{launchId, session?}`, delivered **only** to the creating principal, for every outcome including a merge |
 | `session.state_changed` | `node.upserted` that changes `status` or `attention.state` |
 | `session.renewed` | `session.renewed` (old id, new id) |
@@ -305,17 +304,16 @@ Q7 exposes the consumer's event vocabulary, projected from the graph stream:
 | `edge.added` / `edge.ended` | `link.opened` / `link.closed` (session to ledger, `kind` = role), `edge.added` / `edge.ended` (session to session); `link.resolved` emits `edge.added` for the resolved link, or nothing when it merged into an open one |
 | `resume.changed` | change of `resumable`, `resumabilityReasons` or writer state |
 
-`link.touched` stays internal. One graph event can yield several feed events (a node upsert can
-change state and resumability at once), so a feed `eventId` is `<graphEventId>:<feedType>`, with
-`:<subject>` added when the type repeats; replay from an old cursor yields the same ids.
+`link.touched` stays internal. One graph event can yield several feed events.
+Each effect has a stable, opaque `eventId` derived from its source record,
+type and subject. A page may end within one graph event.
 
-The cursor is opaque and versioned; v1 encodes `{host, seq}`, where `seq` is the last **scanned**
-graph event, not the last emitted one. Clients never parse it, so batch 5 can replace it with
-per-host positions. Internal
-events, `refs` filters and authorization filters skip numbers on purpose, so a gap is never a loss
-signal. Loss happens only when the cursor is older than the retention watermark (`snapshot.lastSeq`):
-then the answer is `reset: true` and the client re-reads with Q4. Pull is required; push is not in v1. Events carry ids and refs,
-never transcript content.
+The local feed retains journal ordering in `seq` and can advance its cursor
+across filtered events. A cursor must still refer to retained history. On
+`reset: true`, the consumer reads a fresh baseline. The HTTP and MCP feed
+uses the scope-local sequence and cursor behaviour defined in the
+[graph reads contract](plexus-graph-reads.md). Events carry ids and refs
+and omit transcript content.
 
 ### Writes (v1)
 
