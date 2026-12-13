@@ -1150,6 +1150,13 @@ function* readEvents(statePath, offset = 0) {
   for (const record of readEventRecords(statePath, offset)) yield record.event;
 }
 
+function* readNumberedChanges(statePath, watermark) {
+  for (const item of readEvents(statePath)) {
+    if (!Number.isSafeInteger(item.seq) || item.seq < 1) throw new Error("numbered graph required for replay");
+    if (item.seq > watermark) yield item;
+  }
+}
+
 function* readEventRecords(statePath, offset = 0) {
   const path = join(statePath, "events.jsonl");
   if (!existsSync(path)) return;
@@ -1787,17 +1794,18 @@ function runQuery(statePath, name, options, profile) {
     // Quiet head uses the existing validated checkpoint, never a second cache.
     if (query.initial !== undefined) return plexus.changes(loadGraph(statePath), [], query, scope);
     const snapshot = readSnapshot(statePath);
-    const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
     if (scope?.exact) {
+      if (snapshot?.graph.unnumbered) throw new Error("numbered graph required for replay");
+      const events = readNumberedChanges(statePath, snapshot?.graph.lastSeq || 0);
+      const result = plexus.changes(snapshot?.graph || null, events, query, scope);
       // Compaction replaces the snapshot before replacing the retained stream.
       // Fail a mixed read so the caller can retry from the same cursor.
       if (snapshot?.lastEventId !== readSnapshot(statePath)?.lastEventId) {
         throw new Error("graph compacted during change read");
       }
-      if (snapshot?.graph.unnumbered || events.some(item => !Number.isSafeInteger(item.seq) || item.seq < 1)) {
-        throw new Error("numbered graph required for replay");
-      }
+      return result;
     }
+    const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
     return plexus.changes(snapshot?.graph || null, events, query, scope);
   }
   if (name === "subgraph" && query.includeCursor === true) {

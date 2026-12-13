@@ -35,6 +35,7 @@ the corresponding authorized workspace and optional ref filter. Use
 change. A replay batch can exceed the requested page size to keep a single
 source event's effects together. Store the returned cursor even for an
 empty batch. A cursor can advance across events the caller cannot see.
+The reader streams retained history to reconstruct graph state for replay.
 
 HTTP 409 `cursor_stale` means the cursor is incompatible, predates retained
 history, or belongs to a previous gateway process. Obtain a fresh snapshot.

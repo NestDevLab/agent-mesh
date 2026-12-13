@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { encodeCursor } from "../../tmux-bridge/bin/plexus.mjs";
 import { resolveCloudflareAccessPrincipal } from "../dist/mcp/cloudflare-access.js";
 import { createMeshMcpHandler } from "../dist/mcp/mesh-mcp.js";
 import { createPlexusGraphBrowserHandler } from "../dist/mcp/plexus-graph-browser.js";
@@ -60,8 +61,12 @@ async function fixture(t) {
   t.after(() => rm(stateRoot, { recursive: true, force: true }));
   const state = join(stateRoot, "agent-mesh", "graph");
   await mkdir(state, { recursive: true });
+  const stateHooks = { reads: 0 };
   const shell = (file, args, input) => {
-    const proc = exec(file, args, { env: { ...process.env, XDG_STATE_HOME: stateRoot, MESH_PLEXUS_HOST: "synthetic-host" } });
+    const proc = exec(file, args, { env: {
+      ...process.env, XDG_STATE_HOME: stateRoot, MESH_PLEXUS_HOST: "synthetic-host",
+      ...(stateHooks.replayHeap ? { NODE_OPTIONS: "--max-old-space-size=32" } : {})
+    } });
     proc.child.stdin.end(input);
     return proc.then(result => result.stdout);
   };
@@ -99,7 +104,6 @@ async function fixture(t) {
       extra: { cloudflareAccessAlgorithm: "RS256",
         cloudflareAccessIdentity: { subject: selector, selector, kind: selector === delegate ? "service" : "user" } } };
   }
-  const stateHooks = { reads: 0 };
   const source = new ShellPlexusLedgerReader({ bridgeRoot }, async (...args) => {
     stateHooks.reads++;
     stateHooks.onRead?.();
@@ -120,7 +124,7 @@ async function fixture(t) {
   });
   const mcp = createMeshMcpHandler(options);
   return {
-    graph, link, edge, nodes, grant, bindings, stateHooks, stateRoot,
+    graph, link, edge, nodes, grant, bindings, stateHooks, stateRoot, journal: join(state, "events.jsonl"),
     async request(path, query, selector = principal, method = "GET") {
       const url = new URL(prefix + path, gatewayUrl);
       url.search = new URLSearchParams(query);
@@ -212,13 +216,43 @@ test("changes return a reset for stale or foreign cursors and respect current gr
   await stale({ refs: JSON.stringify([otherRef]) });
   await stale({ cursor: (cursor.startsWith("A") ? "B" : "A") + cursor.slice(1) });
   await h.link(nearbyUuid, ref);
+  const oldEvents = await readFile(h.journal);
   await h.graph("compact", "--all-history", "--apply");
   await stale({});
   assert.equal((await h.mcp(changesTool, { ...mcpQuery, cursor })).content[0].text, "cursor_stale");
   const reset = (await h.request("", query)).body.next_cursor;
   assert.equal((await h.request("/changes", { ...query, cursor: reset })).status, 200);
+  // An interrupted compaction can leave the snapshotted prefix in the journal.
+  await h.graph("summary", "--id", h.nodes[1], "--summary", "Synthetic update", "--json");
+  await writeFile(h.journal + ".fixture", Buffer.concat([oldEvents, await readFile(h.journal)]));
+  await rename(h.journal + ".fixture", h.journal);
+  const retained = await h.request("/changes", { ...query, cursor: reset });
+  assert.equal(retained.status, 200);
+  assert.deepEqual(retained.body.events.map(event => event.type), ["session.updated"]);
   h.grant.session_ids.pop();
   await stale({ cursor: reset });
+});
+
+test("filtered replay advances through a journal larger than the reader heap", async t => {
+  const h = await fixture(t);
+  const { next_cursor: cursor } = (await h.request("", query)).body;
+  const { lastSeq } = JSON.parse(await h.graph("show", "--json"));
+  const padding = "x".repeat(128 * 1024);
+  for (let index = 1; index <= 400; index++) {
+    const event = { schema: "agent-mesh.session-graph-event.v1", id: `fixture-${index}`,
+      type: "store.migrated", at: "2026-01-01T00:00:00.000Z", seq: lastSeq + index, padding };
+    await appendFile(h.journal, JSON.stringify(event) + "\n");
+  }
+  h.stateHooks.replayHeap = true;
+  const response = await h.request("/changes", { ...query, cursor });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.events, []);
+  assert.notEqual(response.body.next_cursor, cursor);
+  const result = await h.graph("query", "changes", "--input", JSON.stringify({
+    sinceCursor: encodeCursor({ kind: "changes", host: "synthetic-host", seq: lastSeq + 401 }),
+    scope: { exact: { refs: [ref], sessions: [allowed], domains: [domain] }, handleKey: "fixture-handle-key" }
+  }));
+  assert.equal(JSON.parse(result).reset, true);
 });
 
 test("workspace grants, access bindings, method and shared rate limits gate reads", async t => {

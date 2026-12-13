@@ -804,17 +804,25 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   const host = hostLabel();
   const watermark = snapshotGraph?.lastSeq || 0;
   const limit = Math.min(Math.max(Number(input.limit) || 100, 1), 1000);
-  const lastSeq = events.reduce((max, item) => Math.max(max, item.seq || 0), watermark);
+  const cursorAt = seq => encodeCursor({ kind: "changes", host, seq });
+  const head = () => {
+    let seq = watermark;
+    for (const item of events) seq = Math.max(seq, item.seq || 0);
+    return seq;
+  };
+  const knownHead = Array.isArray(events) ? head() : undefined;
   if (input.initial !== undefined) {
     if (input.initial !== "head" || input.sinceCursor !== undefined) throw new Error("initial must be head without sinceCursor");
-    return { reset: false, events: [], cursor: encodeCursor({ kind: "changes", host, seq: lastSeq }) };
+    return { reset: false, events: [], cursor: cursorAt(knownHead ?? head()) };
   }
   let since = watermark;
   if (input.sinceCursor) {
     const cursor = decodeCursor(input.sinceCursor, "changes");
     if (cursor.host !== host) throw new Error("cursor belongs to another host");
     if (!Number.isSafeInteger(cursor.seq) || cursor.seq < 0) throw new Error("invalid cursor");
-    if (cursor.seq < watermark || cursor.seq > lastSeq) return { reset: true, events: [], cursor: encodeCursor({ kind: "changes", host, seq: lastSeq }) };
+    if (cursor.seq < watermark || (knownHead !== undefined && cursor.seq > knownHead)) {
+      return { reset: true, events: [], cursor: cursorAt(knownHead ?? watermark) };
+    }
     since = cursor.seq;
   }
   const view = makeScope(scope);
@@ -829,7 +837,9 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
   const sessionsNow = () => sessionIndex({ nodes: [...state.nodes.values()] });
   const output = [];
   let scanned = since;
+  let streamHead = watermark;
   for (const item of events) {
+    streamHead = Math.max(streamHead, item.seq || 0);
     if (!item.seq || item.seq <= since) {
       if (item.type === "node.upserted" && sessionIdOf(item.node)) seen.add(sessionIdOf(item.node));
       applyReplay(state, item);
@@ -850,7 +860,8 @@ export function changes(snapshotGraph, events, input = {}, scope = null) {
       output.push({ eventId: `${item.id}${item.type === "node.purged" ? `:${item.seq}` : ""}:${feed.type}${subject}`, seq: item.seq, at: item.at, host, ...payload });
     }
   }
-  return { reset: false, events: output, cursor: encodeCursor({ kind: "changes", host, seq: scanned }) };
+  if (since > streamHead) return { reset: true, events: [], cursor: cursorAt(streamHead) };
+  return { reset: false, events: output, cursor: cursorAt(scanned) };
 }
 
 function applyReplay(state, item, emitted) {
