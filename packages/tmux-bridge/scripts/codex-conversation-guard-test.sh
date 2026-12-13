@@ -15,7 +15,8 @@ export XDG_STATE_HOME="$WORKDIR/state" XDG_RUNTIME_DIR="$WORKDIR/run" XDG_CONFIG
 export MESH_GRAPH_DISABLE=1 AGENT_POLL_INTERVAL=1 AGENT_IDLE_ROUNDS=1
 unset CODEX_STATE_DB MESH_LAUNCH_RECORD_FILE MESH_GRAPH_STATE AGENT_WRITER_PROC_ROOT MESH_STRICT_READY
 OTHER_LOG="$WORKDIR/other-conversation.log"
-export FAKE_OTHER_LOG="$OTHER_LOG"
+OWN_LOG="$WORKDIR/own-conversation.log"
+export FAKE_OTHER_LOG="$OTHER_LOG" FAKE_OWN_LOG="$OWN_LOG"
 
 cleanup() {
     local status=$?
@@ -29,6 +30,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 mkdir -p "$CODEX_HOME/thread-writer-locks" "$WORKDIR/agents" "$WORKDIR/run" "$WORKDIR/project"
 : > "$OTHER_LOG"
+: > "$OWN_LOG"
 AGENTS_SOURCE="${MESH_TEST_AGENTS:-$BRIDGE_DIR/agents}"
 cp "$AGENTS_SOURCE/codex.conf" "$WORKDIR/agents/codex.conf"
 cat >> "$WORKDIR/agents/codex.conf" <<CONF
@@ -75,10 +77,11 @@ def draw(working=False):
 
 def submit():
     global text
-    if view == "other":
-        with open(os.environ["FAKE_OTHER_LOG"], "a") as out:
-            out.write(text + "\n")
-    log.extend(textwrap.wrap(text, 76, initial_indent="› ", subsequent_indent="  "))
+    with open(os.environ["FAKE_OTHER_LOG" if view == "other" else "FAKE_OWN_LOG"], "a") as out:
+        out.write(repr(text) + "\n")
+    for number, line in enumerate(text.split("\n")):
+        line = "• " + line[2:] if line.startswith("- ") else line
+        log.extend(textwrap.wrap(line, 76, initial_indent="  " if number else "› ", subsequent_indent="  "))
     text = ""
     draw(working=True)
     time.sleep(2.5)
@@ -88,7 +91,7 @@ def submit():
 if view in ("own", "other"):
     hold(0 if view == "own" else 86_400_000)
 tty.setraw(0)
-sys.stdout.write("\033[?1049h")
+sys.stdout.write("\033[?1049h\033[?2004h")
 draw()
 while True:
     select.select([0], [], [])
@@ -105,7 +108,16 @@ while True:
     elif view == "trust":
         view = "center"
     elif view in ("own", "other"):
-        text += data
+        # Worst case of the real TUI: a newline outside a bracketed paste submits.
+        if data.startswith("\033[200~"):
+            text += data[6:].split("\033[201~")[0].replace("\r", "\n")
+        else:
+            *lines, rest = data.split("\r")
+            for line in lines:
+                text += line
+                if text:
+                    submit()
+            text += rest
     draw()
 PY
 
@@ -123,6 +135,14 @@ set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$output" != *"echo wraps"* ]] || fail "prompt echo leaked into the reply"
 set +e; output="$(send "$target" "Second prompt" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$status" -eq 0 && "$output" == *"GUARD REPLY"* ]] || fail "second send to the same conversation exited $status: $(cat "$WORKDIR/err")"
+
+# A multi-line brief is one message, and its rendered list stays out of the reply.
+: > "$OWN_LOG"
+brief=$'Change one value.\n\nRules:\n- use only this folder\n- answer with one line'
+set +e; output="$(send "$target" "$brief" 2>"$WORKDIR/err")"; status=$?; set -e
+[[ "$(wc -l < "$OWN_LOG")" -eq 1 ]] || fail "multi-line brief was split into several messages: $(cat "$OWN_LOG")"
+[[ "$status" -eq 0 && "$output" == *"GUARD REPLY"* && "$output" != *"this folder"* ]] \
+    || fail "multi-line brief exited $status with reply '$output'"
 
 # Views that are not a conversation receive neither the paste nor a submit key.
 for view in trust center locked; do

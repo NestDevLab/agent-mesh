@@ -275,7 +275,11 @@ printf '%s' "$PROMPT" > "$TMPFILE"
 mtmux load-buffer -b "$BUFFER_NAME" "$TMPFILE"
 rm -f "$TMPFILE"
 COMMS_TOUCHED=true
-mtmux paste-buffer -b "$BUFFER_NAME" -t "$TARGET"
+# Without bracketed paste tmux sends every newline as Enter, and a busy TUI can
+# submit the lines as separate turns.
+PASTE_ARGS=()
+[[ "$PROMPT" != *$'\n'* ]] || PASTE_ARGS=(-p)
+mtmux paste-buffer "${PASTE_ARGS[@]}" -b "$BUFFER_NAME" -t "$TARGET"
 mtmux delete-buffer -b "$BUFFER_NAME" 2>/dev/null || true
 trap '_comms_abort' EXIT
 sleep 0.2

@@ -26,10 +26,11 @@ mesh_result_segment() {
 }
 
 # Reply to the last echo of $1 in the pane. The TUI wraps long prompts, so the
-# echo is matched against the whole prompt with whitespace ignored.
+# echo is matched against the whole prompt, ignoring whitespace and the Markdown
+# marks it renders.
 mesh_result_reply() {
     MESH_RESULT_PROMPT="$1" MESH_RESULT_PROMPT_CHAR="$2" mesh_result_awk '
-        function squash(s) { gsub(/[ \t\r\n]|\302\240/, "", s); return s }
+        function squash(s) { gsub(/[ \t\r\n*`_#-]|\302\240|\342\200\242/, "", s); return s }
         BEGIN { want=squash(ENVIRON["MESH_RESULT_PROMPT"]); pc=ENVIRON["MESH_RESULT_PROMPT_CHAR"] }
         {
             lines[NR]=$0
