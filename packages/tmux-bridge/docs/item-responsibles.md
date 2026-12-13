@@ -22,19 +22,32 @@ mesh-graph role list --role responsible --ref work:ITEM-42
 
 The query returns `{ "claims": [...] }`, ordered by item reference and then
 numeric `order`. It includes historical claims; select `status: "active"` for
-current eligible leases. Each claim exposes `id`, `key`, `role: "responsible"`,
+current assignments. Each claim exposes `id`, `key`, `role: "responsible"`,
 `itemRef`, numeric `order`, `session`, `status`, `ttl`, `claimedAt`, `heartbeatAt`
 and `expiresAt`. The key identifies the item and slot, independent of session.
 Catalog session rows also retain all of that session's claims and history.
 History remains available after event replay and compaction.
 
-## Lease, replacement and release
+## Assignment lifetime, replacement and release
 
-The default lease is 4200 seconds; `--ttl` accepts 1 through 86400 seconds.
-Expiry is shown as `stale` by role and catalog queries. An expired holder cannot
-heartbeat or check. Expiry never silently frees a slot: replacement requires
-the exact incumbent claim ID and a reason, even for the same session.
-A repeat claim by the live holder is idempotent and does not extend its lease.
+New responsible claims are non-expiring assignments by default: `ttl` and
+`expiresAt` are `null`. They need no heartbeat, including for daily or weekly
+wakes. Readers also accept an absent `expiresAt` as non-expiring for this role
+only. Availability is proved at dispatch time, independently of assignment age.
+
+An explicit `--ttl` opts into a finite lease of 1 through 86400 seconds. Finite
+legacy records retain their original expiry and TTL; there is no implicit state
+migration or expiry extension. Expired finite claims are shown as `stale` and
+cannot heartbeat or check. Replace one with an explicitly named takeover and
+omit `--ttl` to create a non-expiring successor. Repeating a live claim is
+idempotent; it does not change its lifetime, even if `--ttl` differs.
+All other roles keep their default 4200-second TTL and existing lease rules.
+
+A responsible assignment ends by release, explicit takeover, or its session
+being closed, superseded or archived. Session lifecycle events derive a terminal
+`closed`, `superseded` or `archived` claim with `endedAt` and `endedBy` in the
+catalog; reopening or unarchiving does not revive it. Its slot can receive a new
+assignment. No runtime claims are created or migrated by deploying this code.
 
 ```sh
 mesh-graph role heartbeat --session "$SESSION" --role responsible --ref work:ITEM-42 --order 1 --claim-id "$CLAIM"
@@ -44,16 +57,17 @@ mesh-graph role release --session "$REPLACEMENT" --role responsible --ref work:I
 ```
 
 Heartbeat, check and release require the same session, item reference, slot and
-claim ID. Heartbeat extends the existing lease by its original TTL. Release is
-also allowed after expiry and makes the slot available for a new claim. Old
-claim IDs are fenced after replacement or release. Released and superseded
-records remain in history. Replacement records its predecessor, reason and
-whether the predecessor had expired.
+claim ID. Heartbeat is optional for non-expiring assignments and preserves their
+null expiry. For a finite claim it extends the lease by its original TTL.
+Release is also allowed after finite expiry and makes the slot available for a
+new claim. Old claim IDs are fenced after replacement or release. Released and
+superseded records remain in history. Replacement records its predecessor,
+reason and whether the predecessor had expired.
 
 An item-slot takeover does not relabel or supersede either session, close or
 inherit links or edges, or alter other item claims or ordinary role grants.
 Existing singleton exclusivity and fencing for other roles remain in force.
-A responsible lease alone is not delivery eligibility: consumers must also
+A responsible assignment alone is not delivery eligibility: consumers must also
 check the item's unique lead group and the recipient's active membership at
 dispatch time. They must never switch recipients after an unknown enqueue
 outcome.

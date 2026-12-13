@@ -331,20 +331,21 @@ class ScheduleStore:
             if run is None:
                 raise ValueError('run not found')
             row, value = self._entry(db, run['entry_id'])
+            continuation = json.loads(run['routing'] or '{}').get('deferred') is True
             if (row['retired'] or value['paused'] or not value['enabled'] or value['kind'] != 'managed'
-                    or run['state'] != 'pending' or run['attempts'] >= value['max_attempts']
+                    or run['state'] != 'pending' or run['attempts'] >= value['max_attempts'] and not continuation
                     or run['next_attempt'] is not None and run['next_attempt'] > now):
                 return False
             if run['origin'] == 'timed' and db.execute(
                     "SELECT 1 FROM runs WHERE entry_id=? AND origin='timed' AND occurrence>? LIMIT 1",
                     (run['entry_id'], run['occurrence'])).fetchone():
                 return False
-            db.execute("UPDATE runs SET state='dispatching', outcome='dispatching: enqueue outcome unknown until receipt', attempts=attempts+1,last_attempt=?,next_attempt=NULL,routing=? WHERE run_key=?", (now, json.dumps(routing) if routing is not None else None, key))
+            db.execute("UPDATE runs SET state='dispatching', outcome='dispatching: enqueue outcome unknown until receipt', attempts=attempts+?,last_attempt=?,next_attempt=NULL,routing=? WHERE run_key=?", (0 if continuation else 1, now, json.dumps(routing) if routing is not None else None, key))
             return True
 
-    def finish_attempt(self, key, outcome, now, *, proven_pre_enqueue=False, evidence=None, destination=None, group_id=None):
+    def finish_attempt(self, key, outcome, now, *, proven_pre_enqueue=False, evidence=None, destination=None, group_id=None, reason=None):
         finite(now, 'clock')
-        if outcome not in {'delivered', 'refused', 'unknown', 'success'}:
+        if outcome not in {'delivered', 'refused', 'unknown', 'success', 'gate_refused', 'gate_expired', 'deferred'}:
             raise ValueError('invalid run outcome')
         with self.transaction(True) as db:
             run = db.execute('SELECT * FROM runs WHERE run_key=?', (key,)).fetchone()
@@ -360,10 +361,18 @@ class ScheduleStore:
                 text(destination, 'delivery recipient')
                 text(group_id, 'delivery group')
                 db.execute("UPDATE runs SET state='delivered',outcome='queued',last_delivery=?,evidence=?,destination=?,group_id=? WHERE run_key=?", (now, evidence, destination, group_id, key))
+            elif outcome == 'deferred' and proven_pre_enqueue is True:
+                route = json.loads(run['routing'] or '{}')
+                route['deferred'] = True
+                db.execute("UPDATE runs SET state='pending',outcome='deferred: cycle_native_budget',next_attempt=?,routing=? WHERE run_key=?",
+                           (now + value['backoff_seconds'], json.dumps(route), key))
             elif outcome == 'refused' and proven_pre_enqueue is True:
                 exhausted = run['attempts'] >= value['max_attempts']
                 retry = None if exhausted else now + value['backoff_seconds'] * 2 ** (run['attempts'] - 1)
-                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=? WHERE run_key=?", ('exhausted' if exhausted else 'pending', 'retry exhausted' if exhausted else 'refused before enqueue', retry, key))
+                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=? WHERE run_key=?", ('exhausted' if exhausted else 'pending', ('retry exhausted' if exhausted else 'refused before enqueue') + (': ' + reason if reason else ''), retry, key))
+            elif outcome in {'gate_refused', 'gate_expired'}:
+                db.execute("UPDATE runs SET state=?,outcome=?,next_attempt=NULL WHERE run_key=?",
+                           (outcome, reason or outcome, key))
             else:
                 db.execute("UPDATE runs SET state='unknown',outcome='unknown enqueue outcome',next_attempt=NULL WHERE run_key=?", (key,))
 
@@ -434,8 +443,8 @@ class ScheduleStore:
     def pending_reason(self, key, reason, *, suppressed=False):
         text(reason, 'pending reason', 1024)
         with self.transaction(True) as db:
-            db.execute("UPDATE runs SET outcome=?,state=?,next_attempt=NULL WHERE run_key=? AND state='pending'",
-                       (reason, 'suppressed' if suppressed else 'pending', key))
+            db.execute("UPDATE runs SET outcome=?,state=?,next_attempt=CASE WHEN ? THEN NULL ELSE next_attempt END WHERE run_key=? AND state='pending'",
+                       (reason, 'suppressed' if suppressed else 'pending', suppressed, key))
 
     def confirm(self, key, session, evidence, now=None):
         """Trusted local actor binding, matching the existing group CLI boundary."""

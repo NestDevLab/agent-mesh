@@ -211,6 +211,25 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(report['projects'],{'alpha':'triaged-quiet','beta':'queued'})
         self.assertFalse(report['errors'])
 
+    def test_schedule_native_call_reserves_project_budget_even_after_error(self):
+        mode = self.root / 'mode'
+        mode.write_text('codex')
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'),
+                  'mode_file': str(mode), 'mesh_bin': str(self.root), 'session': 'codex:self',
+                  'projects': [self.project]}
+        self.director.write_text(json.dumps({'threads': {'due': {'wait': {'until': self.now}}}}))
+        def schedule(*args, cycle_budget, **kwargs):
+            self.assertEqual(cycle_budget['remaining'], 22)
+            cycle_budget['native_calls'] += 1
+            raise RuntimeError('interrupted after schedule transport')
+        with patch.object(c, 'command', return_value='{"sessions":[]}') as command, \
+                patch.object(c, 'deliver_one', side_effect=schedule):
+            result = c.step(config, now=self.now)
+        self.assertEqual(command.call_count, 1)  # catalog only, no project enqueue
+        self.assertEqual(command.call_args.kwargs['timeout'], 2)
+        self.assertEqual(result['projects']['example'], 'pending-next-cycle')
+        self.assertTrue(result['errors'])
+
     def test_refusal_and_explicit_unknown_receipt_reconciliation(self):
         mode = self.root / 'mode'
         mode.write_text('codex')

@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
 sys.path.insert(0, str(BIN))
+from mesh_group_dispatch import PreEnqueueRefusal
 from mesh_group_store import GroupActor, GroupStore
 from mesh_schedule_store import ScheduleStore
 from mesh_schedule_dispatch import deliver_one, message, scan_schedules
@@ -63,7 +64,8 @@ class DeliveryTest(unittest.TestCase):
 
     def transport(self, destination, correlation, prompt):
         self.calls.append((destination, correlation, prompt))
-        return {'outcome': self.outcomes[min(len(self.calls) - 1, len(self.outcomes) - 1)]}
+        outcome = self.outcomes[min(len(self.calls) - 1, len(self.outcomes) - 1)]
+        return outcome if isinstance(outcome, dict) else {'outcome': outcome}
 
     def send(self, now=60, **kwargs):
         _, states = scan_schedules(self.config, self.store, now, [], reader=lambda ref: self.items[ref])
@@ -83,7 +85,8 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(run['destination'], FIRST)
         self.assertIsNone(run['last_verified_success'])
         for value in ('grants no permission', 'existing mandate', 'work:ITEM-42', 'Progress check',
-                      'Observe work', run['run_key'], 'schedule confirm'):
+                      'Observe work', run['run_key'], 'schedule confirm',
+                      'Evidence must be a reference in scheme:identifier form', '--evidence <scheme:identifier>'):
             self.assertIn(value, self.calls[0][2])
         self.assertEqual(json.loads(run['routing'])['destinations'], [FIRST, SECOND])
 
@@ -131,6 +134,37 @@ class DeliveryTest(unittest.TestCase):
         self.assertIn('no responsible', self.send()['reason'])
         session['claims'][0]['expiresAt'] = datetime.fromtimestamp(10000, timezone.utc).isoformat()
         self.assertEqual(self.send()['status'], 'accepted')
+
+    def test_non_expiring_assignment_created_eight_days_ago_delivers_without_heartbeat(self):
+        now = 8 * 86400 + 60
+        assigned = datetime.fromtimestamp(60, timezone.utc).isoformat()
+        for row in self.catalog['sessions']:
+            row['claims'][0].update(expiresAt=None, ttl=None, claimedAt=assigned, heartbeatAt=assigned)
+        result = self.send(now=now)
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(self.latest()['state'], 'delivered')
+        self.assertEqual(self.latest()['destination'], FIRST)
+        self.assertEqual([call[0] for call in self.calls], [FIRST])
+
+    def test_assignment_without_expiry_field_is_non_expiring(self):
+        self.catalog['sessions'] = self.catalog['sessions'][:1]
+        del self.catalog['sessions'][0]['claims'][0]['expiresAt']
+        self.assertEqual(self.send(now=8 * 86400 + 60)['status'], 'accepted')
+        self.assertEqual(self.latest()['destination'], FIRST)
+
+    def test_archived_closed_or_superseded_sessions_cannot_receive_non_expiring_assignments(self):
+        self.catalog['sessions'] = self.catalog['sessions'][:1]
+        row = self.catalog['sessions'][0]
+        row['claims'][0]['expiresAt'] = None
+        for status in ('archived', 'closed', 'superseded'):
+            with self.subTest(status=status):
+                row['archived'] = status == 'archived'
+                row['status'] = 'active' if status == 'archived' else status
+                result = self.send(now=8 * 86400 + 60)
+                self.assertEqual(result['status'], 'pending')
+                self.assertIn('no responsible', result['reason'])
+                self.assertFalse(self.calls)
+                self.assertEqual(self.latest()['attempts'], 0)
 
     def test_member_removed_no_group_or_two_groups(self):
         self.groups.remove_member(self.admin, self.group, FIRST)
@@ -204,6 +238,122 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.latest()['attempts'], 2)
         self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
         self.assertEqual(self.latest()['destination'], FIRST)
+
+    def test_pre_enqueue_refusal_has_backoff_exhaustion_and_no_fallback(self):
+        self.store = ScheduleStore(self.root / 'bounded-refusal')
+        self.add_entry(backoff_seconds=2, max_attempts=2)
+        self.outcomes = [{'outcome': 'pre_enqueue_refused', 'proven_pre_enqueue': True, 'reason': 'not_ready'}]
+        first = self.send()
+        key = self.latest()['run_key']
+        self.assertEqual(first['status'], 'pre_enqueue_refused')
+        self.assertEqual([call[0] for call in self.calls], [FIRST])
+        self.assertEqual(self.latest()['state'], 'pending')
+        self.assertEqual(self.latest()['next_attempt'], 62)
+        self.assertIn('not_ready', self.latest()['outcome'])
+        self.assertEqual(self.send(now=61)['status'], 'quiet')
+        self.assertEqual(len(self.calls), 1)
+        retry = self.send(now=62)
+        self.assertEqual(retry['run_key'], key)
+        self.assertEqual(retry['status'], 'pre_enqueue_refused')
+        self.assertEqual([call[0] for call in self.calls], [FIRST, FIRST])
+        self.assertEqual(self.latest()['state'], 'exhausted')
+        self.assertEqual(self.latest()['attempts'], 2)
+        self.assertTrue(self.calls[-1][1].endswith('-attempt-2'))
+        self.assertIsNone(self.latest()['next_attempt'])
+        self.assertEqual(self.send(now=63)['status'], 'quiet')
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
+
+    def test_gate_decisions_are_visible_terminal_runs_and_never_retried(self):
+        for outcome in ('gate_refused', 'gate_expired'):
+            with self.subTest(outcome=outcome):
+                self.store = ScheduleStore(self.root / outcome)
+                self.add_entry('entry-' + outcome, backoff_seconds=1)
+                self.outcomes = [outcome]
+                self.calls.clear()
+                first = self.send()
+                key = first['run_key']
+                self.assertEqual(first['status'], outcome)
+                run = self.latest('entry-' + outcome)
+                self.assertEqual(run['state'], outcome)
+                self.assertEqual(run['outcome'], outcome)
+                self.assertIsNone(run['next_attempt'])
+                self.assertEqual(len(self.calls), 1)
+                self.assertFalse(self.store.begin_attempt(key, 61))
+                self.assertEqual(self.send(now=61)['status'], 'quiet')
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.store.show('entry-' + outcome)['latest_run']['state'], outcome)
+
+    def test_typed_membership_refusal_after_schedule_admission_is_bounded_retry(self):
+        self.store = ScheduleStore(self.root / 'membership-race')
+        self.add_entry(backoff_seconds=2, max_attempts=2)
+        with patch('mesh_schedule_dispatch.dispatch', side_effect=PreEnqueueRefusal('membership_changed')):
+            result = self.send()
+        key = result['run_key']
+        self.assertEqual(result['status'], 'pre_enqueue_refused')
+        self.assertFalse(self.calls)
+        self.assertEqual(self.latest()['state'], 'pending')
+        self.assertIn('membership_changed', self.latest()['outcome'])
+        self.assertEqual(self.latest()['next_attempt'], 62)
+        self.assertEqual(self.send(now=61)['status'], 'quiet')
+        self.assertFalse(self.calls)
+        result = self.send(now=62)
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(result['run_key'], key)
+        self.assertEqual(self.latest()['attempts'], 2)
+
+    def test_current_responsible_replaces_old_route_only_after_proven_non_delivery(self):
+        for outcome in ('unavailable', 'pre_enqueue_refused'):
+            with self.subTest(outcome=outcome):
+                self.store = ScheduleStore(self.root / ('route-' + outcome))
+                self.add_entry('route-' + outcome, backoff_seconds=1)
+                first_row, second_row = self.catalog['sessions']
+                self.catalog['sessions'] = [first_row]
+                self.outcomes = [{'outcome': outcome, 'proven_pre_enqueue': True}]
+                self.calls.clear()
+                first = self.send()
+                key = first['run_key']
+                old_call = self.calls[0]
+                self.assertEqual(first['status'], outcome)
+                self.assertEqual(self.latest('route-' + outcome)['state'], 'pending')
+                self.catalog['sessions'] = [second_row]
+                self.outcomes = ['accepted']
+                self.calls.clear()
+                second = self.send(now=61)
+                self.assertEqual(second['status'], 'accepted')
+                self.assertEqual(second['run_key'], key)
+                self.assertEqual([call[0] for call in self.calls], [SECOND])
+                self.assertNotEqual(self.calls[0][1], old_call[1])
+                self.assertTrue(self.calls[0][1].endswith('-attempt-2'))
+                self.assertEqual(self.calls[0][2], old_call[2])
+                run = self.latest('route-' + outcome)
+                self.assertEqual(run['destination'], SECOND)
+                self.assertEqual(json.loads(run['routing'])['destinations'], [SECOND])
+                self.assertEqual(run['attempts'], 2)
+                history = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
+                self.assertEqual(sum(row['message_id'] == key for row in history), 1)
+                self.catalog['sessions'] = [first_row, second_row]
+
+    def test_unknown_accepted_and_held_runs_do_not_reroute_after_responsible_changes(self):
+        for outcome in ('unknown', 'accepted', 'held'):
+            with self.subTest(outcome=outcome):
+                self.store = ScheduleStore(self.root / ('immutable-' + outcome))
+                self.add_entry('immutable-' + outcome, backoff_seconds=1)
+                first_row, second_row = self.catalog['sessions']
+                self.catalog['sessions'] = [first_row]
+                self.outcomes = [outcome]
+                self.calls.clear()
+                first = self.send()
+                key = first['run_key']
+                self.catalog['sessions'] = [second_row]
+                self.outcomes = ['accepted']
+                self.calls.clear()
+                self.assertEqual(self.send(now=61)['status'], 'quiet')
+                self.assertFalse(self.calls)
+                self.assertFalse(self.store.begin_attempt(key, 61, routing={'destinations': [SECOND]}))
+                self.assertEqual(self.latest('immutable-' + outcome)['attempts'], 1)
+                self.assertEqual(json.loads(self.latest('immutable-' + outcome)['routing'])['destinations'], [FIRST])
+                self.catalog['sessions'] = [first_row, second_row]
 
     def test_pause_suppresses_existing_occurrence_before_new_trigger(self):
         self.store.scan(60)
@@ -280,6 +430,44 @@ class DeliveryTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(send, range(2)))
         self.assertEqual(len(self.calls), 1)
+
+    def test_no_native_capacity_consumes_no_attempt(self):
+        self.store.scan(60)
+        result = deliver_one(self.config, self.store, self.catalog, 60,
+                             reader=lambda ref: self.items[ref], groups=self.groups, transport=self.transport,
+                             cycle_budget={'native_calls': 0, 'remaining': 0, 'deadline': time.monotonic() + 1})
+        self.assertEqual(result['native_calls'], 0)
+        self.assertEqual(self.latest()['attempts'], 0)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages'], [])
+
+    def test_slow_unavailable_primary_defers_fallback_durably(self):
+        self.store = ScheduleStore(self.root / 'deferred')
+        self.add_entry(backoff_seconds=1, max_attempts=1)
+        clock, calls = [0.0], []
+        def transport(destination, correlation, prompt):
+            calls.append((destination, correlation))
+            if destination == FIRST:
+                clock[0] += 9  # leaves less than a full 14-second allocation
+                return {'outcome': 'unavailable'}
+            return {'outcome': 'accepted'}
+        self.transport = transport
+        with patch('mesh_schedule_dispatch.time.monotonic', side_effect=lambda: clock[0]):
+            first = self.send(60)
+            key = first['run_key']
+            self.assertEqual(first['status'], 'pre_enqueue_refused')
+            self.assertEqual(first['native_calls'], 1)
+            self.assertIn('cycle_native_budget', self.latest()['outcome'])
+            # Diagnostic updates must not erase the durable continuation.
+            self.store.pending_reason(key, 'undeliverable: temporary ancestry reader error')
+            second = self.send(61)
+        self.assertEqual(second['run_key'], key)
+        self.assertEqual(second['status'], 'accepted')
+        self.assertEqual([call[0] for call in calls], [FIRST, SECOND])
+        self.assertTrue(calls[1][1].endswith('-attempt-2'))
+        self.assertEqual(self.latest()['destination'], SECOND)
+        self.assertEqual(self.latest()['attempts'], 1)
+        self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
 
     def test_ten_entries_fair_bound_and_quiet(self):
         for number in range(9):

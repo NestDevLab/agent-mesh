@@ -31,7 +31,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import * as plexus from "./plexus.mjs";
-import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId } from "./session-catalog.mjs";
+import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId, claimState } from "./session-catalog.mjs";
 
 import { linkTargets, successor, verifyLinks } from "./session-links.mjs";
 
@@ -172,7 +172,7 @@ try {
         let result;
         try {
           const checked = roleOperation(loadGraph(stateDir), "check", values, event).result.claim;
-          const budget = Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
+          const budget = checked.role === "responsible" && checked.expiresAt == null ? 30000 : Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
           if (budget <= 0) throw new Error("claim expired before guarded execution");
           result = await runGuardedChild(input, values["claim-id"], budget, stateDir);
         } finally { release(); }
@@ -1204,6 +1204,20 @@ function* readEventRecords(statePath, offset = 0) {
   }
 }
 
+// Session lifecycle facts permanently end item assignments in the derived
+// catalog. Reopening a session requires a fresh assignment; other leases retain
+// their existing rules. The event log remains the only source of these facts.
+function endResponsibleAssignments(state, at) {
+  const graph = { nodes: [...state.nodes.values()] };
+  for (const [id, claim] of state.roleClaims) {
+    if (claim.role !== 'responsible' || claim.status !== 'active') continue;
+    const status = claimState(claim, Date.parse(at), graph);
+    if (['closed', 'superseded', 'archived'].includes(status)) {
+      state.roleClaims.set(id, { ...claim, status, endedAt: at, endedBy: `session-${status}` });
+    }
+  }
+}
+
 function deriveGraph(events, base = null) {
   const nodes = new Map((base?.nodes || []).map((node) => [node.id, node]));
   const edges = new Map((base?.edges || []).map((edge) => [edge.id, edge]));
@@ -1212,6 +1226,7 @@ function deriveGraph(events, base = null) {
   let lastSeq = baseSeq;
   let unnumbered = base?.unnumbered === true;
   let generatedAt = base?.generatedAt || "1970-01-01T00:00:00.000Z";
+  endResponsibleAssignments(state, generatedAt);
   for (const item of events) {
     if (Number.isSafeInteger(item.seq)) {
       // An interrupted compaction can leave already-snapshotted events in the stream.
@@ -1221,11 +1236,13 @@ function deriveGraph(events, base = null) {
     generatedAt = item.at || generatedAt;
     if (plexus.PLEXUS_EVENTS.has(item.type)) {
       plexus.applyPlexusEvent(state, item);
+      endResponsibleAssignments(state, generatedAt);
       continue;
     }
     if (item.type === "node.upserted") {
       validateNode(item.node);
       nodes.set(item.node.id, normalizeNode(item.node));
+      endResponsibleAssignments(state, generatedAt);
       continue;
     }
     if (item.type === "edge.added") {

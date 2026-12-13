@@ -30,8 +30,16 @@ export function roleKey(role, project, session, itemRef, order) {
   slug(project, 'project');
   return role === 'director' ? `${role}:${project}` : SINGLETONS.has(role) ? role : `${role}:${project}:${session}`;
 }
-export function claimState(claim, at = Date.now()) {
-  return claim.status !== 'active' ? claim.status : Date.parse(claim.expiresAt) <= at ? 'stale' : 'active';
+export function claimState(claim, at = Date.now(), graph = null) {
+  if (claim.status !== 'active') return claim.status;
+  if (claim.role === 'responsible') {
+    const nodes = (graph?.nodes || []).filter(node => sessionIdOf(node) === claim.session);
+    if (nodes.some(node => node.catalogStatus === 'superseded')) return 'superseded';
+    if (nodes.some(node => node.catalogStatus === 'closed' || node.status === 'closed')) return 'closed';
+    if (nodes.some(node => node.surface?.archived === true)) return 'archived';
+    if (claim.expiresAt == null) return 'active';
+  }
+  return Date.parse(claim.expiresAt) <= at ? 'stale' : 'active';
 }
 export function parseCatalogSessionId(value) {
   if (typeof value === 'string' && value.startsWith('claude-cloud:')) {
@@ -89,7 +97,7 @@ export function catalogList(graph, options = {}) {
       link: node.sessionLink.link ?? null, status: node.sessionLink.status ?? null,
       lastKnown: node.sessionLink.lastKnown ?? null, checkedAt: node.sessionLink.checkedAt ?? null,
     } } : {}),
-    claims: claims.filter(c => c.session === session).map(c => ({ ...c, status: claimState(c) })),
+    claims: claims.filter(c => c.session === session).map(c => ({ ...c, status: claimState(c, Date.now(), graph) })),
   })).filter(row => catalogMatches(row, options) && (!options.project || row.project === options.project) && (!options.role || row.role === options.role) && (!options.status || row.status === options.status)).sort((a,b) => a.sessionId.localeCompare(b.sessionId)) };
 }
 export function catalogUpdate(graph, session, options, makeEvent) {
@@ -123,7 +131,7 @@ export function catalogUpdate(graph, session, options, makeEvent) {
 
 /** One append-only event commits each whole transition, including inherited graph relationships. */
 export function roleOperation(graph, operation, options, makeEvent) {
-  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role) && (!options.ref || c.itemRef === options.ref)).map(c => ({ ...c, status: claimState(c) })).sort((a, b) => String(a.itemRef || '').localeCompare(String(b.itemRef || '')) || (a.order || 0) - (b.order || 0)) } };
+  if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role) && (!options.ref || c.itemRef === options.ref)).map(c => ({ ...c, status: claimState(c, Date.now(), graph) })).sort((a, b) => String(a.itemRef || '').localeCompare(String(b.itemRef || '')) || (a.order || 0) - (b.order || 0)) } };
   const session = parseCatalogSessionId(options.session);
   const nodes = members(graph, session);
   const role = slug(options.role, 'role');
@@ -132,8 +140,8 @@ export function roleOperation(graph, operation, options, makeEvent) {
   const project = responsible ? undefined : slug(options.project, 'project');
   const key = roleKey(role, project, session, scope.itemRef, scope.order), at = new Date().toISOString();
   const active = (graph.roleClaims || []).find(c => c.key === key && c.status === 'active');
-  const ttl = Number(options.ttl ?? DEFAULT_TTL);
-  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400) throw new Error('ttl must be 1..86400 seconds');
+  const ttl = responsible && options.ttl === undefined ? null : Number(options.ttl ?? DEFAULT_TTL);
+  if (ttl !== null && (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86400)) throw new Error('ttl must be 1..86400 seconds');
   if (operation === 'maintain') {
     if (role !== 'global-controller' || nodes.some(n => n.catalogStatus === 'superseded') ||
         !active || active.session !== session || active.id !== options['claim-id'] || claimState(active) !== 'active') {
@@ -148,13 +156,13 @@ export function roleOperation(graph, operation, options, makeEvent) {
     return { events, result: { maintained: events.length } };
   }
   if (['heartbeat','release','check'].includes(operation)) {
-    if (nodes.some(n => n.catalogStatus === 'superseded') || !active || active.session !== session || active.id !== options['claim-id'] || (operation !== 'release' && claimState(active) !== 'active')) throw new Error(`claim fenced or expired; current holder: ${active?.session || 'none'} claim: ${active?.id || 'none'}`);
+    if (nodes.some(n => n.catalogStatus === 'superseded') || !active || active.session !== session || active.id !== options['claim-id'] || (operation !== 'release' && claimState(active, Date.now(), graph) !== 'active')) throw new Error(`claim fenced or expired; current holder: ${active?.session || 'none'} claim: ${active?.id || 'none'}`);
     if (operation === 'check') return { events: [], result: { claim: active, valid: true } };
-    const claim = { ...active, ...(operation === 'release' ? { status: 'released', releasedAt: at } : { heartbeatAt: at, expiresAt: new Date(Date.now() + active.ttl * 1000).toISOString() }) };
+    const claim = { ...active, ...(operation === 'release' ? { status: 'released', releasedAt: at } : { heartbeatAt: at, expiresAt: responsible && active.expiresAt == null ? null : new Date(Date.now() + active.ttl * 1000).toISOString() }) };
     return { events: [makeEvent('role.changed', { claim, nodes: [], links: [], edges: [] })], result: { claim, changed: true } };
   }
   if (operation !== 'claim') throw new Error('role operation must be claim, heartbeat, check, release or list');
-  if (nodes.some(n => n.catalogStatus === 'superseded' || n.status === 'closed')) throw new Error('closed or superseded session cannot claim a role');
+  if (nodes.some(n => n.catalogStatus === 'superseded' || n.status === 'closed' || (responsible && (n.catalogStatus === 'closed' || n.surface?.archived === true)))) throw new Error('closed, superseded or archived session cannot claim a role');
   if (active) {
     if (active.session === session && claimState(active) === 'active' && !options['take-over']) return { events: [], result: { claim: active, changed: false } };
     if (options['take-over'] !== active.id) throw new Error(`role held by ${active.session} claim ${active.id} (${claimState(active)}); explicit --take-over ${active.id} required`);
@@ -162,7 +170,7 @@ export function roleOperation(graph, operation, options, makeEvent) {
   } else if (options['take-over']) throw new Error('takeover claim is no longer current');
   if (responsible && (graph.roleClaims || []).some(c => c.role === 'responsible' && c.itemRef === scope.itemRef && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another responsible slot for this item');
   if (!responsible && (graph.roleClaims || []).some(c => c.role !== 'responsible' && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
-  const claim = { id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
+  const claim = { id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: ttl === null ? null : new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
   const replacements = responsible ? [] : nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
   const links = [], edges = [];
   if (!responsible && active && active.session !== session) {

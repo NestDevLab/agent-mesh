@@ -352,7 +352,7 @@ test('responsible takeover fences only its slot, preserves Director, links and o
 test('responsible exact scope and expired fence use existing explicit lease takeover rules', () => {
  const graph={nodes:[{id:'a',agent:'claude',runtimeUuid:a.split(':')[1],status:'active'},{id:'b',agent:'codex',runtimeUuid:b.split(':')[1],status:'active'}],links:[],edges:[],roleClaims:[]};
  const ev=(type,fields)=>({type,...fields});
- const opts={session:a,role:'responsible',ref:'work:ITEM-42',order:1};
+ const opts={session:a,role:'responsible',ref:'work:ITEM-42',order:1,ttl:1};
  const first=roleOperation(graph,'claim',opts,ev).result.claim;
  graph.roleClaims=[{...first,expiresAt:new Date(0).toISOString()}];
  assert.equal(roleOperation(graph,'list',{role:'responsible',ref:opts.ref},ev).result.claims[0].status,'stale');
@@ -372,4 +372,92 @@ test('a responsible claim does not prevent subsequent Director grant or allow an
  await ok(state,'catalog','update','--session',a,'--role','director','--project','example','--label-only');
  assert.equal((await ok(state,...action('check',a,director.id))).valid,true);
  assert.equal((await ok(state,'catalog','list')).sessions.find(s=>s.sessionId===a).claims.length,2);
+}));
+
+
+test('responsible assignments stay active eight days without heartbeat; other roles retain their TTL', () => {
+ const graph={nodes:[{id:'a',agent:'claude',runtimeUuid:a.split(':')[1],status:'active'}],links:[],edges:[],roleClaims:[]};
+ const ev=(type,fields)=>({type,...fields});
+ const options={session:a,role:'responsible',ref:'work:ITEM-42',order:1};
+ const assigned=roleOperation(graph,'claim',options,ev).result.claim;
+ assert.equal(assigned.ttl,null);assert.equal(assigned.expiresAt,null);
+ const eightDays=8*86400*1000;
+ const old={...assigned,claimedAt:new Date(Date.now()-eightDays).toISOString(),heartbeatAt:new Date(Date.now()-eightDays).toISOString()};
+ assert.equal(claimState(old),'active');assert.equal(claimState(assigned,Date.now()+eightDays),'active');
+ graph.roleClaims=[old];
+ assert.equal(roleOperation(graph,'list',{role:'responsible'},ev).result.claims[0].status,'active');
+ assert.equal(catalogList(graph).sessions[0].claims[0].status,'active');
+ assert.equal(roleOperation(graph,'check',{...options,'claim-id':old.id},ev).result.valid,true);
+ const beat=roleOperation(graph,'heartbeat',{...options,'claim-id':old.id},ev).result.claim;
+ assert.equal(beat.expiresAt,null);assert.equal(beat.ttl,null);
+ const absent={...old};delete absent.expiresAt;delete absent.ttl;
+ assert.equal(claimState(absent),'active');
+ for(const role of ['director','daily','holding-director','global-controller','worker']) {
+  const granted=roleOperation({...graph,roleClaims:[]},'claim',{session:a,role,project:'example'},ev).result.claim;
+  assert.equal(granted.ttl,4200);assert.ok(granted.expiresAt);
+  assert.equal(claimState(granted,Date.now()+eightDays),'stale');
+  const finite=roleOperation({...graph,roleClaims:[]},'claim',{session:a,role,project:'example',ttl:86400},ev).result.claim;
+  assert.equal(finite.ttl,86400);
+  for(const ttl of [0,86401]) assert.throws(()=>roleOperation({...graph,roleClaims:[]},'claim',{session:a,role,project:'example',ttl},ev),/ttl/);
+ }
+ const finite=roleOperation({...graph,roleClaims:[]},'claim',{...options,ttl:60},ev).result.claim;
+ assert.equal(finite.ttl,60);assert.ok(finite.expiresAt);
+ assert.equal(claimState(finite,Date.now()+eightDays),'stale');
+ const legacy={...finite,expiresAt:new Date(Date.now()-eightDays).toISOString()};
+ assert.equal(claimState(legacy),'stale','finite legacy claims are not silently converted');
+});
+
+test('responsible assignment ends when its session closes and cannot revive after reopen or compaction', () => fixture(async state => {
+ const assigned=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ await ok(state,'catalog','update','--session',a,'--status','closed');
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'closed');
+ assert.notEqual((await run(state,...responsibleAction('check',assigned))).code,0);
+ await ok(state,'catalog','update','--session',a,'--status','active');
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'closed');
+ await rm(join(state,'checkpoint.json'));
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'closed');
+ await ok(state,'compact','--all-history','--apply');
+ const fresh=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ assert.notEqual(fresh.id,assigned.id);assert.equal(fresh.expiresAt,null);
+}));
+
+test('archiving a session ends its assignment without reviving it after unarchive', () => fixture(async state => {
+ const assigned=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ async function archive(value) {
+  const node=(await ok(state,'show')).nodes.find(n=>n.agent==='claude');
+  const path=join(state,'events.jsonl');
+  const body=await readFile(path,'utf8');
+  const previous=JSON.parse(body.trim().split('\n').at(-1));
+  const item={...previous,id:`fixture-archive-${value}`,seq:previous.seq+1,at:new Date().toISOString(),type:'node.upserted',node:{...node,surface:{...node.surface,archived:value}}};
+  await writeFile(path,body+JSON.stringify(item)+'\n');
+ }
+ await archive(true);
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'archived');
+ assert.equal((await ok(state,'catalog','list')).sessions.some(s=>s.sessionId===a),false);
+ assert.notEqual((await run(state,...responsibleAction('check',assigned))).code,0);
+ assert.notEqual((await run(state,...responsible(a,'work:ITEM-43',1))).code,0);
+ await archive(false);
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'archived');
+ await rm(join(state,'checkpoint.json'));
+ assert.equal((await ok(state,'role','list','--role','responsible')).claims[0].status,'archived');
+}));
+
+test('Director takeover ends the old session item assignments while preserving the incoming session assignments', () => fixture(async state => {
+ const director=(await ok(state,...claim(a))).claim;
+ const old=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ const incoming=(await ok(state,...responsible(b,'work:ITEM-43',1))).claim;
+ await ok(state,...claim(b,'--take-over',director.id,'--reason','Director replacement'));
+ const rows=(await ok(state,'role','list','--role','responsible')).claims;
+ assert.equal(rows.find(c=>c.id===old.id).status,'superseded');
+ assert.equal(rows.find(c=>c.id===incoming.id).status,'active');
+ assert.equal((await ok(state,...responsibleAction('check',incoming))).valid,true);
+}));
+
+test('non-expiring responsible claims still support a bounded guarded writer', () => fixture(async state => {
+ const held=(await ok(state,...responsible(a,'work:ITEM-42',1))).claim;
+ const input=JSON.stringify({argv:[process.execPath,'-e','console.log(JSON.stringify({claim:process.env.PROJECT_DIRECTOR_GUARD_CLAIM}))']});
+ const result=await ok(state,...responsibleAction('run',held),'--input',input);
+ assert.equal(result.claim,held.id);
+ const refreshed=(await ok(state,...responsibleAction('heartbeat',held))).claim;
+ assert.equal(refreshed.ttl,null);assert.equal(refreshed.expiresAt,null);
 }));

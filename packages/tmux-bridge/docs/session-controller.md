@@ -171,7 +171,7 @@ this timed-entry implementation does not consume event sources). Optional
 `harness` (`claude` or `codex`) and `model_hint` are preferences only. Every entry
 belongs to an item; its destination is that item's lead group, never a stored
 session ID. `owner` is one accountable actor. Item-scoped operational responsible
-claims and their resolver belong to a subsequent change.
+claims are assignments resolved at dispatch time.
 
 Runnable occurrences are delivered by the existing guarded step through group
 delivery. Configure `groups_state` for the private group store, or use the existing
@@ -183,7 +183,8 @@ At dispatch, resolve exactly one lead group visible to that sender and the
 currently active ordered item responsible claims. See
 [item responsible claims](item-responsibles.md). Recipients must also be active
 members; absent/ambiguous groups or claims and lost membership leave a precise
-pending reason. Expired claims are ineligible. There is no Director fallback and
+pending reason. Responsible assignments do not expire by default; an explicit TTL
+is optional. Released, closed, superseded or archived assignments are ineligible. There is no Director fallback and
 entries never contain recipient session IDs. Group delivery rechecks membership
 immediately before each native call.
 
@@ -196,10 +197,39 @@ The controller considers one schedule entry per guarded step in a persisted
 round-robin by entry ID, with no front priority logic. An unavailable entry cannot
 starve another. Group delivery uses the run key as stable message ID and tries the
 first active responsible first; only proven pre-enqueue unavailability allows the
-second. Unknown/blocked/held outcomes never switch or resend. There are at most two
-schedule native calls plus the existing one project native call per cycle. Each
-schedule native subprocess is bounded to five seconds; ancestry reads have a
-four-second total deadline. Quiet cycles start no model or transport.
+second. A pre-enqueue refusal does not authorize fallback. Unknown and held
+outcomes never switch or resend. There are at most two schedule native calls per
+cycle. Any schedule call suppresses the project native call for that cycle, even
+if later bookkeeping fails. Quiet cycles start no model or transport.
+
+The role runner's effective fence is 30 seconds; its caller's 35-second timeout
+does not extend that fence. The step reserves two seconds for receipts and has a
+shared 22-second native budget, reduced by elapsed work. Catalog collection is
+bounded to two seconds and ancestry reads share a four-second deadline. A native
+call requires a full 14-second allocation: the wrapper uses a 12-second delivery
+budget, including a one-second cleanup reserve, inside the 14-second outer limit.
+The wrapper caps gate admission/completion, ownership inventory, transcript
+reads, steer and queue by remaining time. Codex uses `--goal-resume off` here;
+queue `--resume` remains enabled. All transport children inherit the guarded process group. Phase timeouts stop
+and reap their local subtree before emitting a receipt.
+An emergency outer timeout remains unknown, never proof of non-delivery.
+
+A quick proven-unavailable first recipient may allow a second call in the same
+cycle. Otherwise the dispatcher durably records the unattempted fallback position
+and defers it before enqueue. The next admitted attempt continues that position
+for the same route; a changed current route starts from its first responsible.
+Deferral preserves the logical attempt and waits for backoff; it cannot exhaust
+the retry allowance before the fallback is tried. Bounded gate
+admission refreshes policy/expiry and preserves FIFO; it leaves unrelated replay
+to the existing dispatcher rather than launching unbounded replay inside the fence.
+
+Isolated measurements of the former wrapper with fake providers found: a healthy
+slow queue at 6.36 seconds, idle steer plus queue at 10.54 seconds, ownership at
+10.55 seconds, an inner queue timeout at 20.35 seconds, and default post-enqueue
+goal reconciliation at 30.80 seconds (0.36 seconds with goal resume off). These
+are fixture measurements, not production latency guarantees. The new bounded
+mode accommodates the measured healthy paths and emits conservative timeout
+receipts before the outer limit.
 
 Read `fields.paused` on the item and each `fields.parent` through the existing
 exact ledger reader. Absent is false; only a boolean is valid. An ancestor's true
@@ -230,14 +260,20 @@ without paused catch-up. Disabled and retired definitions do not admit runs.
 Admission commits an uncertain `dispatching` marker before the group call.
 Restarting an uncertain dispatch never makes it eligible again. Group delivery
 also persists intent before enqueue, so two controller attempts cannot duplicate
-it. A proven pre-enqueue refusal can use bounded backoff. Only a final group
-`unavailable` receipt, with proof that no recipient was enqueued, may reopen that
-same delivery intent; it reuses message ID, payload and ordered recipients
-without appending another group message. Each admitted retry durably advances
-its transport attempt and uses a distinct correlation, so a cached pre-enqueue
-refusal cannot masquerade as delivery. A changed route or payload is rejected.
-Unknown, dispatching, accepted, held and blocked outcomes
-cannot be reopened. A later due occurrence has its own identity.
+it. Proven non-delivery (`unavailable` or `pre_enqueue_refused`) can use bounded
+backoff. A membership change or wrapper receipt with `delivery.attempted: false`
+is a pre-enqueue refusal; it never authorizes switching to the second recipient.
+Gate decisions `gate_refused` and `gate_expired` are terminal, visible outcomes,
+never unknown or retryable. An ambiguous blocked result remains unknown.
+
+Only proof that no recipient was enqueued may reopen the same delivery intent.
+It reuses the message ID and immutable payload without appending another group
+message. Each admitted retry durably advances its transport attempt and uses a
+distinct correlation. The next attempt resolves current responsibles; a changed
+route is allowed only after non-delivery proof and after validating the old
+route's digest against the same message and sender. Unknown, dispatching,
+accepted and held outcomes remain bound and cannot be reopened or rerouted.
+A later due occurrence has its own identity.
 
 Delivery/held acknowledgement is never verified completion. The trusted local
 CLI uses the same actor-binding boundary as `mesh-group-send`:
@@ -249,7 +285,8 @@ agent-mesh schedule confirm <run-key> --session <recipient-session-id> --evidenc
 Only the stored delivered recipient may confirm. The caller must bind `--session`
 to its actual local session; this is a trusted host CLI, not an unauthenticated
 remote endpoint. Confirmation is a separate immutable record; the same session
-and evidence are idempotent, conflicting evidence is rejected. Delivery evidence
+and evidence are idempotent, conflicting evidence is rejected. Evidence must be a reference in `scheme:identifier` form, for example
+`proof:verification-42`. The wake text gives this format. Delivery evidence
 is retained separately. `grace_seconds` is per entry (default 3600); list/show mark
 an entry `late` when its latest due run remains unconfirmed beyond that grace.
 Confirmation itself creates no run, event or group message. Uncertain interrupted

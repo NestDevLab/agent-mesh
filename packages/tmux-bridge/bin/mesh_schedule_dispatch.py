@@ -8,11 +8,14 @@ import subprocess
 import sys
 import time
 
-from mesh_group_dispatch import dispatch, native_transport
+from mesh_group_dispatch import PreEnqueueRefusal, dispatch, native_transport
 from mesh_group_store import GroupActor, GroupStore
 from mesh_schedule_store import REF
 
 MARKER = 'AGENT-MESH SCHEDULE DATA run='
+NATIVE_INNER_SECONDS = 12
+NATIVE_OUTER_SECONDS = 14
+NATIVE_CYCLE_SECONDS = 22
 
 
 def read_item(mesh, ref, remaining):
@@ -61,8 +64,10 @@ def active_responsibles(catalog, item_ref, now):
         for claim in session.get('claims', []):
             if claim.get('role') != 'responsible' or claim.get('itemRef') != item_ref or claim.get('status') != 'active':
                 continue
-            expires = datetime.fromisoformat(claim['expiresAt'].replace('Z', '+00:00')).timestamp()
-            if expires <= now or claim.get('id') in ids:
+            expires = claim.get('expiresAt')
+            if expires is not None:
+                expires = datetime.fromisoformat(expires.replace('Z', '+00:00')).timestamp()
+            if expires is not None and expires <= now or claim.get('id') in ids:
                 continue
             if claim.get('session') != session.get('sessionId') or type(claim.get('order')) is not int or claim['order'] not in (1, 2):
                 raise ValueError('invalid responsible claim')
@@ -80,8 +85,8 @@ def message(entry, run):
             'Work only within your existing mandate.\n'
             f"Item: {entry['item_ref']}\nEntry: {entry['name']}\nPurpose: {entry['purpose']}\n"
             f"Due: {due}\nRun key: {run['run_key']}\n"
-            'After verifying the end of this run, confirm once with:\n'
-            f"agent-mesh schedule confirm {run['run_key']} --session <your-session-id> --evidence <verification-reference>\n"
+            'After verifying the end of this run, confirm once. Evidence must be a reference in scheme:identifier form (for example proof:verification-42):\n'
+            f"agent-mesh schedule confirm {run['run_key']} --session <your-session-id> --evidence <scheme:identifier>\n"
             'A wake or receipt is not a new task trigger. Do not schedule another wake.\n'
             "At most one substantive report may go to the parent item's lead group under the existing mandate.")
 
@@ -111,7 +116,7 @@ def scan_schedules(config, registry, now, errors, *, reader=None):
     return reserved, states
 
 
-def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None):
+def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None, cycle_budget=None):
     """Called only by the guarded controller step; at most two native calls."""
     candidate = registry.pending_cycle(now)
     if candidate is None:
@@ -156,31 +161,54 @@ def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, tra
         reason = 'undeliverable: ' + str(error)
         registry.pending_reason(key, reason)
         return {'run_key': key, 'status': 'pending', 'reason': reason, 'native_calls': 0}
+    if cycle_budget is None:
+        cycle_budget = {'native_calls': 0, 'remaining': NATIVE_CYCLE_SECONDS,
+                        'deadline': time.monotonic() + NATIVE_CYCLE_SECONDS}
+    if min(cycle_budget['remaining'], cycle_budget['deadline'] - time.monotonic()) < NATIVE_OUTER_SECONDS:
+        registry.pending_reason(key, 'deferred: cycle_native_budget')
+        return {'run_key': key, 'status': 'pending', 'native_calls': 0}
+    previous_route = json.loads(run['routing']) if run.get('routing') else {}
     if not registry.begin_attempt(key, now, routing=routing):
         return {'run_key': key, 'status': 'not admitted', 'native_calls': 0}
     calls = 0
     def bounded_transport(destination, correlation, text):
         nonlocal calls
-        if calls >= 2:
-            return {'outcome': 'blocked', 'reason': 'cycle native-call budget'}
+        available = min(cycle_budget['remaining'], cycle_budget['deadline'] - time.monotonic())
+        if calls >= 2 or available < NATIVE_OUTER_SECONDS:
+            return {'outcome': 'pre_enqueue_refused', 'proven_pre_enqueue': True,
+                    'reason': 'cycle_native_budget', 'deferred': True}
         calls += 1
-        if transport is not None:
-            return transport(destination, correlation, text)
-        return native_transport(destination, correlation, text, inbox_root=config.get('managed_inbox_root'),
-                                timeout=5, process_timeout=5)
+        cycle_budget['native_calls'] += 1  # survives a later exception in dispatch
+        started = time.monotonic()
+        try:
+            if transport is not None:
+                return transport(destination, correlation, text)
+            return native_transport(destination, correlation, text, inbox_root=config.get('managed_inbox_root'),
+                                    timeout=5, process_timeout=NATIVE_OUTER_SECONDS,
+                                    delivery_budget=NATIVE_INNER_SECONDS)
+        finally:
+            cycle_budget['remaining'] -= time.monotonic() - started
     try:
-        result = dispatch(groups, actor, group['group_id'], key, message(entry, run), destinations, bounded_transport, retry_unavailable=True)
+        result = dispatch(groups, actor, group['group_id'], key, message(entry, run), destinations, bounded_transport, retry_pre_enqueue=True,
+                          previous_destinations=previous_route.get('destinations'))
         status = result['status']
         if status in ('accepted', 'held'):
             # Held means queued by the existing gate, never verified completion.
-            registry.finish_attempt(key, 'delivered', now, evidence=json.dumps({'message_id': key, 'status': status}),
+            registry.finish_attempt(key, 'delivered', now, evidence=json.dumps({'message_id': key, 'status': status,
+                                        'gate_completion_error': str(((result.get('receipt') or {}).get('receipt') or {}).get('gateCompletionError', ''))[:200] or None}),
                                     destination=result.get('destination'), group_id=group['group_id'])
-        elif status == 'unavailable':
-            registry.finish_attempt(key, 'refused', now, proven_pre_enqueue=True)
+        elif status in ('unavailable', 'pre_enqueue_refused'):
+            registry.finish_attempt(key, 'deferred' if (result.get('receipt') or {}).get('deferred') is True else 'refused',
+                                    now, proven_pre_enqueue=True, reason=(result.get('receipt') or {}).get('reason', status))
+        elif status in ('gate_refused', 'gate_expired'):
+            registry.finish_attempt(key, status, now, reason=(result.get('receipt') or {}).get('reason', status))
         else:
             # A blocked receipt is deliberately not treated as proven unavailable.
             registry.finish_attempt(key, 'unknown', now)
         return {'run_key': key, 'status': status, 'native_calls': calls}
+    except PreEnqueueRefusal as error:
+        registry.finish_attempt(key, 'refused', now, proven_pre_enqueue=True, reason=str(error))
+        return {'run_key': key, 'status': 'pre_enqueue_refused', 'reason': str(error), 'native_calls': calls}
     except Exception:
         # Includes a crash simulation after admission: never try another recipient.
         registry.finish_attempt(key, 'unknown', now)

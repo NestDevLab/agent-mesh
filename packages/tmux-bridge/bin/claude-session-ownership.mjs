@@ -8,7 +8,7 @@ export function inspectClaudeSessionOwnership(sessionId, options = {}) {
   const procRoot = options.procRoot || process.env.AGENT_WRITER_PROC_ROOT || "/proc";
   const claudeBin = options.claudeBin || process.env.CLAUDE_BIN || "claude";
   const processWriters = detectArgvWriters(sessionId, procRoot);
-  const inventory = readAgentsInventory(claudeBin);
+  const inventory = readAgentsInventory(claudeBin, options.inventoryTimeoutMs);
   const issues = [];
   const writers = new Map(processWriters.map((writer) => [writer.pid, writer]));
 
@@ -40,10 +40,15 @@ export function inspectClaudeSessionOwnership(sessionId, options = {}) {
   };
 }
 
-function readAgentsInventory(claudeBin) {
+function readAgentsInventory(claudeBin, timeoutMs) {
+  const configured = Number(process.env.AGENT_CLAUDE_INVENTORY_TIMEOUT_MS || 5000);
+  const cap = timeoutMs ?? Infinity;
+  if (!Number.isFinite(configured) || configured <= 0 || typeof cap !== 'number' || Number.isNaN(cap) || cap <= 0) {
+    throw new Error('invalid ownership inventory timeout');
+  }
   const result = spawnSync(claudeBin, ["agents", "--json"], {
     encoding: "utf8",
-    timeout: Number(process.env.AGENT_CLAUDE_INVENTORY_TIMEOUT_MS || 5000),
+    timeout: Math.max(1, Math.floor(Math.min(configured, cap))),
     maxBuffer: 1024 * 1024,
   });
   if (result.error || result.status !== 0) {
