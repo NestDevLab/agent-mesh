@@ -69,6 +69,7 @@ python3 test/agent-watch-search.test.py
 scripts/socket-isolation-test.sh
 scripts/smoke-test.sh
 scripts/agent-send-readiness-test.sh
+scripts/codex-conversation-guard-test.sh
 python3 scripts/idle-expiry-test.py
 scripts/launch-options-test.sh
 scripts/mesh-cli-smoke.sh

@@ -25,6 +25,35 @@ mesh_result_segment() {
     '
 }
 
+# Reply to the last echo of $1 in the pane. The TUI wraps long prompts, so the
+# echo is matched against the whole prompt with whitespace ignored.
+mesh_result_reply() {
+    MESH_RESULT_PROMPT="$1" MESH_RESULT_PROMPT_CHAR="$2" mesh_result_awk '
+        function squash(s) { gsub(/[ \t\r\n]|\302\240/, "", s); return s }
+        BEGIN { want=squash(ENVIRON["MESH_RESULT_PROMPT"]); pc=ENVIRON["MESH_RESULT_PROMPT_CHAR"] }
+        {
+            lines[NR]=$0
+            at=index($0, pc)
+            if (at && squash(substr($0, 1, at - 1)) == "") marks[NR]=at + length(pc)
+        }
+        END {
+            for (i=NR; i>=1 && !found; i--) {
+                if (!(i in marks)) continue
+                got=squash(substr(lines[i], marks[i]))
+                if (got == "" || index(want, got) != 1) continue
+                for (j=i + 1; j<=NR && got != want && !(j in marks); j++) {
+                    next_got=got squash(lines[j])
+                    if (index(want, next_got) != 1) break
+                    got=next_got
+                }
+                if (got == want) found=j
+            }
+            if (!found) exit 1
+            for (j=found; j<=NR && !(j in marks); j++) print lines[j]
+        }
+    '
+}
+
 mesh_result_marker_count() {
     local marker="$1"
     mesh_result_awk -v marker="$marker" '

@@ -11,9 +11,10 @@
 # --agent defaults to "codex". Prints the agent reply to stdout and streams
 # readable pane progress to stderr unless --quiet is supplied.
 # Exit codes: 0 success, 4 progress checkpoint, 5 no live agent TUI,
-# 6 blocked (approval-pending, busy agent, occupied composer, or an
-# unconfirmed submit), 65 no textual output, 66 output was not correlated,
-# 67 correlated output could not be parsed, 124 stalled checkpoint.
+# 6 blocked (approval-pending, busy agent, occupied composer, pane not on the
+# expected conversation, or an unconfirmed submit), 65 no textual output,
+# 66 output was not correlated, 67 correlated output could not be parsed,
+# 124 stalled checkpoint.
 #
 # Environment overrides:
 #   AGENT_POLL_INTERVAL   seconds between polls (default: 2)
@@ -116,7 +117,7 @@ if [[ -n "$RESULT_TOKEN" || ( -n "$CORRELATION_ID" && "$SUBMIT_ONLY" != true ) ]
     PROMPT="${PROTOCOL_ANCHOR} Use the result protocol shown on the next line."$'\n'\
 "Final result markers: ${RESULT_BEGIN} ... ${RESULT_END}"$'\n'"${PROMPT}"
 fi
-mtmux has-session -t "$TARGET" 2>/dev/null \
+mesh_has_target "$TARGET" \
     || { echo "ERROR: tmux session '$TARGET' not found" >&2; exit 1; }
 
 # A session created through the governed launcher owns one lease for its whole
@@ -191,9 +192,32 @@ _require_empty_composer() {
     fi
 }
 
+# Refuse unless the pane shows a conversation and, where the CLI itself holds
+# the thread lock, that thread belongs to this launch.
+_require_expected_conversation() {
+    local pane pane_pid outcome="$1"
+    pane="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null || true)"
+    if mesh_pane_not_conversation "$pane"; then
+        echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); $outcome" >&2
+        return 1
+    fi
+    [[ "$AGENT_NAME" == codex ]] || return 0
+    pane_pid="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
+    if [[ ! "$pane_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "WRONG_CONVERSATION: cannot identify the process in '$TARGET'; $outcome" >&2
+        return 1
+    fi
+    if ! python3 "$SCRIPT_DIR/codex-thread-guard.py" send-check \
+        --target "$TARGET" --pane-pid "$pane_pid" --launches "$MESH_LAUNCH_RECORD_FILE"; then
+        echo "WRONG_CONVERSATION: $outcome" >&2
+        return 1
+    fi
+}
+
 # A tmux session may survive after its agent CLI dies and leave a bare shell in
 # the pane. Never paste a prompt into that shell.
 _require_live_agent_tui || exit 5
+_require_expected_conversation "prompt was not pasted" || exit 6
 
 _approval_blocked_msg() {
     echo "APPROVAL-PENDING: target '$TARGET' is blocked on an interactive approval dialog; $1. Have the user attach to answer it: tmux -L $MESH_TMUX_SOCKET attach -t $TARGET" >&2
@@ -236,6 +260,7 @@ if mesh_pane_approval_pending "$_pane_before"; then
 fi
 _require_idle_agent_tui || exit 6
 _require_empty_composer || exit 6
+_require_expected_conversation "prompt was not pasted" || exit 6
 if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
     PRE_SEND_OUTPUT="$(mtmux capture-pane -t "$TARGET" -p -S - 2>/dev/null)" || exit 5
     if [[ "$PRE_SEND_OUTPUT" == *"$RESULT_BEGIN"* || "$PRE_SEND_OUTPUT" == *"$RESULT_END"* || "$PRE_SEND_OUTPUT" == *"$PROTOCOL_ANCHOR"* ]]; then
@@ -281,6 +306,7 @@ for _attempt in 1 2 3 4 5 6 7 8; do
     # The CLI can die after the paste. Check each retry so Enter never reaches
     # the bare shell that tmux leaves behind.
     _require_live_agent_tui || exit 5
+    _require_expected_conversation "submit halted" || exit 6
     # An approval dialog can also appear between retries; the submit key would
     # confirm it. Re-check before every keypress.
     _now="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null)"
@@ -433,6 +459,12 @@ if [[ -n "$RESULT_TOKEN" ]]; then
     exit 66
 fi
 
+if REPLY_SEGMENT="$(mesh_result_reply "$PROMPT" "$AGENT_PROMPT_CHAR" <<<"$FULL_OUTPUT")"; then
+    SEGMENT="$REPLY_SEGMENT"
+fi
+if [[ -z "${SEGMENT//[[:space:]]/}" ]]; then
+    echo "REPLY-NOT-EXTRACTED: the turn finished, but its prompt is no longer visible in '$TARGET' or no text followed it. Do not resend; use agent-read.sh --agent $AGENT_NAME $TARGET --full" >&2
+fi
 echo "$SEGMENT" \
     | sed 's/^[[:space:]]*//' \
     | grep -v '^[[:space:]]*$' \

@@ -64,6 +64,25 @@ mesh_pane_approval_pending() {
         | grep -qE "$AGENT_APPROVAL_PATTERN"
 }
 
+# True when the pane's footer belongs to a view that is not a conversation
+# composer. Only the last lines count: a transcript may quote the same text.
+mesh_pane_not_conversation() {
+    [[ -n "${AGENT_NON_CONVERSATION_PATTERN:-}" ]] || return 1
+    printf '%s\n' "$1" \
+        | grep -vE '^[[:space:]]*$' \
+        | tail -n 2 \
+        | grep -qE "$AGENT_NON_CONVERSATION_PATTERN"
+}
+
+# Exact session lookup. A bare `-t name` also matches any session that merely
+# starts with that name.
+mesh_has_target() {
+    case "$1" in
+        [%@\$=]*) mtmux has-session -t "$1" 2>/dev/null ;;
+        *) mtmux has-session -t "=$1" 2>/dev/null ;;
+    esac
+}
+
 # Small per-target bridge state. Keep it outside the repo: this is runtime glue
 # such as a pending launch title that should be consumed by the first send.
 mesh_state_dir() {
