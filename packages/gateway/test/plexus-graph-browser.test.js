@@ -179,6 +179,63 @@ test("denied adjacency leaves the snapshot payload and its size decision unchang
   assert.deepEqual(direct.body.sessions, []);
 });
 
+test("excluded aliases contribute no snapshot metadata, edges, rows or replay effects", async t => {
+  const h = await fixture(t, { deniedNeighbours: false });
+  const selection = { ...query, limit: 5 };
+  const baseline = await h.request("", selection);
+  assert.equal(baseline.status, 200);
+  const cursor = baseline.body.next_cursor;
+  const { node: alias } = JSON.parse(await h.graph("add", "--agent", "codex", "--tmux-target", "fixture-alias",
+    "--runtime-uuid", allowedUuid, "--title", "Excluded alias", "--domains", "outside", "--status", "waiting", "--json"));
+  const aliasOnly = await h.request("", selection);
+  assert.equal(aliasOnly.status, 200);
+  assert.deepEqual(payload(aliasOnly.body), payload(baseline.body));
+
+  const { edge } = JSON.parse(await h.graph("link", "--from", alias.id, "--to", h.nodes[1], "--type", "spawned-by", "--json"));
+  const withEdge = await h.request("", selection);
+  assert.equal(withEdge.status, 200);
+  assert.deepEqual(payload(withEdge.body), payload(baseline.body));
+  assert.equal((await h.request("", { ...selection, limit: 4 })).status, 422);
+
+  await h.graph("summary", "--id", alias.id, "--summary", "Excluded update", "--status", "active", "--json");
+  await h.graph("edge", "end", "--id", edge.id);
+  await h.graph("purge", "--id", alias.id);
+  const replay = (await h.mcp(changesTool, { ...mcpQuery, cursor })).structuredContent;
+  assert.deepEqual(replay, { version: 1, events: [], next_cursor: cursor });
+});
+
+test("ref-filtered replay tracks expanded snapshot members across transports and pages", async t => {
+  const h = await fixture(t, { deniedNeighbours: false });
+  await h.graph("add", "--tmux-target", "fixture-3", "--domains", domain);
+  const { edge: path } = JSON.parse(await h.edge(1, 3));
+  const shallow = await h.request("", { ...query, depth: 0 });
+  const oneHop = await h.request("", query);
+  const twoHops = (await h.mcp(snapshotTool, { ...mcpQuery, depth: 2 })).structuredContent;
+  assert.deepEqual(shallow.body.sessions.map(s => s.sessionId), [allowed]);
+  assert.deepEqual(oneHop.body.sessions.map(s => s.sessionId), [allowed, nearby]);
+  assert.deepEqual(twoHops.sessions.map(s => s.sessionId), [allowed, nearby, outside]);
+
+  await h.graph("summary", "--id", h.nodes[1], "--summary", "Visible update", "--status", "waiting", "--json");
+  const first = (await h.mcp(changesTool, { ...mcpQuery, cursor: oneHop.body.next_cursor })).structuredContent;
+  assert.deepEqual(first.events.map(e => [e.type, e.session]), [
+    ["session.updated", nearby], ["session.state_changed", nearby]
+  ]);
+  const { edge: relationship } = JSON.parse(await h.edge(3, 1));
+  await h.graph("edge", "end", "--id", path.id);
+  await h.graph("edge", "end", "--id", relationship.id);
+  await h.graph("summary", "--id", h.nodes[3], "--summary", "Still covered by the original snapshot", "--status", "waiting", "--json");
+  const page = await h.request("/changes", { ...query, cursor: twoHops.next_cursor, limit: 1 });
+  assert.equal(page.status, 200);
+  const next = (await h.mcp(changesTool, { ...mcpQuery, cursor: page.body.next_cursor })).structuredContent;
+  assert.deepEqual([page.body.events[0], ...next.events].map(e => [e.type, e.session ?? e.edgeId]), [
+    ["session.updated", nearby], ["session.state_changed", nearby],
+    ["edge.added", relationship.id], ["edge.ended", path.id], ["edge.ended", relationship.id],
+    ["session.updated", outside], ["session.state_changed", outside]
+  ]);
+  const quiet = await h.request("/changes", { ...query, cursor: shallow.body.next_cursor });
+  assert.deepEqual(quiet, { status: 200, body: { version: 1, events: [], next_cursor: shallow.body.next_cursor } });
+});
+
 test("filtered-only and quiet reads match, and either transport can resume a page", async t => {
   const h = await fixture(t);
   const { next_cursor: start } = (await h.mcp(snapshotTool, mcpQuery)).structuredContent;

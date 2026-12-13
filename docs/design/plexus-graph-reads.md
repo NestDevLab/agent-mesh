@@ -23,16 +23,25 @@ Snapshots return `sessions`, `ledgers`, `links`, `edges` and a
 of admitted rows cannot exceed `limit`. HTTP 422 `snapshot_too_large` means
 the selection or depth needs to be reduced. The snapshot traverses only
 admitted relationships. Denied neighbours, their incident edges, and their
-ledger links are omitted. Ledger links require a granted ref and a visible
-session. The views omit paths, host labels, raw session summaries and
-link evidence.
+ledger links are omitted. Domain grants apply to individual graph nodes
+before aliases merge into one session. Only admitted aliases contribute
+session metadata, and both original endpoints of a lineage edge must be
+admitted. Excluded aliases and edges do not count toward the row limit.
+Ledger links require a granted ref and a visible session. The views omit
+paths, host labels, raw session summaries and link evidence.
 
 Read changes with the returned `next_cursor`. Cursor scope includes the
 principal, grants, workspace and normalized ref filter. Session seeds and
-depth select the snapshot's expansion. The feed carries ordered changes for
-the corresponding authorized workspace and optional ref filter. Each page
-returns at most `limit` events. A page may end within a source record, in
-which case the next request resumes at its remaining admitted effects.
+depth select the snapshot's expansion. With a ref filter, the cursor also
+keeps the session membership of the returned snapshot across pages. Session
+and lineage effects can match a session in that original snapshot, including
+an expanded neighbour that no longer has a path to the ref, or a session
+with a current open link to a selected ref. Ledger-link effects still match
+the selected refs. Without a ref filter, the feed covers the authorized
+workspace. Current grants and the same alias and edge endpoint rules apply
+during replay. Each page returns at most `limit` events. A page may end within
+a source record, in which case the next request resumes at its remaining
+admitted effects.
 
 `seq` counts admitted effects from this snapshot cursor. It starts at one
 and continues on subsequent pages. `eventId` identifies an effect across
