@@ -154,13 +154,14 @@ class ControllerTest(unittest.TestCase):
         c.observe(self.project, state, self.now + 3)
         self.assertEqual(len(state['pending']), 3)
 
-    def test_real_deadline_closed_exclusion_and_six_hour_safety(self):
+    def test_real_deadline_closed_exclusion_without_inactivity_wake(self):
         self.director.write_text(json.dumps({'threads': {
             'live': {'last_activity_at': self.now - 21601, 'wait': {'until': self.now - 1}}, 'closed': {'wait': {'until': self.now - 1}, 'resolved': True},
             'future': {'wait': {'until': self.now + 60}}}}))
         state = {}
         c.observe(self.project, state, self.now)
-        self.assertEqual(sorted(x['kind'] for x in state['pending'].values()), ['deadline', 'safety'])
+        self.assertEqual([x['kind'] for x in state['pending'].values()], ['deadline'])
+        self.assertTrue(c.judgment(state['pending'].values()))
 
     def test_repeated_content_is_a_new_transition_and_directors_are_excluded(self):
         state = {}
@@ -260,70 +261,139 @@ class ControllerTest(unittest.TestCase):
             c.observe(self.project, state, now)
             self.assertFalse(state.get('pending'))
 
-    def test_activity_not_recap_or_lease_controls_safety(self):
-        self.director.write_text(json.dumps({'recap': {'marked_at': self.now}, 'threads': {}}))
-        for active, expect_safety in [(self.now - 21601, True), (self.now - 1, False)]:
-            catalog = {'sessions': [{'project': 'example', 'role': 'director',
-                        'last_activity_at': active, 'last_seen_at': self.now,
-                        'metadata_updated_at': self.now}]}
-            state = {}
-            c.observe(self.project, state, self.now, catalog)
-            self.assertEqual(bool(state.get('pending')), expect_safety)
+    def test_quiet_projects_never_create_inactivity_wakes_or_activity_state(self):
+        for activity in (None, self.now - 21601, self.now + 999999, 'not-a-timestamp'):
+            with self.subTest(activity=activity):
+                self.director.write_text(json.dumps({'recap': {'marked_at': self.now},
+                    'threads': {'quiet': {'last_activity_at': activity}}}))
+                catalog = {'sessions': [{'project': 'example', 'role': 'director',
+                    'last_activity_at': activity, 'last_seen_at': self.now}]}
+                state = {}
+                c.observe(self.project, state, self.now, catalog)
+                for offset in (21600, 86400, 604800):
+                    c.observe(self.project, state, self.now + offset, catalog)
+                    self.assertFalse(state.get('pending'))
+                for field in ('activity_at', 'started_at', 'last_input_at', 'safety_requested_at'):
+                    self.assertNotIn(field, state)
+
+    def test_quiet_cycles_beyond_six_hours_never_call_a_model_or_transport(self):
+        mode = self.root / 'mode'
+        mode.write_text('codex')
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'),
+                  'mode_file': str(mode), 'mesh_bin': str(self.root), 'session': 'codex:self',
+                  'projects': [self.project]}
+        catalog = {'sessions': [{'project': 'example', 'role': 'director',
+                                'last_activity_at': self.now - 21601}]}
+        for offset in (0, 21601, 604800):
+            with patch.object(c, 'command', return_value=json.dumps(catalog)) as call:
+                report = c.step(config, now=self.now + offset)
+            self.assertEqual(call.call_count, 1)
+            self.assertIn('catalog', call.call_args.args[0])
+            self.assertEqual(report['projects']['example'], 'quiet')
+            self.assertFalse(report['errors'])
+            with patch.object(c, 'command') as triage:
+                c.triage_pending(config)
+            triage.assert_not_called()
+
+    def test_pending_safety_retires_even_when_an_observation_adapter_fails(self):
+        mode = self.root / 'mode'
+        mode.write_text('codex')
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'),
+                  'mode_file': str(mode), 'mesh_bin': str(self.root), 'session': 'codex:self',
+                  'projects': [self.project]}
+        item = {'kind': 'safety', 'value': {'no_activity_since': self.now - 30000}}
+        c.save(config['state'], {'projects': {'example': {'pending': {'old': item}}}})
+        self.director.write_text('invalid-json')
+        with patch.object(c, 'command', return_value=json.dumps({'sessions': []})) as call:
+            report = c.step(config, now=self.now)
+        self.assertTrue(report['errors'])
+        self.assertEqual(call.call_count, 1)
+        ps = c.read(config['state'])['projects']['example']
+        self.assertFalse(ps['pending'])
+        self.assertEqual(ps['retired_pending']['old']['item'], item)
+        with patch.object(c, 'command') as triage:
+            c.triage_pending(config)
+        triage.assert_not_called()
+
+    def test_external_input_remains_observable_without_activity_bookkeeping(self):
         state = {}
         c.observe(self.project, state, self.now)
         c.observe(self.project, state, self.now + 21600)
-        self.assertEqual([x['kind'] for x in state['pending'].values()], ['safety'])
-
-    def test_input_and_other_projects_do_not_create_false_idle_activity(self):
-        state = {}
-        catalog = {'sessions': [{'project': 'other', 'last_activity_at': self.now},
-                   {'project': 'example', 'role': 'global-controller', 'last_activity_at': self.now},
-                   {'project': 'example', 'last_activity_at': self.now + 999999}]}
-        c.observe(self.project, state, self.now, catalog)
-        c.observe(self.project, state, self.now + 21600, catalog)
-        self.assertTrue(state['pending'])
+        self.assertFalse(state.get('pending'))
         self.ledger.write_text('actual work')
-        c.observe(self.project, state, self.now + 21601, catalog)
+        c.observe(self.project, state, self.now + 21601)
         self.assertEqual([x['kind'] for x in state['pending'].values()], ['ledger'])
-        self.assertTrue(state['retired_pending'])
+        self.assertNotIn('last_input_at', state)
+        self.assertFalse(c.judgment([{'kind': 'safety', 'value': {}}]))
+        self.assertTrue(c.judgment([{'kind': 'event', 'value': {'needs_principal': True}}]))
 
-    def test_excluded_catalog_sessions_do_not_postpone_safety(self):
-        self.project['exclude_sessions'] = ['codex:excluded']
-        for session, expect_safety in [('codex:excluded', True), ('codex:active', False)]:
-            with self.subTest(session=session):
-                state = {}
-                c.observe(self.project, state, self.now)
-                catalog = {'sessions': [{'project': 'example', 'sessionId': session,
-                           'last_activity_at': self.now + 21600}]}
-                c.observe(self.project, state, self.now + 21600, catalog)
-                self.assertEqual(bool(state.get('pending')), expect_safety)
-
-    def test_safety_pending_and_acknowledged_requests_remain_bounded(self):
-        state = {}
-        catalog = {'sessions': [{'project': 'example', 'last_activity_at': self.now - 21601}]}
-        c.observe(self.project, state, self.now, catalog)
-        original = copy.deepcopy(state['pending'])
-        c.observe(self.project, state, self.now + 25000, catalog)
-        self.assertEqual(state['pending'], original)
-        state['seen'] = {identity: self.now + 25000 for identity in original}
-        state['pending'] = {}
-        state['safety_requested_at'] = self.now + 25000
-        c.observe(self.project, state, self.now + 25001, catalog)
-        self.assertFalse(state['pending'])
-        c.observe(self.project, state, self.now + 46600, catalog)
-        self.assertEqual([x['kind'] for x in state['pending'].values()], ['safety'])
-
-    def test_legacy_pending_is_preserved_and_unknown_dispatch_is_not_retried(self):
+    def test_all_pending_safety_payloads_retire_and_migration_is_idempotent(self):
         pending = {'old-recap': {'kind': 'recap', 'value': 'old-slot'},
-                   'old-safety': {'kind': 'safety', 'value': {'no_recap_since': self.now - 30000}}}
-        state = {'pending': copy.deepcopy(pending)}
+                   'old-safety': {'kind': 'safety', 'value': {'no_recap_since': self.now - 30000}},
+                   'current-safety': {'kind': 'safety', 'value': {'no_activity_since': self.now - 30000}},
+                   'custom-safety': {'kind': 'safety', 'value': {'extra': ['preserved', {'version': 1}]}}}
+        state = {'pending': copy.deepcopy(pending), 'activity_at': self.now - 30000,
+                 'started_at': self.now - 30000, 'last_input_at': self.now - 30000,
+                 'safety_requested_at': self.now - 30000, 'seen': {'prior': self.now - 1}}
         c.observe(self.project, state, self.now)
         self.assertFalse(state['pending'])
-        self.assertEqual({k: v['item'] for k, v in state['retired_pending'].items()}, pending)
-        state = {'pending': copy.deepcopy(pending), 'dispatching': {'keys': ['old-recap']}}
+        retired = copy.deepcopy(state['retired_pending'])
+        self.assertEqual({k: v['item'] for k, v in retired.items()}, pending)
+        self.assertEqual(retired['old-recap']['reason'], 'superseded-by-activity-policy')
+        self.assertTrue(all(v['reason'] == 'inactivity-wake-removed' for k, v in retired.items() if k != 'old-recap'))
+        self.assertEqual(state['seen'], {'prior': self.now - 1})
+        for field in ('activity_at', 'started_at', 'last_input_at', 'safety_requested_at'):
+            self.assertNotIn(field, state)
+        c.observe(self.project, state, self.now + 86400)
+        self.assertEqual(state['retired_pending'], retired)
+        self.assertFalse(state['pending'])
+
+    def test_unknown_mixed_batch_stays_intact_until_explicit_reconciliation(self):
+        mode = self.root / 'mode'
+        mode.write_text('codex')
+        config = {'schedule_state': str(self.root / 'schedules'), 'state': str(self.root / 'controller.json'),
+                  'mode_file': str(mode), 'mesh_bin': str(self.root), 'session': 'codex:self',
+                  'projects': [self.project]}
+        pending = {'safety': {'kind': 'safety', 'value': {'no_activity_since': self.now - 30000}},
+                   'recap': {'kind': 'recap', 'value': 'old-slot'},
+                   'deadline': {'kind': 'deadline', 'value': {'id': 'due', 'until': self.now - 1}}}
+        dispatch = {'id': 'unknown-batch', 'session': 'codex:target', 'keys': list(pending), 'at': self.now - 5}
+        for outcome in ('queued', 'refused'):
+            with self.subTest(outcome=outcome):
+                ps = {'pending': copy.deepcopy(pending), 'dispatching': copy.deepcopy(dispatch)}
+                c.save(config['state'], {'projects': {'example': ps}})
+                for offset in (0, 21601):
+                    with patch.object(c, 'command', return_value=json.dumps({'sessions': []})) as call:
+                        report = c.step(config, now=self.now + offset)
+                    self.assertEqual(call.call_count, 1, 'unknown batch must not enqueue or retry')
+                    self.assertTrue(report['errors'])
+                    ps = c.read(config['state'])['projects']['example']
+                    self.assertEqual(ps['pending'], pending)
+                    self.assertEqual(ps['dispatching'], dispatch)
+                    self.assertFalse(ps.get('retired_pending'))
+                with contextlib.redirect_stdout(c.sys.stderr):
+                    c.reconcile(config, 'example', 'controller-unknown-batch', outcome)
+                ps = c.read(config['state'])['projects']['example']
+                self.assertNotIn('dispatching', ps)
+                self.assertNotIn('safety_requested_at', ps)
+                c.observe(self.project, ps, self.now + 21602)
+                if outcome == 'queued':
+                    self.assertFalse(ps['pending'])
+                    self.assertEqual(set(ps['seen']), set(pending))
+                else:
+                    self.assertEqual(ps['pending'], {'deadline': pending['deadline']})
+                    self.assertEqual({k: v['item'] for k, v in ps['retired_pending'].items()},
+                                     {k: v for k, v in pending.items() if k != 'deadline'})
+
+    def test_non_inflight_obsolete_items_retire_without_changing_unknown_batch(self):
+        pending = {'sent': {'kind': 'safety', 'value': {'no_activity_since': self.now - 30000}},
+                   'not-sent': {'kind': 'safety', 'value': {'no_recap_since': self.now - 30000}}}
+        dispatch = {'id': 'unknown', 'keys': ['sent']}
+        state = {'pending': copy.deepcopy(pending), 'dispatching': copy.deepcopy(dispatch)}
         c.observe(self.project, state, self.now)
-        self.assertEqual(state['pending'], {'old-recap': pending['old-recap']})
-        self.assertIn('dispatching', state)
+        self.assertEqual(state['dispatching'], dispatch)
+        self.assertEqual(state['pending'], {'sent': pending['sent']})
+        self.assertEqual(state['retired_pending']['not-sent']['item'], pending['not-sent'])
 
     def test_routing_requires_exact_live_director_claim_and_mode(self):
         def row(runtime):
