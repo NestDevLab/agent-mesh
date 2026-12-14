@@ -28,4 +28,19 @@ segment="$(mesh_result_segment "[MESH:$marker_id]" '❯' "$marker_id" <<<"$scrol
 [[ "$(mesh_result_marker_count "$begin" <<<"$begin$begin")" == "2" ]] \
     || { echo "FAIL: repeated markers on one line were not counted" >&2; exit 1; }
 
+wrapped_prompt="A prompt whose echo is longer than one row and has \"quotes\" and a \\n escape"
+wrapped="› $wrapped_prompt
+• stale reply
+› A prompt whose echo is longer than one row
+  and has \"quotes\" and a \\n escape
+• current reply
+› Ask anything"
+[[ "$(mesh_result_reply "$wrapped_prompt" '›' <<<"$wrapped")" == "• current reply" ]] \
+    || { echo "FAIL: reply after a wrapped prompt echo was not extracted" >&2; exit 1; }
+[[ "$(mesh_result_reply $'Do this.\n\nRules:\n- use `one` tool\n- stop' '›' \
+    <<<$'› Do this.\n\n  Rules:\n  • use one tool\n  • stop\n\n• listed reply\n› Ask anything')" == $'\n• listed reply' ]] \
+    || { echo "FAIL: rendered list items leaked into the reply" >&2; exit 1; }
+! mesh_result_reply "$wrapped_prompt" '›' <<<$'› A prompt\n• unrelated reply' >/dev/null \
+    || { echo "FAIL: a partial prompt echo was accepted" >&2; exit 1; }
+
 echo "PASS: correlated result extraction and absent-marker handling"
