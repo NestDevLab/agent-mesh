@@ -76,7 +76,7 @@ export class CloudflareAccessAuthenticator {
       throw new Error("Missing Cloudflare Access assertion.");
     }
 
-    const { payload } = await jwtVerify(token, this.jwks, this.verification);
+    const { payload, protectedHeader } = await jwtVerify(token, this.jwks, this.verification);
     const identity = cloudflareIdentityFromClaims(payload);
     return {
       authInfo: {
@@ -84,7 +84,7 @@ export class CloudflareAccessAuthenticator {
         clientId: identity.subject,
         scopes: [],
         ...(identity.expiresAt === undefined ? {} : { expiresAt: identity.expiresAt }),
-        extra: { cloudflareAccessIdentity: identity }
+        extra: { cloudflareAccessIdentity: identity, cloudflareAccessAlgorithm: protectedHeader.alg }
       },
       identity
     };
@@ -96,7 +96,10 @@ export function requireCloudflareAccess<T extends Pick<McpHttpHandler, "fetch">>
   handler: T,
   authenticator: CloudflareAccessRequestAuthenticator,
   reportAuthenticationError: CloudflareAccessAuthenticationErrorReporter =
-    reportCloudflareAccessAuthenticationError
+    reportCloudflareAccessAuthenticationError,
+  authenticationRequired: () => Response = () => Response.json(
+    { error: "Cloudflare Access authentication required." }, { status: 401 }
+  )
 ): T {
   const fetch = handler.fetch;
   handler.fetch = async (request) => {
@@ -105,10 +108,7 @@ export function requireCloudflareAccess<T extends Pick<McpHttpHandler, "fetch">>
       return fetch(request, { authInfo });
     } catch (error) {
       reportAuthenticationError(error);
-      return new Response(JSON.stringify({ error: "Cloudflare Access authentication required." }), {
-        status: 401,
-        headers: { "content-type": "application/json" }
-      });
+      return authenticationRequired();
     }
   };
   return handler;
