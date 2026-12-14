@@ -125,7 +125,7 @@ def scan_schedules(config, registry, now, errors, *, reader=None):
     return reserved, states
 
 
-def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None, cycle_budget=None, blocked_event_items=None):
+def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None, cycle_budget=None, blocked_event_items=None, event_guard=None):
     """Called only by the guarded controller step; at most two native calls."""
     excluded = {e['id'] for e in registry.projection()['entries'] if e['trigger']['kind'] == 'event' and e['item_ref'] in (blocked_event_items or {})}
     candidate = registry.pending_cycle(now, excluded_entries=excluded)
@@ -133,6 +133,11 @@ def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, tra
         return {'status': 'quiet', 'native_calls': 0}
     entry, run = candidate
     key = run['run_key']
+    if event_guard is not None and run['origin'] == 'event':
+        reason = event_guard(entry, run)
+        if reason:
+            registry.pending_reason(key, reason, suppressed=reason == 'all results receipted')
+            return {'run_key': key, 'status': 'pending' if reason != 'all results receipted' else 'suppressed', 'reason': reason, 'native_calls': 0}
     deadline = time.monotonic() + 4
     if reader is None:
         def reader(ref):

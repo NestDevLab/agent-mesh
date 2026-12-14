@@ -257,12 +257,25 @@ def codex_metadata() -> dict[str, dict[str, Any]]:
         time_column = "updated_at_ms" if "updated_at_ms" in columns else "NULL"
         created_column = "created_at_ms" if "created_at_ms" in columns else "NULL"
         rows = connection.execute(f"SELECT id,name,title,cwd,source,thread_source,archived,is_pinned,{time_column},{created_column} FROM threads")
-        return {
+        result = {
             row[0]: {"name": row[1] or row[2] or "", "cwd": row[3] or "", "source": row[4],
                      "thread_source": row[5], "archived": bool(row[6]), "pinned": bool(row[7]),
                      "metadata_updated_at_ns": int(row[8] or 0) * 1_000_000, "created_at_ms": row[9]}
             for row in rows
         }
+        for sid, row in result.items():
+            try:
+                source = json.loads(row['source'])
+                parent = source.get('subagent', {}).get('thread_spawn', {}).get('parent_thread_id')
+            except (ValueError, TypeError, AttributeError):
+                parent = None
+            row['native_parents'] = [parent] if parent else []
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():
+            for parent, child in connection.execute('SELECT parent_thread_id,child_thread_id FROM thread_spawn_edges'):
+                if child in result and parent not in result[child]['native_parents']:
+                    result[child]['native_parents'].append(parent)
+        return result
+
 
 
 def claude_metadata() -> dict[str, dict[str, Any]]:
@@ -289,7 +302,7 @@ def claude_metadata() -> dict[str, dict[str, Any]]:
     return result
 
 
-def bridge_parents() -> dict[str, str]:
+def bridge_parents(*, exact=False):
     """Map completed bridge launches to their caller without relying on labels."""
     state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     path = Path(os.environ.get("AGENT_MESH_LAUNCH_EVENTS", state_home / "agent-mesh" / "launches" / "events.jsonl"))
@@ -309,7 +322,7 @@ def bridge_parents() -> dict[str, str]:
                     continue
                 launch = launches.setdefault(launch_id, {})
                 if record.get("event") == "launch.started":
-                    launch.update(caller=record.get("caller"),
+                    launch.update(caller=record.get("caller"), agent=record.get("agent"),
                                   kind=record.get("kind") or ("resume" if record.get("threadId") else "spawn"))
                 if record.get("threadId"):
                     launch["threadId"] = record["threadId"]
@@ -317,7 +330,12 @@ def bridge_parents() -> dict[str, str]:
             child, caller = launch.get("threadId"), launch.get("caller")
             if launch.get("kind") == "spawn" and isinstance(child, str) and child:
                 # Unknown callers retain provenance but never acquire authority.
-                parents[child] = caller if isinstance(caller, str) and caller.strip() not in {"", "unknown"} else "unknown"
+                parent = caller if isinstance(caller, str) and caller.strip() not in {"", "unknown"} else "unknown"
+                if exact:
+                    child = launch['agent'] + ':' + child if launch.get('agent') in {'codex', 'claude'} else child
+                    parents.setdefault(child, set()).add(parent)
+                else:
+                    parents[child] = parent
     except OSError:
         pass
     return parents

@@ -598,13 +598,17 @@ class GroupStore:
         self._require_manager(actor)
         required = {'event_id', 'type', 'source_session', 'item_ref', 'source_revision',
                     'cause_run_key', 'time', 'payload', 'untrusted', 'receipt'}
-        if set(event) != required or event['type'] != 'session.turn-ended':
+        if set(event) - {'observed_at', 'turn_kind'} != required or event['type'] != 'session.turn-ended':
             raise ValueError('invalid typed event')
         for field in ('event_id', 'item_ref', 'source_revision'):
             _one_line(event[field], 512, field)
         _matched(event['source_session'], _SESSION_ID, 'source session')
         if event['cause_run_key'] is not None:
             _matched(event['cause_run_key'], re.compile('[a-f0-9]{64}'), 'cause run key')
+        if 'turn_kind' in event and event['turn_kind'] not in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}:
+            raise ValueError('invalid turn kind')
+        if ('observed_at' in event and (type(event['observed_at']) not in (int, float) or not 0 <= event['observed_at'] < 1e15)):
+            raise ValueError('invalid event observation time')
         if (event['untrusted'] is not True or type(event['receipt']) is not bool
                 or type(event['time']) not in (int, float) or not 0 <= event['time'] < 1e15
                 or not isinstance(event['payload'], str) or len(event['payload']) > 512):
@@ -624,6 +628,26 @@ class GroupStore:
             db.execute('INSERT INTO typed_events(group_id,event_id,envelope) VALUES (?,?,?)',
                        (group_id, event['event_id'], encoded))
             return dict(db.execute('SELECT * FROM typed_events WHERE event_id=?', (event['event_id'],)).fetchone())
+
+    def event_batch(self, actor, identities):
+        self._require_manager(actor)
+        with self._transaction() as db:
+            if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return []
+            return [json.loads(row[0]) for row in db.execute('SELECT envelope FROM typed_events WHERE event_id IN (SELECT value FROM json_each(?))', (json.dumps(identities),))]
+
+    def event_receipt(self, actor, event_id, reason):
+        self._require_manager(actor)
+        if reason not in {'child-resumed', 'responsible-resumed', 'responsible-turn-completed'}:
+            raise ValueError('invalid event receipt reason')
+        with self._transaction(write=True) as db:
+            self._event_tables(db)
+            row = db.execute('SELECT envelope FROM typed_events WHERE event_id=?', (event_id,)).fetchone()
+            if row is None:
+                raise ValueError('event not found')
+            event = json.loads(row[0])
+            event.update(receipt=True, receipt_reason=reason)
+            db.execute('UPDATE typed_events SET envelope=? WHERE event_id=?', (json.dumps(event, sort_keys=True), event_id))
 
     def find_event(self, actor, event_id):
         self._require_manager(actor)

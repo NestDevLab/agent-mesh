@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 import time
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,7 @@ def load_selection(root: Path) -> dict[str, dict[str, str]]:
             "addedBy": str(entry.get("addedBy") or "manual")[:120],
             **({"parent": str(entry["parent"])[:100]} if entry.get("parent") else {}),
             **({"sourceToken": str(entry["sourceToken"])} if entry.get("sourceToken") else {}),
+            **({"registered": True, "follow_since": entry["follow_since"]} if entry.get("registered") is True and type(entry.get("follow_since")) in (int, float) else {}),
         }
     return selected
 
@@ -241,6 +243,7 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
         pending["latest_event_kind"] = kind
         pending["latest_event_id"] = event_id
         if kind in {"turn_started", "human_message"}:
+            pending["last_started"] = iso_epoch(event.get("timestamp"))
             pending["question_active"] = False
             for field in ("question_event_id", "question_body", "question_timestamp"):
                 pending.pop(field, None)
@@ -275,7 +278,7 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
                 body, line_kind = "turn completed without a reply", "NOREPLY"
             else:
                 body, line_kind = str(reply), "REPLY"
-            if (mode != "child" or line_kind not in {"REPLY", "NOREPLY"}) and (mode != "observe" or not observe_questions_only or line_kind == "ERROR"):
+            if (mode != "child" or line_kind not in {"REPLY", "NOREPLY"}) and (mode != "observe" or selected.get("registered") or not observe_questions_only or line_kind == "ERROR"):
                 out.append({"event_id": event_id, "ref": ref, "kind": line_kind, "body": body, "timestamp": event.get("timestamp"), "selection": selected,
                             **({"schedule_run_key": pending["schedule_run_key"]} if pending.get("schedule_run_key") else {}),
                             **({"completion": event["completion"]} if event.get("completion") else {}),
@@ -284,6 +287,7 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
             pending.pop("last_reply", None)
             pending.pop("schedule_run_key", None)
             pending["active"] = False
+            pending["last_completed"] = iso_epoch(event.get("timestamp"))
             pending.pop("turn_id", None)
     return out, pending
 
@@ -484,6 +488,45 @@ def reconcile(root: Path, selected: dict[str, Any], config: dict[str, Any], self
     for ref, entry in selected.items():
         entry.pop("parent", None)
         entry.update(authority(ref, selected, graph, self_ref, sessions.get(ref)))
+    from mesh_follows import follower_context, registrations
+    from mesh_schedule_store import ScheduleStore
+    catalog, parents, relations = follower_context(graph, {}, {}, details=True)
+    follows = [r for r in registrations(ScheduleStore(config.get('schedule_state')), catalog, now) if r['active']]
+    if follows:
+        config['_native_metadata'] = watch.codex_metadata()
+        bridge = watch.bridge_parents(exact=True)
+        config['_bridge_parents'] = {ref.partition(':')[2] if ':' in ref else ref: next(iter(ps)) if not isinstance(ps, str) and len(ps) == 1 else ps if isinstance(ps, str) else 'unknown' for ref, ps in bridge.items()}
+        catalog, parents, relations = follower_context(graph, config['_native_metadata'], bridge, details=True)
+    targets = {}
+    for row in follows:
+        roots = {row['target']} if row['target'] else {row['owner']}
+        eligible = ({row['target']} if row['target'] else set()) | {child for child, ps in parents.items() if ps & roots}
+        for ref in eligible | {row['owner']}:
+            targets[ref] = min(targets.get(ref, now), row['started'])
+    nodes = {str(n.get('agent')) + ':' + str(n.get('runtimeUuid', '')).lower(): n for n in graph.get('nodes', [])}
+    allowed, follow_excluded = set(), {}
+    for ref, since in targets.items():
+        if not SESSION.fullmatch(ref):
+            follow_excluded[ref] = 'unsupported local transcript source'
+            continue
+        item = sessions.get(ref, nodes.get(ref, {}))
+        if ref == self_ref or scope_reason(item, config) or rejected.get(ref) not in (None, 'noise', 'aged-out', 'closed', 'archived'):
+            follow_excluded[ref] = scope_reason(item, config) or rejected.get(ref) or 'self'
+            continue
+        excluded.discard(ref)
+        allowed.add(ref)
+        selected.setdefault(ref, {'label': ref, 'addedBy': 'registered'})
+        selected[ref].update(mode='steer' if selected[ref].get('mode') == 'steer' else 'observe', registered=True, follow_since=since)
+    for ref, entry in list(selected.items()):
+        if (entry.get('registered') or entry.get('addedBy') == 'registered') and ref not in allowed:
+            if entry.get('addedBy') == 'registered':
+                del selected[ref]
+            else:
+                entry.pop('registered', None)
+                entry.pop('follow_since', None)
+    config['_follow_excluded'] = follow_excluded
+    config['_event_parents'] = {ref: sorted(ps) for ref, ps in parents.items()}
+    config['_event_relations'] = relations
     atomic_json(root / "source-state.json", {"generation": int(generation), "source": source, "tombstones": tombstones, "excluded": sorted(excluded)})
     return events, graph, excluded
 
@@ -510,8 +553,8 @@ def discover(root: Path, selected: dict[str, dict[str, str]], config: dict[str, 
         prior = {}
     selected_only = bool(config.get("_selected_only", False))
     current: dict[str, float] = dict(prior) if selected_only else {}
-    metadata = {} if selected_only else watch.codex_metadata()
-    parents = {} if selected_only else watch.bridge_parents()
+    metadata = {} if selected_only else (config["_native_metadata"] if "_native_metadata" in config else watch.codex_metadata())
+    parents = {} if selected_only else (config['_bridge_parents'] if '_bridge_parents' in config else watch.bridge_parents())
     rules = config.get("noise", {}) if isinstance(config.get("noise"), dict) else {}
     follower = config.get("follower", {}) if isinstance(config.get("follower"), dict) else {}
     thread_noise = set(rules.get("threadSources", ("subagent", "guardian_review", "automation", "realtime_voice")))
@@ -536,7 +579,7 @@ def discover(root: Path, selected: dict[str, dict[str, str]], config: dict[str, 
             except OSError:
                 continue
             prompt, subagent = prompt_and_origin(agent, path)
-            if subagent or noise(prompt, config) or scope_reason(metadata.get(session_id, {}), config):
+            if subagent or metadata.get(session_id, {}).get("native_parents") or noise(prompt, config) or scope_reason(metadata.get(session_id, {}), config):
                 continue
             parent_id = parents.get(session_id)
             origin = watch.session_origin(agent, {"path": str(path), **metadata.get(session_id, {})}, parent_id)
@@ -568,13 +611,14 @@ def discover(root: Path, selected: dict[str, dict[str, str]], config: dict[str, 
 
 
 def tick(root: Path, config: dict[str, Any], self_ref: str | None) -> int:
+    config = dict(config)
     with locked(root / "state.lock"):
         selected = load_selection(root)
         reconciled = {ref: dict(entry) for ref, entry in selected.items()}
         degraded = False
         try:
             closed, graph, excluded = reconcile(root, reconciled, config, self_ref)
-        except (OSError, ValueError, TypeError, AttributeError) as error:
+        except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as error:
             # A transient/invalid source must not stop transcript observation or
             # partially remove selection entries. Retry the source on the next tick.
             print(f"FOLLOWER degraded source reconciliation skipped: {error}", file=sys.stderr, flush=True)
@@ -585,6 +629,7 @@ def tick(root: Path, config: dict[str, Any], self_ref: str | None) -> int:
         new, paths, discovered = discover(root, selected, {**config, "_graph": graph, "_excluded": excluded, "_selected_only": degraded}, self_ref)
         discovery_kinds = {item["ref"]: item["kind"] for item in new}
         staged: list[tuple[Path, dict[str, Any]]] = []
+        activity = {}
         candidates = closed + list(new)
         for ref, selection in selected.items():
             if ref == self_ref:
@@ -605,13 +650,15 @@ def tick(root: Path, config: dict[str, Any], self_ref: str | None) -> int:
                     cursor = {}
             if not cursor:
                 # Only newly created sessions and bridge children replay their history.
-                start = 0 if kind in {"NEW", "SPAWNED"} else path.stat().st_size
+                start = 0 if selection.get("registered") or kind in {"NEW", "SPAWNED"} else path.stat().st_size
                 cursor = {"path": str(path), "offset": start, "pending": {}}
                 # Save the starting point before selection/outbox can survive a crash.
                 # Otherwise a resumed session may lose lines appended before retry.
                 atomic_json(cp, cursor)
             events, next_cursor = read_records(agent, ref, path, cursor)
             lines, next_cursor["pending"] = derive(ref, selection, events, next_cursor["pending"], config)
+            if selection.get("registered"):
+                lines = [line for line in lines if iso_epoch(line.get("timestamp")) >= selection["follow_since"]]
             follower = config.get("follower", {}) if isinstance(config.get("follower"), dict) else {}
             stalled_seconds = float(follower.get("stalledMinutes", 30)) * 60
             next_cursor["last_growth_at"] = cursor.get("last_growth_at", time.time())
@@ -622,11 +669,15 @@ def tick(root: Path, config: dict[str, Any], self_ref: str | None) -> int:
                 lines.append({"event_id": f"stalled:{ref}:{next_cursor['offset']}", "ref": ref, "kind": "STALLED", "turn_id": next_cursor["pending"].get("turn_id"), "body": "active turn has not grown", "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(), "selection": selection})
             candidates.extend(lines)
             staged.append((cp, next_cursor))
+            activity[ref] = {**{k: next_cursor['pending'].get(k) for k in ('active', 'last_started', 'last_completed')}, 'last_growth_at': next_cursor['last_growth_at'], 'stalled_seconds': stalled_seconds}
         fresh = append_outbox(root, candidates)
         save_selection(root, selected)
         atomic_json(root / "discover-cache.json", discovered)
         for path, value in staged:
             atomic_json(path, value)
+        atomic_json(root / 'event-context.json', {'created_at': time.time(), 'parents': config.get('_event_parents', {}),
+                    'relations': config.get('_event_relations', {}), 'activity': activity if not degraded else {}, 'excluded': config.get('_follow_excluded', {}),
+                    'unreadable_sources': [ref for ref, row in selected.items() if row.get('registered') and ref not in activity], 'error': 'follower source degraded' if degraded else None})
         atomic_text(root / "last-run", str(time.time()) + "\n")
         return len(fresh)
 
@@ -661,6 +712,7 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--self", dest="self_ref")
             sub.add_argument("--registry", type=Path)
             sub.add_argument("--graph", type=Path)
+            sub.add_argument("--schedule-state")
         if command == "run":
             sub.add_argument("--interval", type=float, default=30)
             sub.add_argument("--max-runtime", type=float, default=1680)
@@ -700,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     config = read_json(args.config, {}) if args.config else {}
     if not isinstance(config, dict):
         raise ValueError("--config must contain a JSON object")
+    if args.schedule_state:
+        config['schedule_state'] = args.schedule_state
     if args.registry:
         config["registryPath"] = str(args.registry)
     if args.graph:
