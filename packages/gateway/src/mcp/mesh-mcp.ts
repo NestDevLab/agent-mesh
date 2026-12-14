@@ -1065,7 +1065,7 @@ export async function executeMeshTask(
       if (typeof adapter.result_error_code === "string") {
         const code = adapter.result_error_code;
         if (isResultErrorCode(code)) {
-          throw new MeshTaskExecutionError(code, typeof adapter.result_error === "string" ? adapter.result_error : resultErrorMessage(code));
+          throw new MeshTaskExecutionError(code, resultErrorMessage(code));
         }
       }
       if (typeof adapter.reply === "string") {
