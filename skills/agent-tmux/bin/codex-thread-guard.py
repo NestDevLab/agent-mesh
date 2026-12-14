@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+# Codex shortens a long terminal title and ends it with dots.
+THREAD_TITLE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{5,12})(?:\.\.\.|…)?")
 EXIT_ARCHIVED = 3
 EXIT_WRITER = 4
 EXIT_DESKTOP = 6
@@ -256,13 +258,30 @@ def pane_thread(home: Path, pane_pid: int) -> str | None:
     return roots[0] if len(roots) == 1 else None
 
 
+def confirmed_thread(home: Path, args: argparse.Namespace, *titles: str) -> str | None:
+    """The thread of the one lock the pane holds, unless the pane or a title contradicts it.
+
+    Any program can set a terminal title, so it can only rule a thread out.
+    """
+    pane = subprocess.run(["tmux", "-L", args.socket, "display-message", "-p", "-t", args.target,
+                           "#{pane_pid} #{pane_title}"], capture_output=True, text=True, timeout=10)
+    pid, _, title = pane.stdout.strip().partition(" ")
+    if pane.returncode or pid != str(args.pane_pid):
+        return None
+    thread = pane_thread(home, args.pane_pid)
+    for shown in filter(None, (THREAD_TITLE.fullmatch(text.strip()) for text in (title, *titles))):
+        if thread and not thread.startswith(shown.group(1)):
+            return None
+    return thread
+
+
 def reply_cursor(args: argparse.Namespace) -> int:
     """Before a send, print the pane's thread, the end of its rollouts and the time.
 
     Exit 1 when no single lock proves the thread, as always behind an app-server.
     """
     home = codex_home()
-    thread = pane_thread(home, args.pane_pid)
+    thread = confirmed_thread(home, args)
     if thread is None:
         return 1
     files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)}
@@ -290,7 +309,7 @@ def recorded_reply(home: Path, cursor: dict, prompt: str) -> str | None:
     paths, offsets = live_rollouts(home, cursor["thread"]), cursor["files"]
     if set(offsets) - {str(p) for p in paths}:
         raise ValueError("a rollout disappeared")
-    wanted, turns, replies = prompt.split(), [], {}
+    wanted, turns, replies = prompt.strip(), [], {}
     for path in paths:
         offset = offsets.get(str(path), 0)
         with path.open("rb") as handle:
@@ -306,7 +325,7 @@ def recorded_reply(home: Path, cursor: dict, prompt: str) -> str | None:
                 payload = record["payload"]
                 if payload["type"] == "item_completed" and payload["item"]["type"] == "UserMessage":
                     text = "".join(part.get("text", "") for part in payload["item"]["content"])
-                    if text.split() == wanted and started_since(record, cursor["sinceMs"]):
+                    if text.strip() == wanted and started_since(record, cursor["sinceMs"]):
                         turns.append(payload["turn_id"])
                 elif payload["type"] == "task_complete":
                     replies[payload["turn_id"]] = payload.get("last_agent_message")
@@ -327,7 +346,7 @@ def reply(args: argparse.Namespace) -> int:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
         if text and text.strip():
-            if pane_thread(home, args.pane_pid) != cursor["thread"]:
+            if confirmed_thread(home, args, args.sent_title) != cursor["thread"]:
                 return 1
             print(text)
             return 0
@@ -512,6 +531,10 @@ def main() -> int:
     answer = sub.add_parser("reply")
     answer.add_argument("--pane-pid", type=int, required=True)
     answer.add_argument("--cursor", required=True)
+    answer.add_argument("--sent-title", default="")
+    for command in (mark, answer):
+        command.add_argument("--socket", required=True)
+        command.add_argument("--target", required=True)
     args = parser.parse_args()
     sessions = getattr(args, "session", None) or []
     for value in [sessions] if isinstance(sessions, str) else sessions:
