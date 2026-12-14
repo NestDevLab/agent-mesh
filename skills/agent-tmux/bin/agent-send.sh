@@ -274,7 +274,7 @@ if [[ "$AGENT_NAME" == codex && "$SUBMIT_ONLY" != true ]]; then
     PANE_PID="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
     if [[ "$PANE_PID" =~ ^[1-9][0-9]*$ ]]; then
         REPLY_CURSOR="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply-cursor \
-            --pane-pid "$PANE_PID")" || REPLY_CURSOR=""
+            --pane-pid "$PANE_PID" ${RESULT_TOKEN:+--result-token "$RESULT_TOKEN"})" || REPLY_CURSOR=""
     fi
 fi
 TMPFILE=$(mktemp)

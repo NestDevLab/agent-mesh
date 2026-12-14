@@ -436,7 +436,9 @@ For Codex, `agent-send.sh` prints the final message recorded in the thread's
 rollout, because the pane shows only the last screen of a long reply.
 `REPLY-FROM-PANE` on stderr means no recorded reply was proven to answer this
 send, so the pane text may be incomplete. The proof is the thread lock held by
-the pane, so sessions served by an app-server (`--remote`) always take this path. `REPLY-NOT-EXTRACTED` with exit `0`
+the pane or, without one, the random `--result-token` in the prompt. Sessions
+served by an app-server (`--remote`) hold no lock, so sends without a token
+always take this path there. `REPLY-NOT-EXTRACTED` with exit `0`
 means the turn finished but no text was found. Do not resend. `agent-read.sh`
 shows only the visible screen and cannot recover the rest: take the `threadId`
 from `bridge-launch-record.py show` (above) and read the last finished turn,

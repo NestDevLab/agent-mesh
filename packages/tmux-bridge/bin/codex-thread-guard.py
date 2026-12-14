@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+RESULT_TOKEN = re.compile(r"[a-f0-9]{16}")
 EXIT_ARCHIVED = 3
 EXIT_WRITER = 4
 EXIT_DESKTOP = 6
@@ -257,17 +258,23 @@ def pane_thread(home: Path, pane_pid: int) -> str | None:
 
 
 def reply_cursor(args: argparse.Namespace) -> int:
-    """Before a send, print the pane's thread, the end of its rollouts and the time.
+    """Before a send, print what will prove its reply.
 
-    Exit 1 when no single lock proves the thread, as always behind an app-server.
+    That is the pane's thread and the end of its rollouts, or the result token when
+    no single lock names the thread, as always behind an app-server. Exit 1 with neither.
     """
     home = codex_home()
     thread = pane_thread(home, args.pane_pid)
-    if thread is None:
+    if thread is None and not args.result_token:
         return 1
-    files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)}
-    print(json.dumps({"thread": thread, "files": files, "sinceMs": time.time_ns() // 1_000_000}))
+    files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)} if thread else {}
+    print(json.dumps({"thread": thread, "token": args.result_token, "files": files,
+                      "sinceMs": time.time_ns() // 1_000_000}))
     return 0
+
+
+def record_ms(record: dict) -> float:
+    return datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp() * 1000
 
 
 def started_since(record: dict, since_ms: int) -> bool:
@@ -278,41 +285,87 @@ def started_since(record: dict, since_ms: int) -> bool:
     created = thread_created_ms(record["payload"]["turn_id"])
     if created is None:
         raise ValueError("the turn id has no creation time")
-    written = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp() * 1000
-    return min(created, written) >= since_ms
+    return min(created, record_ms(record)) >= since_ms
 
 
-def recorded_reply(home: Path, cursor: dict, prompt: str) -> str | None:
-    """Final message of the one turn that received the prompt after the cursor.
+def read_turns(lines: list[bytes], prompt: str, since_ms: int) -> tuple[list[str], dict]:
+    """(turns that received the prompt since the send, final message by completed turn)."""
+    wanted, turns, replies = prompt.split(), [], {}
+    for raw in lines:
+        if not raw.endswith(b"\n"):
+            raise ValueError("incomplete record")
+        record = json.loads(raw)
+        if record["type"] != "event_msg":
+            continue
+        payload = record["payload"]
+        if payload["type"] == "item_completed" and payload["item"]["type"] == "UserMessage":
+            text = "".join(part.get("text", "") for part in payload["item"]["content"])
+            if text.split() == wanted and started_since(record, since_ms):
+                turns.append(payload["turn_id"])
+        elif payload["type"] == "task_complete":
+            replies[payload["turn_id"]] = payload.get("last_agent_message")
+    return turns, replies
 
-    Raises ValueError, KeyError or TypeError when the records do not prove it.
-    """
+
+def lines_from(path: Path, offset: int) -> list[bytes]:
+    with path.open("rb") as handle:
+        if path.stat().st_size < offset:
+            raise ValueError("a rollout was truncated")
+        handle.seek(offset)
+        return handle.read().splitlines(keepends=True)
+
+
+def lines_since(path: Path, since_ms: int) -> list[bytes]:
+    """The end of a rollout, reaching back before the send; records are in time order."""
+    size, span = path.stat().st_size, 1 << 20
+    while span < size:
+        lines = lines_from(path, size - span)[1:]
+        if len(lines) > 1 and record_ms(json.loads(lines[0])) < since_ms:
+            return lines
+        span *= 4
+    return lines_from(path, 0)
+
+
+def reply_by_lock(home: Path, cursor: dict, prompt: str, pane_pid: int) -> str | None:
     paths, offsets = live_rollouts(home, cursor["thread"]), cursor["files"]
     if set(offsets) - {str(p) for p in paths}:
         raise ValueError("a rollout disappeared")
-    wanted, turns, replies = prompt.split(), [], {}
-    for path in paths:
-        offset = offsets.get(str(path), 0)
-        with path.open("rb") as handle:
-            if path.stat().st_size < offset:
-                raise ValueError("a rollout was truncated")
-            handle.seek(offset)
-            for raw in handle:
-                if not raw.endswith(b"\n"):
-                    raise ValueError("incomplete record")
-                record = json.loads(raw)
-                if record["type"] != "event_msg":
-                    continue
-                payload = record["payload"]
-                if payload["type"] == "item_completed" and payload["item"]["type"] == "UserMessage":
-                    text = "".join(part.get("text", "") for part in payload["item"]["content"])
-                    if text.split() == wanted and started_since(record, cursor["sinceMs"]):
-                        turns.append(payload["turn_id"])
-                elif payload["type"] == "task_complete":
-                    replies[payload["turn_id"]] = payload.get("last_agent_message")
-    if len(turns) != 1:
-        raise ValueError("the prompt does not identify one turn")
+    lines = [line for p in paths for line in lines_from(p, offsets.get(str(p), 0))]
+    turns, replies = read_turns(lines, prompt, cursor["sinceMs"])
+    if len(turns) != 1 or pane_thread(home, pane_pid) != cursor["thread"]:
+        raise ValueError("the prompt does not identify one turn of the pane's thread")
     return replies.get(turns[0])
+
+
+def reply_by_token(home: Path, cursor: dict, prompt: str) -> str | None:
+    """Only this send can have delivered a prompt that holds its random token.
+
+    A subagent may be handed the same text, so it never counts. Any other second
+    turn with this prompt leaves the reply unproven.
+    """
+    token, since_ms = cursor["token"], cursor["sinceMs"]
+    if not RESULT_TOKEN.fullmatch(token or "") or token not in prompt:
+        raise ValueError("the prompt holds no result token")
+    threads: dict[str, list[bytes]] = {}
+    for path in sorted((home / "sessions").rglob("rollout-*.jsonl"), key=lambda p: p.name):
+        if path.stat().st_mtime_ns // 1_000_000 >= since_ms:
+            threads.setdefault(path.stem[-36:], []).extend(lines_since(path, since_ms))
+    found = []
+    for thread, lines in threads.items():
+        if not any(token.encode() in line for line in lines):
+            continue
+        turns, replies = read_turns(lines, prompt, since_ms)
+        if not turns:
+            continue
+        cwd, child = thread_origin(home, thread)
+        if child:
+            continue
+        if cwd is None:
+            raise ValueError("cannot tell whether the thread is a subagent")
+        found += [replies.get(turn) for turn in turns]
+    if len(found) != 1:
+        raise ValueError("the prompt does not identify one turn")
+    return found[0]
 
 
 def reply(args: argparse.Namespace) -> int:
@@ -323,12 +376,13 @@ def reply(args: argparse.Namespace) -> int:
         if attempt:
             time.sleep(0.3)
         try:
-            text = recorded_reply(home, cursor, prompt)
+            if cursor["thread"]:
+                text = reply_by_lock(home, cursor, prompt, args.pane_pid)
+            else:
+                text = reply_by_token(home, cursor, prompt)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
         if text and text.strip():
-            if pane_thread(home, args.pane_pid) != cursor["thread"]:
-                return 1
             print(text)
             return 0
     return 1
@@ -509,6 +563,7 @@ def main() -> int:
     send.add_argument("--launches", type=Path, required=True)
     mark = sub.add_parser("reply-cursor")
     mark.add_argument("--pane-pid", type=int, required=True)
+    mark.add_argument("--result-token")
     answer = sub.add_parser("reply")
     answer.add_argument("--pane-pid", type=int, required=True)
     answer.add_argument("--cursor", required=True)
