@@ -33,6 +33,7 @@ async function fixture(t, { goal, turn = 'completed', goalError = false } = {}) 
   t.after(() => rm(root, { recursive: true, force: true }));
   const procRoot = join(root, 'proc');
   await mkdir(procRoot);
+  await writeFile(join(procRoot, 'locks'), '');
   const sessions = join(root, 'sessions');
   await mkdir(sessions);
   await writeFile(join(sessions, `rollout-${session}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: session } }) + '\n');
