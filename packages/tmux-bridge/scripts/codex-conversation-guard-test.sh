@@ -40,7 +40,7 @@ CONF
 export AGENT_MESH_AGENTS_DIR="$WORKDIR/agents"
 
 cat > "$WORKDIR/fake-codex.py" <<'PY'
-import datetime, json, os, re, select, sqlite3, sys, termios, textwrap, time, tty, uuid
+import datetime, json, os, re, select, sys, termios, textwrap, time, tty, uuid
 
 view, text, log = sys.argv[1], "", []
 lock = None
@@ -100,6 +100,8 @@ def submit():
         line = "• " + line[2:] if line.startswith("- ") else line
         log.extend(textwrap.wrap(line, 76, initial_indent="  " if number else "› ", subsequent_indent="  "))
     prompt, text = text, ""
+    if view == "served":
+        sys.stdout.write(f"\033]0;{os.path.basename(lock.name)[:29]}...\007")
     draw(working=True)
     time.sleep(2.5)
     token = re.search(r"\[MESH:([0-9a-f]{16})\]", prompt)
@@ -119,15 +121,11 @@ def submit():
     log.extend(["", "• GUARD REPLY", ""])
 
 
-if view in ("own", "other", "served"):
+if view in ("own", "other", "served", "untitled"):
     hold(86_400_000 if view == "other" else 0)
-if view == "served":
-    # An app-server owns the thread: no lock here, and Codex knows the thread.
+if view in ("served", "untitled"):
+    # An app-server owns the thread, so this process holds no lock.
     lock.close()
-    with sqlite3.connect(os.path.join(os.environ["CODEX_HOME"], "state_5.sqlite")) as db:
-        db.execute("CREATE TABLE threads (id TEXT, cwd TEXT)")
-        db.execute("CREATE TABLE thread_spawn_edges (child_thread_id TEXT)")
-        db.execute("INSERT INTO threads VALUES (?, '/work')", (os.path.basename(lock.name)[:-5],))
 tty.setraw(0)
 sys.stdout.write("\033[?1049h\033[?2004h")
 draw()
@@ -145,7 +143,7 @@ while True:
             submit()
     elif view == "trust":
         view = "center"
-    elif view in ("own", "other", "served"):
+    elif view in ("own", "other", "served", "untitled"):
         # Worst case of the real TUI: a newline outside a bracketed paste submits.
         if data.startswith("\033[200~"):
             text += data[6:].split("\033[201~")[0].replace("\r", "\n")
@@ -211,7 +209,7 @@ output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id long --res
 set -e
 [[ "$status" -eq 0 && "$output" == "$answer" ]] || fail "correlated long reply exited $status: $(cat "$WORKDIR/err")"
 
-# Behind an app-server only a result token proves the whole reply.
+# Behind an app-server the pane title names the thread, from the first send on.
 target="$(FAKE_CODEX_VIEW=served "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-served 2>/dev/null)"
 set +e
 output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id served --result-token 89abcdef01234567 \
@@ -220,9 +218,14 @@ set -e
 [[ "$status" -eq 0 && "$output" == "$answer" && "$(cat "$WORKDIR/err")" != *REPLY-* ]] \
     || fail "app-server reply exited $status with '$output': $(cat "$WORKDIR/err")"
 set +e; output="$(send "$target" "Give an unmarked long answer" 2>"$WORKDIR/err")"; status=$?; set -e
+[[ "$status" -eq 0 && "$output" == "$answer" && "$(cat "$WORKDIR/err")" != *REPLY-* ]] \
+    || fail "unmarked app-server reply exited $status with '$output': $(cat "$WORKDIR/err")"
+
+# Without a lock or a title nothing names the thread.
+target="$(FAKE_CODEX_VIEW=untitled "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-untitled 2>/dev/null)"
+set +e; output="$(send "$target" "Give an unproven long answer" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$status" -eq 0 && "$output" != "$answer" && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
     || fail "unproven app-server reply exited $status without a warning: $(cat "$WORKDIR/err")"
-rm "$CODEX_HOME/state_5.sqlite"
 
 # Views that are not a conversation receive neither the paste nor a submit key.
 for view in trust center locked; do
