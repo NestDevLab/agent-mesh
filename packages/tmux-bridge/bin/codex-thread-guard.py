@@ -250,47 +250,94 @@ def send_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def turn_reply(path: Path, prompt: str, since_ms: int) -> str | None:
-    """Final message of the last completed turn that received this prompt since the given time."""
-    wanted, turn, reply = prompt.split(), None, None
-    with path.open("rb") as handle:
-        for raw in handle:
-            if b'"UserMessage"' not in raw and b'"task_complete"' not in raw:
-                continue
-            try:
+def live_rollouts(home: Path, thread: str) -> list[Path]:
+    """Rollout files of a thread, oldest first (their names start with the creation time)."""
+    return sorted((p for p in rollout_files(home / "sessions", thread, True) if p.name.endswith(".jsonl")),
+                  key=lambda p: p.name)
+
+
+def launch_thread(launches: Path, target: str) -> str | None:
+    launch = read_launch(launches, target)[0] if launches.is_file() else None
+    return launch.get("threadId") if launch else None
+
+
+def reply_cursor(args: argparse.Namespace) -> int:
+    """Before a send, print the thread it goes to and where that thread's rollout ends.
+
+    Exit 1 when the pane holds several conversations. The thread is null when an
+    app-server owns it and the launch record does not name it yet.
+    """
+    home = codex_home()
+    held = held_threads(descendants({args.pane_pid}), home)
+    if held:
+        roots = [thread for thread in held if not thread_origin(home, thread)[1]]
+        if len(roots) != 1:
+            return 1
+        thread = roots[0]
+    else:
+        thread = launch_thread(args.launches, args.target)
+    files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)} if thread else {}
+    print(json.dumps({"thread": thread, "files": files, "sinceMs": time.time_ns() // 1_000_000}))
+    return 0
+
+
+def record_ms(record: dict) -> float:
+    return datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).timestamp() * 1000
+
+
+def recorded_reply(home: Path, thread: str, cursor: dict, prompt: str) -> str | None:
+    """Final message of the one turn that received the prompt after the cursor.
+
+    Raises ValueError, KeyError or TypeError when the records do not prove it.
+    """
+    paths, offsets = live_rollouts(home, thread), cursor["files"]
+    if set(offsets) - {str(p) for p in paths}:
+        raise ValueError("a rollout disappeared")
+    wanted, turns, replies = prompt.split(), [], {}
+    for path in paths:
+        offset = offsets.get(str(path), 0)
+        with path.open("rb") as handle:
+            if cursor["thread"] is None and record_ms(json.loads(handle.readline())) < cursor["sinceMs"]:
+                raise ValueError("the thread had turns before this send")
+            if path.stat().st_size < offset:
+                raise ValueError("a rollout was truncated")
+            handle.seek(offset)
+            for raw in handle:
+                if not raw.endswith(b"\n"):
+                    raise ValueError("incomplete record")
                 record = json.loads(raw)
+                if record["type"] != "event_msg":
+                    continue
                 payload = record["payload"]
-                kind = payload["type"]
-                if kind == "item_completed" and payload["item"]["type"] == "UserMessage":
-                    sent = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+                if payload["type"] == "item_completed" and payload["item"]["type"] == "UserMessage":
                     text = "".join(part.get("text", "") for part in payload["item"]["content"])
-                    if sent.timestamp() * 1000 >= since_ms and text.split() == wanted:
-                        turn, reply = payload["turn_id"], None
-                elif kind == "task_complete" and turn and payload["turn_id"] == turn:
-                    reply = payload.get("last_agent_message")
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-    return reply
+                    if text.split() == wanted:
+                        turns.append(payload["turn_id"])
+                elif payload["type"] == "task_complete":
+                    replies[payload["turn_id"]] = payload.get("last_agent_message")
+    if len(turns) != 1:
+        raise ValueError("the prompt does not identify one turn")
+    return replies.get(turns[0])
 
 
 def reply(args: argparse.Namespace) -> int:
-    """Print the recorded reply to the prompt on stdin; exit 1 unless exactly one thread has it."""
-    prompt, home = sys.stdin.read(), codex_home()
-    threads = held_threads(descendants({args.pane_pid}), home)
-    if args.launches.is_file():
-        launch, _ = read_launch(args.launches, args.target)
-        if launch and launch.get("threadId"):
-            threads.add(launch["threadId"])
-    found = []
-    for thread in threads:
-        for path in rollout_files(home / "sessions", thread, True):
-            if path.name.endswith(".jsonl"):
-                found.append(turn_reply(path, prompt, args.since_ms))
-    found = [text for text in found if text and text.strip()]
-    if len(found) != 1:
+    """Print the recorded reply to the prompt on stdin; exit 1 when it is not proven."""
+    prompt, home, cursor = sys.stdin.read(), codex_home(), json.loads(args.cursor)
+    thread = cursor["thread"] or launch_thread(args.launches, args.target)
+    if not thread:
         return 1
-    print(found[0])
-    return 0
+    for attempt in range(5):
+        # The last records may still be on their way to disk.
+        if attempt:
+            time.sleep(0.3)
+        try:
+            text = recorded_reply(home, thread, cursor, prompt)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if text and text.strip():
+            print(text)
+            return 0
+    return 1
 
 
 TURN_END = {"task_complete", "turn_aborted"}
@@ -466,11 +513,14 @@ def main() -> int:
     send.add_argument("--target", required=True)
     send.add_argument("--pane-pid", type=int, required=True)
     send.add_argument("--launches", type=Path, required=True)
+    mark = sub.add_parser("reply-cursor")
+    mark.add_argument("--target", required=True)
+    mark.add_argument("--pane-pid", type=int, required=True)
+    mark.add_argument("--launches", type=Path, required=True)
     answer = sub.add_parser("reply")
     answer.add_argument("--target", required=True)
-    answer.add_argument("--pane-pid", type=int, required=True)
     answer.add_argument("--launches", type=Path, required=True)
-    answer.add_argument("--since-ms", type=int, required=True)
+    answer.add_argument("--cursor", required=True)
     args = parser.parse_args()
     sessions = getattr(args, "session", None) or []
     for value in [sessions] if isinstance(sessions, str) else sessions:
@@ -478,7 +528,7 @@ def main() -> int:
             parser.error("--session contains unsafe characters")
     commands = {"resume-check": resume_check, "pane-scan": pane_scan, "release-verify": release_verify,
                 "served": served, "send-check": send_check,
-                "reply": reply, "quiesce": quiesce}
+                "reply-cursor": reply_cursor, "reply": reply, "quiesce": quiesce}
     return commands[args.command](args)
 
 

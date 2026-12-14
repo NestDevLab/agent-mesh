@@ -434,9 +434,17 @@ checked there.
 
 For Codex, `agent-send.sh` prints the final message recorded in the thread's
 rollout, because the pane shows only the last screen of a long reply.
-`REPLY-FROM-PANE` on stderr means no recorded reply was found and the pane text
-may be incomplete. `REPLY-NOT-EXTRACTED` with exit `0` means the turn finished
-but neither source gave its text. Use `agent-read.sh --full`; do not resend.
+`REPLY-FROM-PANE` on stderr means no recorded reply was proven to answer this
+send, so the pane text may be incomplete. `REPLY-NOT-EXTRACTED` with exit `0`
+means the turn finished but no text was found. Do not resend. `agent-read.sh`
+shows only the visible screen and cannot recover the rest: take the `threadId`
+from `bridge-launch-record.py show` (above) and read the last finished turn,
+after checking that it is yours:
+
+```bash
+grep '"task_complete"' "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*"$THREAD_ID".jsonl \
+  | tail -n 1 | jq -r .payload.last_agent_message
+```
 
 ```bash
 state=$($BIN/agent-wait.sh --agent claude "$TARGET" --timeout 300 --poll 8 --stall 180)

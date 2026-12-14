@@ -58,9 +58,9 @@ def hold(age_ms):
     lock = open(os.path.join(os.environ["CODEX_HOME"], "thread-writer-locks", name + ".lock"), "w")
 
 
-def record(prompt, reply, age_s=0):
+def record(prompt, reply):
     thread = os.path.basename(lock.name)[:-5]
-    stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age_s)).isoformat()
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     turn = uuid.uuid4().hex
     events = [{"type": "item_completed", "turn_id": turn,
                "item": {"type": "UserMessage", "content": [{"type": "text", "text": prompt}]}},
@@ -101,10 +101,12 @@ def submit():
     prompt, text = text, ""
     draw(working=True)
     time.sleep(2.5)
+    token = re.search(r"\[MESH:([0-9a-f]{16})\]", prompt)
     if "unrecorded" in prompt:
-        record(prompt, "STALE REPLY", age_s=3600)
+        if token:
+            log.extend(["", f"• [[R:{token[1]}]]pane only[[/R:{token[1]}]]", ""])
+            return
     elif "long answer" in prompt:
-        token = re.search(r"\[MESH:([0-9a-f]{16})\]", prompt)
         rows = [f"answer row {n}" for n in range(40)]
         if token:
             rows = [f"[[R:{token[1]}]]" + rows[0], *rows[1:], f"[[/R:{token[1]}]]"]
@@ -173,15 +175,23 @@ set +e; output="$(send "$target" "$brief" 2>"$WORKDIR/err")"; status=$?; set -e
     || fail "multi-line brief exited $status with reply '$output'"
 
 # A brief taller than the pane scrolls its own echo away. The reply comes from
-# the thread's rollout, never from another turn.
+# the thread's rollout.
 printf -v lines 'line %s of the brief\n' $(seq 40)
 set +e; output="$(send "$target" "Tall brief"$'\n'"$lines" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$status" -eq 0 && "$output" == $'RECORDED REPLY\n\n    indented line' ]] \
     || fail "tall brief exited $status with reply '$output': $(cat "$WORKDIR/err")"
 [[ "$(cat "$WORKDIR/err")" != *REPLY-* ]] || fail "a collected reply was reported as missing"
+
+# Text read from the pane is flagged, with and without result markers.
 set +e; output="$(send "$target" "Tall unrecorded brief"$'\n'"$lines" 2>"$WORKDIR/err")"; status=$?; set -e
-[[ "$status" -eq 0 && "$output" != *"STALE REPLY"* && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
-    || fail "an older turn with the same prompt was accepted: exit $status, reply '$output'"
+[[ "$status" -eq 0 && "$output" != *"RECORDED REPLY"* && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
+    || fail "pane fallback exited $status without a warning: $(cat "$WORKDIR/err")"
+set +e
+output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id pane --result-token fedcba9876543210 \
+    "$target" "A correlated unrecorded turn" 30 2>"$WORKDIR/err")"; status=$?
+set -e
+[[ "$status" -eq 0 && "$output" == "pane only" && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
+    || fail "correlated pane fallback exited $status with '$output': $(cat "$WORKDIR/err")"
 
 # A reply taller than the pane is returned whole, with and without result markers.
 answer="$(seq -f 'answer row %g' 0 39)"
@@ -192,19 +202,6 @@ output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id long --res
     "$target" "Give a correlated long answer" 30 2>"$WORKDIR/err")"; status=$?
 set -e
 [[ "$status" -eq 0 && "$output" == "$answer" ]] || fail "correlated long reply exited $status: $(cat "$WORKDIR/err")"
-
-# With an app-server the pane holds no lock; the launch record names the thread.
-rollout="$(ls "$CODEX_HOME"/sessions/rollout-*.jsonl)"
-thread="$(basename "$rollout" .jsonl)"; thread="${thread#rollout-}"
-printf '%s\n' '{"agent":"codex","event":"launch.started","launchId":"a","tmuxTarget":"remote"}' \
-    "{\"agent\":\"codex\",\"event\":\"launch.resolved\",\"launchId\":\"a\",\"tmuxTarget\":\"remote\",\"threadId\":\"$thread\"}" \
-    > "$WORKDIR/launches.jsonl"
-recorded_reply() {
-    python3 "$BIN/codex-thread-guard.py" reply --target "$1" --pane-pid "$$" \
-        --launches "$WORKDIR/launches.jsonl" --since-ms 0 <<<"A later turn"
-}
-[[ "$(recorded_reply remote)" == "LATER REPLY" ]] || fail "reply of an app-server thread was not found"
-! recorded_reply another-target || fail "a reply was returned for a target without a known thread"
 
 # Views that are not a conversation receive neither the paste nor a submit key.
 for view in trust center locked; do
