@@ -71,7 +71,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
   const env = { ...process.env, HOME: root, CODEX_HOME: join(root, '.codex'), CODEX_SESSION_ROOT: sessions,
     CODEX_BIN: codex, SYNTHETIC_QUEUE_CALLS: calls, CODEX_REMOTE_SOCK: sock, CODEX_NO_REMOTE: '',
-    AGENT_WRITER_PROC_ROOT: procRoot, MESH_COMMS_STATE: join(root, 'comms'), AGENT_FALLBACK_STATE: join(root, 'fallback'), AGENT_STEER_TIMEOUT_MS: mode === 'timeout' ? '300' : '3000' };
+    PYTHONDONTWRITEBYTECODE: '1', AGENT_WRITER_PROC_ROOT: procRoot, MESH_COMMS_STATE: join(root, 'comms'), AGENT_FALLBACK_STATE: join(root, 'fallback'), AGENT_STEER_TIMEOUT_MS: mode === 'timeout' ? '300' : '3000' };
   delete env.MESH_COMMS_REPLAY_FD;
   async function run(command, args) {
     try { return { code: 0, ...await exec(command, args, { env, timeout: 10000 }) }; }
