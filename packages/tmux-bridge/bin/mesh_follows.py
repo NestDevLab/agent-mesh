@@ -142,17 +142,26 @@ def result_policy(event, activity, owners, parents, relations, now, settle, maxi
     if type(started) not in (int, float) or not math.isfinite(started) or not 0 < started <= now:
         return None, anchor
     if started > event['time']:
-        return 'responsible-resumed', anchor
+        return ('responsible-resumed' if event.get('turn_kind') in {'REPLY', 'NOREPLY'} else None), anchor
     if type(ended) in (int, float) and math.isfinite(ended) and event['time'] < ended <= now:
         completed = max(anchor, ended)
         # Only the Codex native adapter has verified in-turn completion delivery.
         if (isinstance(relations.get(event['source_session']), dict) and relations[event['source_session']].get(parent) == 'native'
                 and event['source_session'].startswith('codex:') and parent.startswith('codex:')
-                and event.get('turn_kind') in {'REPLY', 'NOREPLY', 'ERROR'}
+                and event.get('turn_kind') in {'REPLY', 'NOREPLY'}
                 and (now >= completed + settle or now >= anchor + maximum)):
             return 'responsible-turn-completed', completed
         return None, completed
     return None, anchor
+
+
+def receipt_audit(event, activity, parents, reason):
+    """Snapshot a new receipt's delay for the existing cycle report/journal view."""
+    if reason != 'responsible-resumed':
+        return None
+    parent, = parents[event['source_session']]
+    return {'event_id': event['event_id'], 'responsible': parent,
+            'delay_seconds': activity[parent]['last_started'] - event['time']}
 
 
 def wake_delay(events, activity, owners, now, settle, *, parents=None, relations=None, maximum=1800):

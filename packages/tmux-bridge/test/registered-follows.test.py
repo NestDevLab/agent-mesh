@@ -212,7 +212,43 @@ class Follows(unittest.TestCase):
         listed=self.b.events()
         self.assertEqual(len(listed),1)
         self.assertEqual(listed[0]['event']['receipt_reason'],'responsible-resumed')
+        self.assertEqual(report['events']['receipt_audits'][0]['delay_seconds'],1)
         self.assertEqual(self.b.store.show('events')['latest_run']['attempts'],0)
+
+    def test_question_and_error_parent_resume_do_not_suppress_delivery(self):
+        for kind in ('QUESTION','ERROR'):
+            with self.subTest(kind=kind):
+                b=safety.fixture.TurnEvents('test_duplicate_fact_and_append_crash_replay');b.setUp()
+                try:
+                    b.graph['links']=[{'session':b.fact()['ref'],'ref':safety.fixture.ITEM,'until':None}]
+                    at=datetime.fromtimestamp(10,timezone.utc).isoformat()
+                    observe_turn(b.fact(kind=kind,timestamp=at),b.catalog,b.graph,event_entries(b.store),b.groups,{},10)
+                    b.reserve(11)
+                    original=self.b;self.s.b=b
+                    try:
+                        _,config=self.s.config();self.s.context(config,11)
+                        path=b.root/'event-snapshot.json';snapshot=c.read(path)
+                        snapshot.update(parents={b.fact()['ref']:[self.owner]},activity={self.owner:{'last_started':11,'last_completed':11.5,'active':False}});c.save(path,snapshot)
+                        with patch('mesh_schedule_dispatch.native_transport',return_value={'status':'unavailable','attempted':False}) as transport:
+                            report=self.s.cycle(config,12)
+                        self.assertTrue(transport.called)
+                        self.assertNotEqual(report['schedules']['delivery']['status'],'suppressed')
+                        self.assertFalse(b.events()[0]['event']['receipt'])
+                    finally:self.s.b=original
+                finally:b.doCleanups()
+
+    def test_scan_and_delivery_receipt_delay_exposed_in_existing_cycle_view(self):
+        self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
+        at=datetime.fromtimestamp(10,timezone.utc).isoformat()
+        observe_turn(self.b.fact(timestamp=at),self.b.catalog,self.b.graph,event_entries(self.b.store),self.b.groups,{},10)
+        _,config=self.s.config();self.s.context(config,410)
+        path=self.b.root/'event-snapshot.json';snapshot=c.read(path)
+        snapshot.update(parents={self.child:[self.owner]},activity={self.owner:{'last_started':410,'last_completed':410,'active':False}});c.save(path,snapshot)
+        report=self.s.cycle(config,410,deliver=False)
+        audit=report['events']['receipt_audits'][0]
+        self.assertEqual(audit['delay_seconds'],400)
+        self.assertEqual(audit['event_id'],self.b.groups.find_event(GroupActor(manage=True),audit['event_id'])['event_id'])
+        self.assertEqual(c.read(config['state'])['last_cycle']['events']['receipt_audits'],[audit])
 
     def test_missing_typed_batch_stays_pending_without_transport(self):
         from mesh_group_store import GroupStore

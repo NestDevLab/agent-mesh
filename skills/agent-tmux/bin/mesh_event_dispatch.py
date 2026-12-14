@@ -150,7 +150,7 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     return True
 
 
-def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None, blocked_items=None, catalog=None, activity=None, parents=None, relations=None):
+def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None, blocked_items=None, catalog=None, activity=None, parents=None, relations=None, receipt_audits=None):
     reserved, cache, deadline = [], {}, min(time.monotonic() + 4, deadline if deadline is not None else float('inf'))
     def bounded_reader(ref):
         if ref not in cache:
@@ -172,7 +172,7 @@ def scan_events(config, registry, entries, groups, now, errors, reader, *, deadl
             cursor = bookmark['cursor']
             events = groups.item_events(GroupActor(manage=True), entry['item_ref'], after=cursor)
             pending_count, last_event = groups.event_summary(GroupActor(manage=True), None, entry['item_ref'], cursor)
-            from mesh_follows import wake_delay, result_policy
+            from mesh_follows import wake_delay, result_policy, receipt_audit
             settle = config.get('event_settle_seconds', 300)
             if type(settle) is not int or not 0 <= settle <= 3600:
                 raise ValueError('invalid event_settle_seconds')
@@ -185,7 +185,10 @@ def scan_events(config, registry, entries, groups, now, errors, reader, *, deadl
                 event = row['event']
                 receipt, _ = result_policy(event, activity or {}, owners, parents or {}, relations or {}, now, settle, maximum)
                 if receipt:
+                    audit = receipt_audit(event, activity or {}, parents or {}, receipt)
                     groups.event_receipt(GroupActor(manage=True), event['event_id'], receipt)
+                    if audit is not None and receipt_audits is not None:
+                        receipt_audits.append(audit)
                     event['receipt'] = True
                     changed = True
             if changed:

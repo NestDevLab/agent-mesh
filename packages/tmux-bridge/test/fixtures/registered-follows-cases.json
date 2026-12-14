@@ -14,5 +14,12 @@
   {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "unverified-native-child-runtime", "child": "claude:child"},
   {"activity": {}, "case": "named-target-resumed-still-wakes", "child_activity": {"last_started": 200}, "recorded": false},
   {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "native-question-needs-wake", "turn_kind": "QUESTION"},
-  {"activity": {"last_started": 200}, "ambiguous": true, "case": "ambiguous-parents-never-receipt"}
+  {"activity": {"last_started": 200}, "ambiguous": true, "case": "ambiguous-parents-never-receipt"},
+  {"activity": {"active": false, "last_started": 200}, "case": "question-parent-resumed-must-wake", "turn_kind": "QUESTION"},
+  {"activity": {"active": false, "last_started": 200}, "case": "error-parent-resumed-must-wake", "turn_kind": "ERROR"},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "error-native-completion-must-wake", "turn_kind": "ERROR"},
+  {"activity": {"active": false, "last_started": 200}, "case": "unknown-kind-parent-resumed-must-wake", "turn_kind": null},
+  {"activity": {}, "case": "question-child-resumed-receipt", "child_activity": {"last_started": 200}, "receipt": "child-resumed", "turn_kind": "QUESTION"},
+  {"activity": {}, "case": "error-child-resumed-receipt", "child_activity": {"last_started": 200}, "receipt": "child-resumed", "turn_kind": "ERROR"},
+  {"activity": {"active": false, "last_started": 500}, "case": "noreply-parent-resumed-unchanged", "receipt": "responsible-resumed", "turn_kind": "NOREPLY"}
 ]

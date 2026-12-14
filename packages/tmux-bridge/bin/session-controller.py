@@ -22,7 +22,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mesh_schedule_store import ScheduleStore
 from mesh_group_store import GroupStore, GroupActor
-from mesh_follows import registrations, fact_time, wake_delay, result_policy, follow_candidates
+from mesh_follows import registrations, fact_time, wake_delay, result_policy, receipt_audit, follow_candidates
 from mesh_event_dispatch import attribution, event_entries, identities, observe_turn, reduced_graph, scan_events
 from mesh_schedule_dispatch import NATIVE_CYCLE_SECONDS, deliver_one, scan_schedules
 
@@ -661,6 +661,7 @@ def step(config, deliver=True, now=None):
             return False
     blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                      for ref, info in ps.get('blocked_event_items', {}).items()}
+    receipt_audits = []
     def event_guard(entry, run):
         if groups is None:
             return None  # unavailable activity remains unknown, never an inferred busy state
@@ -681,7 +682,10 @@ def step(config, deliver=True, now=None):
             identity = event['event_id']
             receipt, _ = result_policy(event, activity, owners, parents, relations, now, settle, maximum)
             if receipt:
+                audit = receipt_audit(event, activity, parents, receipt)
                 groups.event_receipt(GroupActor(manage=True), identity, receipt)
+                if audit is not None:
+                    receipt_audits.append(audit)
                 event['receipt'] = True
             if event and not event['receipt']:
                 events.append({'event': event})
@@ -768,8 +772,10 @@ def step(config, deliver=True, now=None):
             return read_item(config['mesh_bin'], ref, min(2, max(0.1, cycle_budget['deadline'] - time.monotonic() - 1)))
         blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                          for ref, info in ps.get('blocked_event_items', {}).items()}
-        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items, catalog=catalog, activity=activity, parents=parents, relations=relations),
+        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items, catalog=catalog, activity=activity, parents=parents, relations=relations, receipt_audits=receipt_audits),
                             'diagnostics': state.get('event_diagnostics', {})}
+    if receipt_audits:
+        report.setdefault('events', {})['receipt_audits'] = receipt_audits
     held = {}
     for ps in state['projects'].values():
         for source, row in ps.get('held_event_sources', {}).items():
