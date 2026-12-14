@@ -43,7 +43,8 @@ trap cleanup EXIT INT TERM
 cat > "$TMUX_WRAPPER" <<'TMUX'
 #!/bin/sh
 if [ "$#" -ge 6 ] && [ "$3" = send-keys ]; then
-    printf '%s\t%s\t%s\n' "$5" "$6" "${7:-}" >> "${FAKE_TMUX_TRUST_LOG:?}"
+    name="$("${FAKE_TMUX_REAL:?}" "$1" "$2" display-message -p -t "$5" '#{session_name}')"
+    printf '%s\t%s\t%s\n' "$name" "$6" "${7:-}" >> "${FAKE_TMUX_TRUST_LOG:?}"
 fi
 exec "${FAKE_TMUX_REAL:?}" "$@"
 TMUX

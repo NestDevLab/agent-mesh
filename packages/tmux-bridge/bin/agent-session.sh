@@ -335,6 +335,14 @@ _codex_trust_dialog_default() {
     [[ "$selected" =~ $first_option_pattern ]]
 }
 
+# Codex draws its composer before it has loaded the folder. Until then only the
+# shortcuts hint is below it, and a trust dialog can still replace it.
+_codex_still_loading() {
+    local tail
+    tail="$(printf '%s\n' "$1" | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -n 2)"
+    [[ "$tail" == *─$'\n''  ? for shortcuts' ]]
+}
+
 _claude_trust_dialog_visible() {
     local output="$1"
     [[ "$output" == *"Quick safety check: Is this a project you created or one you trust?"* \
@@ -362,13 +370,19 @@ _claude_trust_dialog_selection() {
     fi
 }
 
+# The target is a tmux session id: a name also matches any longer name once its
+# own session is gone, and these checks type into the target or close it.
 _wait_for_ready() {
     local target="$1" max_wait="${2:-30}" elapsed=0 out selection verified
     local claude_trust_confirmed="false"
     local claude_trust_unrecognized="false"
+    local loading="false"
     while [[ $elapsed -lt $max_wait ]]; do
         sleep 1; elapsed=$(( elapsed + 1 ))
-        out=$(mtmux capture-pane -t "$target" -p 2>/dev/null)
+        out=$(mtmux capture-pane -t "$target" -p 2>/dev/null) || {
+            echo "ERROR: new session '$TARGET' disappeared before it was ready" >&2
+            return 2
+        }
         # Auto-confirm cwd picker if the agent shows one
         if [[ "$AGENT_HAS_CWD_PICKER" == "true" ]] && echo "$out" | grep -q "$AGENT_PICKER_PATTERN"; then
             mtmux send-keys -t "$target" "" Enter
@@ -403,17 +417,29 @@ _wait_for_ready() {
         # Codex's current dialog is auto-confirmed only while its default first
         # option is visibly selected.
         if [[ "${AGENT_TRUST_DIALOG_KIND:-}" == "codex" ]] && _codex_trust_dialog_default "$out"; then
+            if [[ "$loading" == "true" ]]; then
+                echo "ERROR: Codex asked to trust the folder of '$TARGET' after showing its prompt; nothing was confirmed. Open Codex in that folder, answer the question, then launch again" >&2
+                return 2
+            fi
             mtmux send-keys -t "$target" "" Enter
             continue
         fi
         mesh_pane_not_conversation "$out" && continue
         # Idle prompt visible → ready
         if echo "$out" | grep -qE "$AGENT_IDLE_PATTERN|${AGENT_PROMPT_CHAR}"; then
+            if [[ "${AGENT_TRUST_DIALOG_KIND:-}" == "codex" ]] && _codex_still_loading "$out"; then
+                loading="true"
+                continue
+            fi
             return 0
         fi
     done
     if mesh_pane_not_conversation "${out:-}"; then
-        echo "ERROR: '$target' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); refusing to use it" >&2
+        echo "ERROR: '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); refusing to use it" >&2
+        return 2
+    fi
+    if [[ "${AGENT_TRUST_DIALOG_KIND:-}" == "codex" ]] && _codex_still_loading "${out:-}"; then
+        echo "ERROR: Codex was still loading the folder of '$TARGET' after ${max_wait}s; the new session was closed" >&2
         return 2
     fi
     if [[ "$claude_trust_unrecognized" == "true" ]]; then
@@ -425,7 +451,7 @@ _wait_for_ready() {
 
 _wait_for_ready_or_warn() {
     local target="$1" status
-    if _wait_for_ready "$target" 30; then
+    if _wait_for_ready "$target" "${AGENT_READY_TIMEOUT:-30}"; then
         return 0
     else
         status=$?
@@ -434,7 +460,7 @@ _wait_for_ready_or_warn() {
         mtmux kill-session -t "$target" 2>/dev/null || true
         return 2
     fi
-    echo "WARN: session '$target' may not be fully ready yet" >&2
+    echo "WARN: session '$TARGET' may not be fully ready yet" >&2
     return 0
 }
 
@@ -458,7 +484,7 @@ _require_resumed_ready() {
     else
         return 0
     fi
-    echo "ERROR: resumed session '$target' is not ready (reason=$reason); no prompt was sent" >&2
+    echo "ERROR: resumed session '$TARGET' is not ready (reason=$reason); no prompt was sent" >&2
     if [[ "$created" == "true" ]]; then
         mtmux kill-session -t "$target" 2>/dev/null || true
     fi
@@ -645,7 +671,8 @@ if [[ "$GOVERNED_CHILD" != "true" && "$AUTO_LIMEN_UNAVAILABLE" != "true" && ( -n
     if mesh_has_target "$TARGET"; then
         echo "WARN: Limen governed launch ended after target creation; retaining existing session" >&2
         # The child may have been stopped before its own readiness check ended.
-        _wait_for_ready_or_warn "$TARGET" || exit $?
+        TMUX_ID="$(mtmux display-message -p -t "=$TARGET:" '#{session_id}')" || exit 2
+        _wait_for_ready_or_warn "$TMUX_ID" || exit $?
         _print_attach_hint
         echo "$TARGET"
         exit 0
@@ -753,21 +780,21 @@ case "$cmd" in
         fi
         RESUME_CMD="${AGENT_RESUME_CMD//\{SESSION_ID\}/$SESSION_ID}$RESUME_CWD_CMD$LAUNCH_OPTION_CMD$EXTRA_CMD${PRESERVED_OPTIONS:+ $PRESERVED_OPTIONS}"
         if [[ "${AGENT_RESUME_IN_SESSION_CWD:-false}" == "true" ]]; then
-            mtmux new-session -d -s "$TARGET" -c "$RESUME_CWD"
+            TMUX_ID="$(mtmux new-session -d -P -F '#{session_id}' -s "$TARGET" -c "$RESUME_CWD")"
         else
-            mtmux new-session -d -s "$TARGET"
+            TMUX_ID="$(mtmux new-session -d -P -F '#{session_id}' -s "$TARGET")"
         fi
         mesh_tmux_harden
-        mtmux send-keys -t "$TARGET" "$RESUME_CMD" Enter
-        _wait_for_ready_or_warn "$TARGET"
-        _require_resumed_ready "$TARGET" true
+        mtmux send-keys -t "$TMUX_ID" "$RESUME_CMD" Enter
+        _wait_for_ready_or_warn "$TMUX_ID"
+        _require_resumed_ready "$TMUX_ID" true
         SESSION_FILE="$(_session_file "$SESSION_ID")"
         RESUME_CWD=""
         if [[ -n "$SESSION_FILE" ]]; then
             RESUME_CWD="$(eval "$AGENT_SESSION_CWD_EXTRACTOR \"$SESSION_FILE\"" 2>/dev/null || true)"
         fi
         mesh_launch_record_start "$AGENT_NAME" "$TARGET" "$RESUME_CWD" "${MESH_GRAPH_ROLE_PROFILE:-$SESSION_PROFILE}" "$SESSION_ID" "$ROUTE_STATUS" "$ROUTE_REASON" "$LAUNCHED_AT_MS" \
-            || { mtmux kill-session -t "$TARGET" 2>/dev/null || true; echo "ERROR: launch record failed for '$TARGET'; new target removed" >&2; exit 1; }
+            || { mtmux kill-session -t "$TMUX_ID" 2>/dev/null || true; echo "ERROR: launch record failed for '$TARGET'; new target removed" >&2; exit 1; }
         mesh_graph_register_session "$AGENT_NAME" "$TARGET" "$RESUME_CWD" "${MESH_GRAPH_ROLE_PROFILE:-$SESSION_PROFILE}" "$SESSION_TITLE" "resumed session" "$SESSION_ID" \
             >/dev/null || echo "WARN: graph registration failed for '$TARGET'" >&2
         _mesh_ensure_group "$TARGET"
@@ -795,21 +822,21 @@ case "$cmd" in
 
         _print_launch_warning
         LAUNCHED_AT_MS="$(date +%s%3N)"
-        mtmux new-session -d -s "$TARGET" -c "$CWD"
+        TMUX_ID="$(mtmux new-session -d -P -F '#{session_id}' -s "$TARGET" -c "$CWD")"
         mesh_tmux_harden
         # {CWD} placeholder lets an agent conf pin the working root (e.g. codex --cd).
         # Required in remote mode, where the agent's app-server ignores `tmux -c` and
         # would otherwise land in the server's own cwd. No-op for confs without {CWD}.
         NEW_CMD="${AGENT_NEW_CMD//\{CWD\}/$CWD}$LAUNCH_OPTION_CMD$EXTRA_CMD"
-        mtmux send-keys -t "$TARGET" "$NEW_CMD" Enter
-        _wait_for_ready_or_warn "$TARGET"
-        _require_resumed_ready "$TARGET" true
+        mtmux send-keys -t "$TMUX_ID" "$NEW_CMD" Enter
+        _wait_for_ready_or_warn "$TMUX_ID"
+        _require_resumed_ready "$TMUX_ID" true
         if [[ -n "$SESSION_TITLE" ]]; then
             title_file="$(mesh_pending_title_file "$TARGET")"
             ( umask 077; printf '%s' "$SESSION_TITLE" > "$title_file" )
         fi
         mesh_launch_record_start "$AGENT_NAME" "$TARGET" "$CWD" "${MESH_GRAPH_ROLE_PROFILE:-$SESSION_PROFILE}" "" "$ROUTE_STATUS" "$ROUTE_REASON" "$LAUNCHED_AT_MS" \
-            || { mtmux kill-session -t "$TARGET" 2>/dev/null || true; echo "ERROR: launch record failed for '$TARGET'; new target removed" >&2; exit 1; }
+            || { mtmux kill-session -t "$TMUX_ID" 2>/dev/null || true; echo "ERROR: launch record failed for '$TARGET'; new target removed" >&2; exit 1; }
         mesh_graph_register_session "$AGENT_NAME" "$TARGET" "$CWD" "${MESH_GRAPH_ROLE_PROFILE:-$SESSION_PROFILE}" "$SESSION_TITLE" "new session" \
             >/dev/null || echo "WARN: graph registration failed for '$TARGET'" >&2
         _mesh_ensure_group "$TARGET"
