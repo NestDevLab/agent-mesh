@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -199,6 +200,25 @@ def thread_origin(home: Path, thread: str) -> tuple[str | None, bool]:
         return None, False
 
 
+def read_launch(launches: Path, target: str) -> tuple[dict | None, dict]:
+    """(latest launch of the target, target by resolved thread id)."""
+    launch, resolved = None, {}
+    for line in launches.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("agent") != "codex":
+            continue
+        if event.get("event") == "launch.started" and event.get("tmuxTarget") == target:
+            launch = event
+        if event.get("threadId"):
+            resolved[event["threadId"]] = event.get("tmuxTarget")
+            if launch and event.get("launchId") == launch.get("launchId"):
+                launch = {**launch, "threadId": event["threadId"]}
+    return launch, resolved
+
+
 def send_check(args: argparse.Namespace) -> int:
     """Refuse a send when the pane's process holds a thread its launch did not open.
 
@@ -208,20 +228,7 @@ def send_check(args: argparse.Namespace) -> int:
     held = held_threads(descendants({args.pane_pid}), home)
     if not held or not args.launches.is_file():
         return 0
-    launch, resolved = None, {}
-    for line in args.launches.read_text(encoding="utf-8").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or event.get("agent") != "codex":
-            continue
-        if event.get("event") == "launch.started" and event.get("tmuxTarget") == args.target:
-            launch = event
-        if event.get("threadId"):
-            resolved[event["threadId"]] = event.get("tmuxTarget")
-            if launch and event.get("launchId") == launch.get("launchId"):
-                launch = {**launch, "threadId": event["threadId"]}
+    launch, resolved = read_launch(args.launches, args.target)
     if launch is None:
         return 0
     for thread in sorted(held - {launch.get("threadId")}):
@@ -240,6 +247,49 @@ def send_check(args: argparse.Namespace) -> int:
         print(f"ERROR: target '{args.target}' is attached to Codex thread '{thread}', which {reason}",
               file=sys.stderr)
         return EXIT_WRITER
+    return 0
+
+
+def turn_reply(path: Path, prompt: str, since_ms: int) -> str | None:
+    """Final message of the last completed turn that received this prompt since the given time."""
+    wanted, turn, reply = prompt.split(), None, None
+    with path.open("rb") as handle:
+        for raw in handle:
+            if b'"UserMessage"' not in raw and b'"task_complete"' not in raw:
+                continue
+            try:
+                record = json.loads(raw)
+                payload = record["payload"]
+                kind = payload["type"]
+                if kind == "item_completed" and payload["item"]["type"] == "UserMessage":
+                    sent = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+                    text = "".join(part.get("text", "") for part in payload["item"]["content"])
+                    if sent.timestamp() * 1000 >= since_ms and text.split() == wanted:
+                        turn, reply = payload["turn_id"], None
+                elif kind == "task_complete" and turn and payload["turn_id"] == turn:
+                    reply = payload.get("last_agent_message")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return reply
+
+
+def reply(args: argparse.Namespace) -> int:
+    """Print the recorded reply to the prompt on stdin; exit 1 unless exactly one thread has it."""
+    prompt, home = sys.stdin.read(), codex_home()
+    threads = held_threads(descendants({args.pane_pid}), home)
+    if args.launches.is_file():
+        launch, _ = read_launch(args.launches, args.target)
+        if launch and launch.get("threadId"):
+            threads.add(launch["threadId"])
+    found = []
+    for thread in threads:
+        for path in rollout_files(home / "sessions", thread, True):
+            if path.name.endswith(".jsonl"):
+                found.append(turn_reply(path, prompt, args.since_ms))
+    found = [text for text in found if text and text.strip()]
+    if len(found) != 1:
+        return 1
+    print(found[0])
     return 0
 
 
@@ -416,6 +466,11 @@ def main() -> int:
     send.add_argument("--target", required=True)
     send.add_argument("--pane-pid", type=int, required=True)
     send.add_argument("--launches", type=Path, required=True)
+    answer = sub.add_parser("reply")
+    answer.add_argument("--target", required=True)
+    answer.add_argument("--pane-pid", type=int, required=True)
+    answer.add_argument("--launches", type=Path, required=True)
+    answer.add_argument("--since-ms", type=int, required=True)
     args = parser.parse_args()
     sessions = getattr(args, "session", None) or []
     for value in [sessions] if isinstance(sessions, str) else sessions:
@@ -423,7 +478,7 @@ def main() -> int:
             parser.error("--session contains unsafe characters")
     commands = {"resume-check": resume_check, "pane-scan": pane_scan, "release-verify": release_verify,
                 "served": served, "send-check": send_check,
-                "quiesce": quiesce}
+                "reply": reply, "quiesce": quiesce}
     return commands[args.command](args)
 
 
