@@ -3,9 +3,10 @@
 
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { inspectCodexWriters } from "./codex-writer-ownership.mjs";
 import { waitForOwnedCodexThread } from "./codex-owned-pane.mjs";
 import { inspectClaudeSessionOwnership } from "./claude-session-ownership.mjs";
 
@@ -18,6 +19,7 @@ const { values } = parseArgs({
     "owned-pane-pid": { type: "string" },
     cwd: { type: "string" },
     json: { type: "boolean", default: false },
+    "require-complete": { type: "boolean", default: false },
     "require-single": { type: "boolean", default: false },
     "require-free": { type: "boolean", default: false },
     "require-kind": { type: "string" },
@@ -30,7 +32,7 @@ const { values } = parseArgs({
 
 if (values.help) {
   console.log(`Usage:
-  session-writer-status.mjs --agent codex|claude --session <ID> [--json]
+  session-writer-status.mjs --agent codex|claude --session <ID> [--json] [--require-complete]
   session-writer-status.mjs --agent claude --session <ID> --require-single
   session-writer-status.mjs --agent claude --session <ID> --require-free
   session-writer-status.mjs --agent claude --session <ID> --require-kind claude-desktop
@@ -58,13 +60,18 @@ if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) fail("--session contains unsafe charact
 if (agent !== "codex" && agent !== "claude") fail(`writer discovery is not implemented for agent ${agent}`, 2);
 
 const claudeOwnership = agent === "claude" ? inspectClaudeSessionOwnership(sessionId, { procRoot }) : undefined;
-const writers = agent === "codex" ? detectCodexWriters(sessionId) : claudeOwnership.writers;
+const codexOwnership = agent === "codex" ? inspectCodexWriters(sessionId, { procRoot, codexHome: process.env.CODEX_HOME || `${process.env.HOME || ""}/.codex` }) : undefined;
+const writers = codexOwnership?.writers ?? claudeOwnership.writers;
 const result = agent === "claude"
   ? { agent, sessionId, state: claudeOwnership.state, writers, discovery: claudeOwnership.discovery }
-  : { agent, sessionId, writers };
+  : { agent, sessionId, writers, ...(values["require-complete"] ? { discovery: { complete: codexOwnership.complete } } : {}) };
 
 if (values.json) console.log(JSON.stringify(result));
 else for (const writer of writers) console.log(`${writer.kind}\t${writer.pid}`);
+
+if ((values["require-complete"] || values["require-free"]) && agent === "codex" && !codexOwnership.complete) {
+  fail(`session ${sessionId} ownership is unknown; writer inventory is incomplete`, 5);
+}
 
 if (values["require-free"] && (
   agent === "codex" ? writers.length > 0 : claudeOwnership?.state !== "free"
@@ -109,66 +116,6 @@ if (values["require-monitor-inbox"]) {
   if (watchers.length !== 1) {
     fail(`inbox ${inbox} must have exactly one background inbox watcher; found ${watchers.length}`, 4);
   }
-}
-
-function detectCodexWriters(id) {
-  if (!existsSync(procRoot)) return [];
-  const codexHome = process.env.CODEX_HOME || `${process.env.HOME || ""}/.codex`;
-  const lockPath = resolve(codexHome, "thread-writer-locks", `${id}.lock`);
-  if (!existsSync(lockPath)) return [];
-  const writers = [];
-  for (const entry of readdirSync(procRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
-    let argv;
-    try {
-      argv = readFileSync(`${procRoot}/${entry.name}/cmdline`, "utf8").split("\0").filter(Boolean);
-    } catch {
-      continue;
-    }
-    if (!argv.some((value) => basename(value) === "codex")) continue;
-    let ownsLock = false;
-    try {
-      for (const fd of readdirSync(`${procRoot}/${entry.name}/fd`)) {
-        try {
-          if (resolve(readlinkSync(`${procRoot}/${entry.name}/fd/${fd}`)) === lockPath) {
-            ownsLock = true;
-            break;
-          }
-        } catch {
-          // File descriptors can disappear while the process is inspected.
-        }
-      }
-    } catch {
-      continue;
-    }
-    if (ownsLock) {
-      writers.push({ pid: Number(entry.name), kind: "codex", role: codexRole(argv) });
-    }
-  }
-  return writers.sort((left, right) => left.pid - right.pid);
-}
-
-// Only a proven `codex [global options] app-server` is an app-server; any
-// unrecognised option before the subcommand makes the role "cli".
-function codexRole(argv) {
-  const CODEX_VALUE_OPTIONS = new Set([
-    "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox",
-    "-a", "--ask-for-approval", "-i", "--image", "--remote", "--enable", "--disable", "--local-provider",
-  ]);
-  const CODEX_FLAG_OPTIONS = new Set([
-    "--oss", "--search", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen",
-  ]);
-  const start = argv.findIndex((value) => basename(value) === "codex");
-  for (let i = start + 1; i < argv.length; i++) {
-    const token = argv[i];
-    if (token === "--") return "cli";
-    if (CODEX_VALUE_OPTIONS.has(token)) { i++; continue; }
-    if (token.startsWith("--") && token.includes("=") && CODEX_VALUE_OPTIONS.has(token.split("=", 1)[0])) continue;
-    if (CODEX_FLAG_OPTIONS.has(token)) continue;
-    if (token.startsWith("-")) return "cli";
-    return token === "app-server" ? "app-server" : "cli";
-  }
-  return "cli";
 }
 
 function detectMonitorInboxWatchers(inbox) {

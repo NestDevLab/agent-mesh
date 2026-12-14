@@ -678,6 +678,27 @@ test("urgent native result timeout stays a result timeout without a second send"
   assert.equal(sends, 1);
 });
 
+for (const code of [80, 81]) test(`urgent standalone refusal ${code} never reports delivery or starts a fallback`, async () => {
+  let sends = 0;
+  const { instance } = provider({
+    agentNativeCallPath: "/bridge/agent-native-call.mjs",
+    run: async (command, args) => {
+      if (command === process.execPath) {
+        sends++;
+        assert.ok(args.includes("--steer-or-queue"));
+        return { code, stdout: "", stderr: code === 80 ? "standalone session; nothing was sent" : "ownership is unknown; nothing was sent" };
+      }
+      if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ agent_type: "codex", sessions: [sessions[0]] }), stderr: "" };
+      if (args.includes("writer-status")) return { code: 0, stdout: JSON.stringify({ agent: "codex", sessionId: "session-new", writers: [{ pid: 42, kind: "codex" }] }), stderr: "" };
+      throw new Error("unexpected fallback");
+    }
+  });
+  const result = await instance.send({ sessionId: "session-new", workspaceId: "workspace.allowed", urgent: true, message: "m", messageId: "m", contextId: "c", correlationId: "t", idempotencyKey: "i" });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /nothing was sent/);
+  assert.equal(sends, 1);
+});
+
 function searchProvider(overrides, respond) {
   let running = 0;
   let peak = 0;

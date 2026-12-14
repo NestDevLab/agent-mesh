@@ -636,10 +636,67 @@ caveat; see `docs/codex-session-titles.md`.
 ### Steering a running Codex turn
 
 Urgent messages use `agent-session.sh --agent codex steer <SESSION_ID> --message <text>`,
-which adds the text to the running turn. Exit 3 means there's no active turn and
-nothing was sent, so fall back to `codex queue --thread <id> --message <text> --resume`. Exit 124 is an unknown outcome:
-inspect before retrying. Exit 0 proves acceptance only, confirm in the transcript.
-Claude sessions have no steer.
+which adds the text to an app-server's running turn. Exit 0 proves acceptance only;
+confirm in the transcript. Claude sessions have no steer.
+
+| Exit | Meaning | Next action |
+| --- | --- | --- |
+| 3 | No active server turn; no listed holder (file absent or present), or proven app-server holder; nothing sent | Use `codex queue --thread <id> --message <text> --resume` |
+| 80 | A live non-app-server holder owns the thread lock; nothing sent | Send when idle, or interrupt as below |
+| 81 | Local ownership is unknown; nothing sent | Inspect lock/process evidence; retry after ownership is verifiable |
+| 124 | Outcome unknown | Inspect before retrying |
+
+A standalone launch emits one stderr warning with its reason and consequences:
+no steer and not visible in Desktop. Reasons include an empty explicit socket,
+`CODEX_NO_REMOTE`, missing sockets, dangling links, sockets without a listener,
+and unavailable or failed `ss`. Socket discovery resolves symlinks before checking
+listeners. Explicit `CODEX_REMOTE_SOCK` overrides retain precedence, including
+an empty value that disables attachment.
+
+For an existing session, use `agent-session.sh --agent codex writer-status
+<SESSION_ID> --json` to inspect the local owner. For a completeness check, use
+`node "$BIN/session-writer-status.mjs" --agent codex --session <SESSION_ID>
+--json --require-complete`; incomplete discovery exits 5. Ownership comes from
+`/proc/locks`, matched to the selected lock file's device and inode after following
+symlinks. Blocked waiters (`->`) are ignored. Current file permissions, credentials,
+wrapper arguments and descriptor enumeration are not absence evidence. Any holder
+other than a recognized Codex app-server is a live owner (exit 80); an unreadable
+holder command, including an exited PID whose inherited flock persists, is unknown
+(exit 81). No listed holder means no owner and a complete inventory, whether the lock file is
+absent or remains after normal release or a crash. A missing/unreadable/unparseable
+lock table or unexpected stat error is unknown. A recognized app-server must also
+currently have a descriptor on the same device and inode; otherwise ownership is
+unknown. Process start time and lock identity are rechecked after reading.
+For exit 81, inspect the local lock and process evidence, then retry after ownership
+can be verified. Do not delete a lock file to bypass ownership checks. The bridge
+performs no flock probe.
+
+The kernel table lists holders visible in this host's PID namespace only; a holder
+in another PID namespace is not listed. This check covers sessions in the host's
+namespace, not cross-namespace ownership. An inherited flock may remain listed with its original, now-dead PID, or disappear
+from this table after that process exits while a child still holds it. Both kernel
+views occur: a listed dead PID gives unknown (exit 81); an unlisted holder gives a
+complete no-owner inventory (exit 3). That unlisted case permits queue fallback; Codex's own lock is the final guard
+against a second writer at resume time. Codex may open the conversation read-only
+rather than accept an operation. Bridge queue acceptance alone does not prove a
+resumed writer or execution. Positive live owner proof takes precedence over
+another unreadable holder. A live holder plus steer exit 80
+identifies the standalone case; persisted `interrupted` history alone does not
+prove it is idle. `--steer-or-queue` propagates exits 80 and 81 without a queue,
+resume, second writer, or delivery receipt. Wait for the existing pane to become
+idle and send through `agent-send.sh`. To interrupt an authorized running turn:
+
+```bash
+# Escape stops the running turn; inspect the pane first to confirm the target.
+tmux -L "${MESH_TMUX_SOCKET:-mesh}" send-keys -t "$TARGET" Escape
+$BIN/agent-read.sh --agent codex "$TARGET" --status
+# Continue only once status is idle.
+$BIN/agent-send.sh --agent codex "$TARGET" "<message>"
+```
+
+This raw key is allowed only to stop the running turn, never to enter prompt
+text. Always send prompt text with `agent-send.sh`; never resume another writer
+on a live standalone thread.
 
 ### Goals
 

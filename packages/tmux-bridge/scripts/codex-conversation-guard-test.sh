@@ -13,7 +13,7 @@ export MESH_TMUX_SOCKET="codex-guard-test-$$"
 export CODEX_HOME="$WORKDIR/codex" CODEX_NO_REMOTE=1
 export XDG_STATE_HOME="$WORKDIR/state" XDG_RUNTIME_DIR="$WORKDIR/run" XDG_CONFIG_HOME="$WORKDIR/config"
 export MESH_GRAPH_DISABLE=1 AGENT_POLL_INTERVAL=1 AGENT_IDLE_ROUNDS=1
-unset CODEX_STATE_DB MESH_LAUNCH_RECORD_FILE MESH_GRAPH_STATE AGENT_WRITER_PROC_ROOT MESH_STRICT_READY
+unset CODEX_REMOTE_SOCK CODEX_STATE_DB MESH_LAUNCH_RECORD_FILE MESH_GRAPH_STATE AGENT_WRITER_PROC_ROOT MESH_STRICT_READY
 OTHER_LOG="$WORKDIR/other-conversation.log"
 OWN_LOG="$WORKDIR/own-conversation.log"
 export FAKE_OTHER_LOG="$OTHER_LOG" FAKE_OWN_LOG="$OWN_LOG"
@@ -158,7 +158,11 @@ pane() { tmux -L "$MESH_TMUX_SOCKET" capture-pane -p -t "$1"; }
 
 # An untrusted folder: the launch settles the dialog, the prompt stays in its own
 # conversation, and the reply is collected although the echoed prompt wraps.
-target="$("$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-untrusted 2>/dev/null)"
+target="$("$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-untrusted 2>"$WORKDIR/launch.err")"
+[[ "$target" == "guard-untrusted" ]] || fail "launch stdout was not target-only"
+[[ "$(grep -c '^WARN:' "$WORKDIR/launch.err")" -eq 1 ]] || fail "standalone trust launch did not warn exactly once"
+grep -q 'CODEX_NO_REMOTE.*no steer, not visible in Desktop' "$WORKDIR/launch.err" \
+    || fail "standalone trust launch lost its reason or consequences"
 set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ ! -s "$OTHER_LOG" ]] || fail "prompt was written into another conversation"
 [[ "$status" -eq 0 ]] || fail "send after a trust dialog exited $status: $(cat "$WORKDIR/err")"
