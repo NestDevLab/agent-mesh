@@ -141,7 +141,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     ).find((candidate) => candidate.status !== "failed" && candidate.status !== "waiting_capacity");
     if (prior !== undefined) {
       return {
-        status: prior.status,
+        status: prior.delivery?.state ?? prior.status,
         external_id: prior.id,
         details: { deduplicated: true, ...(prior.delivery ? { delivery: prior.delivery } : {}), ...correlation }
       };

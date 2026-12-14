@@ -151,22 +151,46 @@ def resolve_selector(agent, selector):
             link = node.get('sessionLink') or {}
             if remote and link.get('link') == 'https://claude.ai/code/' + remote:
                 add(node.get('runtimeUuid'))
-    # Native transcript bridge records remain the source when projections are absent.
-    if remote:
+    # Metadata/catalogue hits need no transcript I/O. Fallback reads at most
+    # 32 KiB at each end of a file and 1 MiB across all files per lookup.
+    if remote and not candidates:
+        remaining = 1024 * 1024
+        window = 32 * 1024
+        exhausted = False
         for path in files(root, '*/*.jsonl'):
             if not UUID.fullmatch(path.stem):
                 continue
-            with path.open() as stream:
-                for line in stream:
-                    if 'bridgeSessionId' not in line:
+            if remaining == 0:
+                exhausted = True
+                break
+            try:
+                with path.open('rb') as stream:
+                    size = path.stat().st_size
+                    head = stream.read(min(window, remaining))
+                    remaining -= len(head)
+                    offset = max(len(head), size - window)
+                    stream.seek(offset)
+                    tail = stream.read(min(window, remaining))
+                    remaining -= len(tail)
+                # Ignore truncated JSON records at either window boundary.
+                if len(head) < size and not head.endswith(b'\n'):
+                    head = head.rsplit(b'\n', 1)[0] if b'\n' in head else b''
+                if offset > len(head):
+                    tail = tail.split(b'\n', 1)[1] if b'\n' in tail else b''
+                for line in (head + b'\n' + tail).splitlines():
+                    if b'bridgeSessionId' not in line:
                         continue
                     try:
                         value = json.loads(line)
-                    except ValueError:
+                    except (ValueError, UnicodeError):
                         continue
                     if value.get('type') == 'bridge-session' and bridge(value.get('bridgeSessionId')) == remote:
                         if value.get('sessionId') == path.stem:
                             add(path.stem)
+            except OSError:
+                continue
+        if exhausted and not candidates:
+            return dict(error_code='session_selector_unknown')
     if remote:
         resolved = set()
         for candidate in candidates:

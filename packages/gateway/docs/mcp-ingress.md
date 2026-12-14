@@ -47,7 +47,14 @@ fields keeps the static route. When `context_id` is omitted the gateway mints
 one, and it is excluded from the idempotency comparison, so an exact replay
 returns the original task.
 
-`mesh_call` and `mesh_submit` accept `priority`. `normal` (the default) leaves the message for the session's next turn. `urgent` needs `session_id` and steers a running Codex turn and returns its correlated reply through the task. A result timeout remains `result_timeout` and never triggers a second send after an accepted steer. Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one. The result keeps `delivery: "queued"` and explains this in `priority_note`. Results carry `session_state`, and `next_action` when the task isn't finished.
+`mesh_call` and `mesh_submit` accept `priority`. `normal` (the default) requests
+the session's next turn. `urgent` needs `session_id` and attempts to steer a
+running Codex turn. A correlated reply is returned when collected; a queue/hold
+or steer acknowledgement alone completes with a receipt and no later reply
+through the task. Collector timeouts remain `result_timeout` and never trigger
+a second send. Claude sessions cannot be interrupted. `delivery` reports the
+actual evidence; a busy session alone proves no queue admission. Results carry
+`session_state` and a `next_action` describing the task outcome.
 
 ### Capability discovery
 
@@ -159,7 +166,8 @@ declares, so a typo fails startup instead of creating an unaudited path.
 The MCP caller never receives a shell. It submits a prompt, and a local agent
 executes under its own sandbox and approval policy. `mesh_call` returns the
 correlated reply directly when it completes within the wait bound;
-`mesh_task_get` retrieves it later. `mesh_send` and `mesh_delivery_status`
+`mesh_task_get` retrieves the terminal outcome later if the task is still
+processing. Receipt-only tasks return no later reply. `mesh_send` and `mesh_delivery_status`
 remain transport diagnostics, and when `tmuxIngress` is declared `mesh_send`
 rejects any target without an MCP-enabled route, except simulated agents. Point a route at a dedicated, least-privilege
 ingress session — never at an operator session.
@@ -348,7 +356,7 @@ correlated result-marker path as other session turns.
 | Launch, readiness, or writer ownership fails | Task `failed`: `fresh_session_create_failed`; no other session is used |
 | Prompt not delivered | Task `failed`: `transport_failure` |
 | Result missing, uncorrelated, or late | Task `failed` with the usual `result_*` code |
-| Gateway restarts while the task is `working` | Task `failed`: `delivery_uncertain`; it is not re-run |
+| Gateway restarts while the task is `working` | Close from retained receipt: queued/steered completed, uncertain failed, delivered without result timed out; never re-run |
 
 The session UUID is minted once, when the task is created. A replay with the
 same `idempotency_key` and input returns that task and session and starts
@@ -567,7 +575,11 @@ prior to session authorization, task binding, queue selection and idempotency.
 Accepted selectors are native UUIDs, `local_<uuid>`, `session_…`, `cse_…`, and
 `https://claude.ai/code/session_…` (or its `cse_…` form). The native metadata and
 Plexus catalogue used by `session-link-sources.py` supply the aliases; no alias
-store is created. Local evidence takes precedence over a configured cloud list.
+store is created. PID/Desktop metadata and the graph are checked first; a hit
+opens no transcript. Otherwise fallback reads at most 32 KiB at each end of each
+transcript and 1 MiB total. Exhaustion without a match is
+`session_selector_unknown`. A match outside these windows can remain unknown.
+Local evidence takes precedence over a configured cloud list.
 An alias does not identify a cloud runtime merely because it has a web address.
 Graph selections use the same provider resolver and exact graph grants, retaining
 qualified graph identities. Unknown or unauthorized selectors return
@@ -590,20 +602,38 @@ remain readable. There is no inferred receipt when reading an old record.
 | refused | Proven no-send refusal; a busy composer uses `session_busy`, retryable |
 | unknown | Uncertain attempt, mismatched receipt, or interrupted executor |
 
-A held/queued receipt is never an assistant reply or a completed result. Queued
-and uncertain tasks remain observable as working and are not resent by duplicate
-submission or gateway restart. The external queue owns deferred delivery; polling
-an unchanged receipt is not a request to dispatch again. This change does not add
-a background observer or a return route. Result timeouts/parsing failures preserve
-the established delivery evidence. Cached gate acceptance alone proves neither
-recipient delivery nor processing. Retries/fallback require proven no-send
-conditions and a separately authorized request, never just a failed collector.
+A proven held/queued or native steer acknowledgement completes the task with a
+short receipt explicitly saying no reply comes back through this task. That text
+is a transport receipt, never an assistant reply. An uncertain attempt fails with
+`delivery_uncertain`; a collector timeout fails with `result_timeout`, retaining
+its established delivery state and explicitly telling the caller not to resend.
+A refusal fails with `transport_failure`. Receipt-only working records reach the
+same terminal outcomes on restart without executing again. An interrupted gateway
+admission alone proves no send and becomes uncertain. Task and maintenance drain
+counts therefore return to zero when receipt processing finishes.
+
+The external queue owns deferred delivery. This change adds no background observer
+or return route. Result timeouts/parsing failures preserve delivery evidence.
+Cached gate acceptance alone proves neither delivery nor processing. Retries or
+fallback require proven no-send conditions and a separately authorized request,
+never just a failed collector. Terminal results and receipts survive stale updates.
 
 Writer inspection retries once only after an unexpected subprocess crash and
-strictly before sending. Ownership refusals and sends are not retried. Diagnostics
-retain an exit code and an allowlisted error class, never raw subprocess stderr.
-This improves future diagnostic evidence; the cause of earlier exceptions remains
-unknown. Terminal outcomes and newer delivery evidence survive stale task updates.
+strictly before sending. Ownership refusals and sends are not retried. Task delivery
+and the diagnostic log retain the same sanitized diagnostic: exit code, allowlisted
+error class, errno-style code (or `UNKNOWN`), and the basename/line of the first
+allowlisted script stack frame when present. No message text, raw stderr or paths
+are retained. The cause of earlier exceptions remains unknown.
+
+Persistent delivery/dispatch events retain the legacy status vocabulary for
+rollback readers. Precise new semantics are stored in the separate `delivery`
+object: `read` uses legacy `delivered`; `accepted`, `refused`, and `unknown` use
+legacy `stubbed`. A tmux queued receipt also uses legacy `stubbed` so the previous
+adapter deduplicates it instead of sending again. Event types follow the stored
+legacy status. Terminal task statuses remain unchanged. The release-reader fixture
+pins source from the rollback release and checks replay, validation and restart
+without resending. Legacy `stubbed` is a compatibility marker; clients use the
+`delivery` object for the precise outcome.
 
 The lightweight session status reader first inspects a 1 MiB transcript tail. If
 that contains no recognized turn state, it looks back at most 8 MiB before returning

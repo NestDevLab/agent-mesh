@@ -1,3 +1,4 @@
+import { isSessionDelivery, type SessionDelivery } from "./session-delivery.js";
 import {
   fail,
   isRecord,
@@ -37,6 +38,7 @@ export interface DeliveryRecord {
   created_at: string;
   updated_at: string;
   last_error?: string;
+  delivery?: SessionDelivery;
 }
 
 export function validateDeliveryRecord(input: unknown): ValidationResult<DeliveryRecord> {
@@ -77,6 +79,15 @@ export function validateDeliveryRecord(input: unknown): ValidationResult<Deliver
     max_attempts: maxAttempts!,
     created_at: createdAt!,
     updated_at: updatedAt!,
+    ...(isSessionDelivery(input.delivery) ? { delivery: input.delivery } : {}),
     ...(lastError !== undefined ? { last_error: lastError } : {})
   });
+}
+
+/** Durable status vocabulary stays readable by the previous release. Precise
+ * receipt semantics live in delivery; stubbed is a non-retrying legacy marker. */
+export function legacyStoredDeliveryStatus(status: DeliveryStatus): DeliveryStatus {
+  if (status === "read") return "delivered";
+  if (status === "accepted" || status === "unknown" || status === "refused") return "stubbed";
+  return status;
 }

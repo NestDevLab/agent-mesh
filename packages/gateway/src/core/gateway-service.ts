@@ -1,3 +1,4 @@
+import { isSessionDelivery } from "../schema/session-delivery.js";
 import type { AuditEvent, AuditFilter } from "../schema/audit.js";
 import type { ApprovalGateEvaluation } from "../schema/approval.js";
 import type { DeliveryRecord } from "../schema/delivery.js";
@@ -671,7 +672,8 @@ export class GatewayService implements AgentMeshGateway {
 
       if (result.status !== "failed") {
         return {
-          delivery: await this.transitionDelivery(current, result.status),
+          delivery: await this.transitionDelivery(current, result.status,
+            isSessionDelivery(result.details?.delivery) ? { delivery: result.details.delivery } : {}),
           result: lastResult
         };
       }
@@ -697,7 +699,7 @@ export class GatewayService implements AgentMeshGateway {
   private async transitionDelivery(
     current: DeliveryRecord,
     nextStatus: DeliveryRecord["status"],
-    updates: Partial<Pick<DeliveryRecord, "attempts" | "last_error">> = {}
+    updates: Partial<Pick<DeliveryRecord, "attempts" | "last_error" | "delivery">> = {}
   ): Promise<DeliveryRecord> {
     if (!isValidDeliveryTransition(current.status, nextStatus)) {
       await this.auditInvalidTransition(current, nextStatus);

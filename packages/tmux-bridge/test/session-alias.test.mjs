@@ -34,3 +34,29 @@ test('an explicit catalogue successor disambiguates a transferred bridge address
   const result = JSON.parse(execFileSync('python3', [script, '--resolve', 'claude', 'cse_example'], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: projects, MESH_GRAPH_STATE: graph } }));
   assert.deepEqual(result.candidates, [other]);
 });
+
+
+for (const metadataHit of [true, false]) test(`resolver bounds transcript reads; metadata hit=${metadataHit}`, t => {
+  const root = mkdtempSync(join(tmpdir(), 'mesh-alias-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'projects', 'example'), { recursive: true }); mkdirSync(join(root, 'metadata'));
+  if (metadataHit) writeFileSync(join(root, 'metadata', 'fixture.json'), JSON.stringify({ sessionId: id, bridgeSessionId: 'session_example' }));
+  for (let n = 0; n < 20; n++) {
+    const native = `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`;
+    writeFileSync(join(root, 'projects', 'example', `${native}.jsonl`), ' '.repeat(128 * 1024));
+  }
+  const code = `import runpy, pathlib, json, sys\nm = runpy.run_path(sys.argv[1])\nopened = 0\nread = 0\nlargest = 0\noriginal = pathlib.Path.open\nclass Counted:\n def __init__(self, stream): self.stream = stream; self.bytes = 0\n def __enter__(self): return self\n def __exit__(self, *args):\n  global largest\n  largest = max(largest, self.bytes); self.stream.close()\n def __iter__(self): return self\n def __next__(self):\n  global read\n  line = next(self.stream); read += len(line); self.bytes += len(line); return line\n def read(self, size=-1):\n  global read\n  value = self.stream.read(size); read += len(value); self.bytes += len(value); return value\n def __getattr__(self, key): return getattr(self.stream, key)\ndef opening(path, *args, **kwargs):\n global opened\n stream = original(path, *args, **kwargs)\n if path.suffix == '.jsonl':\n  opened += 1; return Counted(stream)\n return stream\npathlib.Path.open = opening\nresult = m['resolve_selector']('claude', 'session_example')\nprint(json.dumps(dict(result=result, opened=opened, read=read, largest=largest)))`;
+  const observed = JSON.parse(execFileSync('python3', ['-B', '-c', code, script], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: join(root, 'projects'), CLAUDE_SESSION_METADATA_ROOT: join(root, 'metadata'), CLAUDE_DESKTOP_SESSION_ROOT: join(root, 'desktop'), MESH_GRAPH_STATE: join(root, 'graph') } }));
+  if (metadataHit) { assert.deepEqual(observed.result.candidates, [id]); assert.equal(observed.opened, 0); }
+  else { assert.ok(observed.read <= 1024 * 1024, observed.read); assert.ok(observed.opened < 20); assert.ok(observed.largest <= 64 * 1024, observed.largest); assert.equal(observed.result.error_code, 'session_selector_unknown'); }
+});
+
+
+test('bounded fallback finds bridge records in a large transcript tail', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mesh-alias-tail-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'projects', 'example'), { recursive: true });
+  writeFileSync(join(root, 'projects', 'example', `${id}.jsonl`), ' '.repeat(2 * 1024 * 1024) + '\n' + JSON.stringify({ type: 'bridge-session', sessionId: id, bridgeSessionId: 'session_example' }) + '\n');
+  const result = JSON.parse(execFileSync('python3', ['-B', script, '--resolve', 'claude', 'cse_example'], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: join(root, 'projects'), CLAUDE_SESSION_METADATA_ROOT: join(root, 'metadata'), CLAUDE_DESKTOP_SESSION_ROOT: join(root, 'desktop'), MESH_GRAPH_STATE: join(root, 'graph') } }));
+  assert.deepEqual(result.candidates, [id]);
+});

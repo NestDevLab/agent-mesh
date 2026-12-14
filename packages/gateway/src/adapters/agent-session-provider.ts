@@ -1,4 +1,4 @@
-import { sessionDelivery } from "../schema/session-delivery.js";
+import { DIAGNOSTIC_ERRNOS, DIAGNOSTIC_SCRIPTS, type SessionDiagnostic, sessionDelivery } from "../schema/session-delivery.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
@@ -285,6 +285,7 @@ export interface ProviderDiagnostic {
   stage: string;
   exitCode: number;
   errorClass?: string;
+  diagnostic?: SessionDiagnostic;
   proofStage?: string;
   proofCode?: string;
   missingExecutable?: "awk" | "tmux" | "node" | "python3";
@@ -762,7 +763,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     if (writerStatus.code !== 0) {
       return { ok: false, error: `writer_inspection_failed: exit=${writerStatus.code} error=${processErrorClass(writerStatus.stderr)}`,
         delivery: { ...sessionDelivery("refused", writerStatus.code === 4 ? "session_busy" : "writer_inspection_failed", false, true, "writer_inspection"),
-          diagnostic: { exit_code: writerStatus.code, error_class: processErrorClass(writerStatus.stderr) } } };
+          diagnostic: processDiagnostic(writerStatus) } };
     }
     const writers = parseWriterStatus(writerStatus.stdout, this.provider, input.sessionId);
     if (writers.length > 0) {
@@ -1080,14 +1081,14 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     });
     if (args[2] === "writer-status" && response.code !== 0 && ![2, 4, 5, 6, 78].includes(response.code) &&
         !/\[stage=|ownership|active writer|already.*writer|refus|denied/i.test(response.stderr) && processErrorClass(response.stderr) !== "ProcessError") {
-      this.onDiagnostic?.({ stage: "writer-status", exitCode: response.code, errorClass: processErrorClass(response.stderr) });
+      this.onDiagnostic?.({ stage: "writer-status", exitCode: response.code, errorClass: processErrorClass(response.stderr), diagnostic: processDiagnostic(response) });
       response = await this.run(this.agentSessionPath, args, { env, timeoutMs });
     }
     if (response.code !== 0 && this.onDiagnostic !== undefined) {
       const stage = ["new", "target-session", "writer-status", "target-status", "inspect", "resume", "kill"].includes(args[2] ?? "") ? args[2]! : "session-command";
       const proof = /\[stage=([a-z_.-]{1,64}),code=([A-Z_]{1,32})\]/.exec(response.stderr);
       const missing = /\b(awk|tmux|node|python3): (?:command not found|No such file or directory)/.exec(response.stderr);
-      this.onDiagnostic({ stage, exitCode: response.code, errorClass: processErrorClass(response.stderr),
+      this.onDiagnostic({ stage, exitCode: response.code, errorClass: processErrorClass(response.stderr), diagnostic: processDiagnostic(response),
         ...(missing === null ? {} : { missingExecutable: missing[1] as ProviderDiagnostic["missingExecutable"] }),
         ...(proof === null ? {} : { proofStage: proof[1], proofCode: proof[2] }) });
     }
@@ -1295,7 +1296,7 @@ function defaultRun(
         stdout: typeof stdout === "string" ? stdout : "",
         stderr: typeof stderr === "string" && stderr.length > 0
           ? stderr
-          : error instanceof Error ? error.message : ""
+          : error instanceof Error ? `Error [${String("code" in error ? error.code : "UNKNOWN")}]` : ""
       }));
   });
 }
@@ -1303,4 +1304,20 @@ function defaultRun(
 function processErrorClass(stderr: string): string {
   return /(?:^|\n)(TypeError|RangeError|SyntaxError|ReferenceError|URIError|EvalError|Error)(?::| \[)/.exec(stderr)?.[1] ??
     (/Node\.js v\d+/.test(stderr) ? "RuntimeError" : "ProcessError");
+}
+
+function processDiagnostic(result: { code: number; stderr: string }): SessionDiagnostic {
+  const errno = result.stderr.match(/(?:code:\s*["']|Error \[)([A-Z][A-Z0-9_]+)(?:["']|\])/s)?.[1];
+  const diagnostic: SessionDiagnostic = { exit_code: result.code, error_class: processErrorClass(result.stderr),
+    errno: DIAGNOSTIC_ERRNOS.find(code => code === errno) ?? "UNKNOWN" };
+  for (const frame of result.stderr.split(/\r?\n/)) {
+    if (!/^\s*at /.test(frame)) continue;
+    const match = /[/\\]([a-z][a-z0-9_-]*\.(?:mjs|py)):(\d+)(?::\d+)?/.exec(frame);
+    const script = DIAGNOSTIC_SCRIPTS.find(name => name === match?.[1]);
+    const line = Number(match?.[2]);
+    if (script !== undefined && Number.isSafeInteger(line) && line > 0) {
+      diagnostic.script = script; diagnostic.line = line; break;
+    }
+  }
+  return diagnostic;
 }

@@ -85,7 +85,7 @@ for (const receipt of [{ status: "queued", held: true }, { status: "queued" }, {
   });
 }
 
-for (const state of ["queued", "unknown", "refused"]) test(`task persists ${state} without inventing a result`, async t => {
+for (const state of ["accepted", "queued", "unknown", "refused"]) test(`task closes ${state} with delivery separate from the reply`, async t => {
   const root = await mkdtemp(join(tmpdir(), "mesh-receipt-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = new MeshTaskStore({ stateDir: root });
@@ -95,12 +95,16 @@ for (const state of ["queued", "unknown", "refused"]) test(`task persists ${stat
   const task = await coordinator.call({ principalId: "owner", principalKind: "user", requesterId: "agent.sender", targetAgentId: "agent.example", ...scope, domainId: "domain.example", message: "hello", labels: [], idempotencyKey: "one" }, 20);
   for (let attempt = 0; attempt < 200; attempt++) {
     task.task = await store.get(task.task.task_id);
-    if (task.task.delivery?.state === state && (state !== "refused" || task.task.status === "failed")) break;
+    if (task.task.delivery?.state === state && ["completed", "failed"].includes(task.task.status)) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(task.task.delivery.state, state);
-  assert.equal(task.task.result, undefined);
-  assert.equal(task.task.status, state === "refused" ? "failed" : "working");
+  assert.equal(task.task.status, ["queued", "accepted"].includes(state) ? "completed" : "failed");
+  if (["queued", "accepted"].includes(state)) assert.match(task.task.result.text, /no reply.*through this task/i);
+  else assert.equal(task.task.result, undefined);
+  if (state === "unknown") assert.equal(task.task.error.code, "delivery_uncertain");
+  assert.equal(await coordinator.sessionQueueLength(id), 0);
+  assert.equal(await coordinator.nonterminalTaskCount(), 0);
   if (state === "refused") assert.equal(task.task.error.code, "transport_failure");
   assert.equal(publicTask(task.task).delivery.state, state);
   await coordinator.submit({ principalId: "owner", principalKind: "user", requesterId: "agent.sender", targetAgentId: "agent.example", ...scope, domainId: "domain.example", message: "hello", labels: [], idempotencyKey: "one" });
@@ -217,4 +221,61 @@ test("correlated JSON result content is not confused with an unbound transport r
   const result = await h.provider.send(input);
   assert.equal(result.reply, text);
   assert.equal(result.ok, true);
+});
+
+
+for (const state of ["accepted", "queued", "delivered", "read", "unknown", "refused"]) test(`restart closes ${state} without resend and drains`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "mesh-restart-receipt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MeshTaskStore({ stateDir: root });
+  const { task } = await store.create({ principalId: "owner", principalKind: "user", requesterId: "agent.sender", targetAgentId: "agent.example", ...scope, domainId: "domain.example", message: "hello", labels: [], idempotencyKey: "one" });
+  await store.update({ ...task, status: "working", delivery: { state, reason_code: "native_fixture", attempted: state === "refused" ? false : true, retryable: false, timestamp: new Date().toISOString(), evidence_kind: "transport_receipt" } });
+  const coordinator = new MeshTaskCoordinator({ store, execute: async () => { throw new Error("must not execute"); } });
+  await coordinator.resume();
+  for (let n = 0; n < 100 && await coordinator.nonterminalTaskCount(); n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(await coordinator.nonterminalTaskCount(), 0);
+  assert.equal(await coordinator.sessionQueueLength(id), 0);
+  const terminal = await store.get(task.task_id);
+  assert.equal(terminal.delivery.state, state);
+  assert.equal(terminal.status, ["accepted", "queued"].includes(state) ? "completed" : "failed");
+  if (["delivered", "read"].includes(state)) { assert.equal(terminal.error.code, "result_timeout"); assert.match(terminal.error.message, /not resend/i); }
+});
+
+test("writer crash retains matching safe errno and owned script frame in delivery and log", async t => {
+  const h = shell({ run: async (_command, args) => args[2] === "writer-status" ? { code: 1, stdout: "", stderr: "Error: secret text\n    at open (/private/foreign.js:3:2)\n    at inspect (/private/session-writer-status.mjs:42:9)\n    at ignored (/private/agent-native-call.mjs:77:1)\n  code: 'EMFILE'\nNode.js v24.0.0" } : undefined });
+  const sent = await h.provider.send(input);
+  const expected = { exit_code: 1, error_class: "Error", errno: "EMFILE", script: "session-writer-status.mjs", line: 42 };
+  assert.deepEqual(sent.delivery.diagnostic, expected);
+  assert.deepEqual(h.diagnostics.at(-1).diagnostic, expected);
+  const root = await mkdtemp(join(tmpdir(), "mesh-crash-task-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const coordinator = new MeshTaskCoordinator({ store: new MeshTaskStore({ stateDir: root }), execute: async () => ({ delivery: sent.delivery }) });
+  const { task } = await coordinator.call({ principalId: "owner", principalKind: "user", requesterId: "agent.sender", targetAgentId: "agent.example", ...scope, domainId: "domain.example", message: "hello", labels: [], idempotencyKey: "one" }, 1000);
+  assert.deepEqual(task.delivery.diagnostic, h.diagnostics.at(-1).diagnostic);
+
+  assert.doesNotMatch(JSON.stringify(h.diagnostics), /private|foreign|secret text|ignored/);
+});
+
+
+for (const state of ["queued", "accepted", "delivered", "unknown"]) test(`collector timeout closes task and retains ${state}`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "mesh-timeout-receipt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MeshTaskStore({ stateDir: root });
+  let executions = 0;
+  const delivery = { state, reason_code: "native_fixture", attempted: true, retryable: false, timestamp: new Date().toISOString(), evidence_kind: "transport_receipt" };
+  const coordinator = new MeshTaskCoordinator({ store, execute: async (task, hooks) => {
+    executions++;
+    return executeMeshTask({ submitEnvelope: async () => ({ deliveries: [{ adapter_id: "agent-session-transport", status: state }] }),
+      listAudit: async () => [{ details: { adapter_id: "agent-session-transport", adapter_details: { correlation_id: task.task_id, delivery, result_error_code: "result_timeout" } } }] }, task, () => new Date(), hooks);
+  } });
+  const request = { principalId: "owner", principalKind: "user", requesterId: "agent.sender", targetAgentId: "agent.example", ...scope, domainId: "domain.example", message: "hello", labels: [], idempotencyKey: "one" };
+  const { task } = await coordinator.call(request, 1000);
+  assert.equal(task.status, "failed");
+  assert.equal(task.error.code, "result_timeout");
+  assert.match(task.error.message, /not resend/i);
+  assert.equal(task.delivery.state, state);
+  assert.equal(await coordinator.nonterminalTaskCount(), 0);
+  assert.equal(await coordinator.sessionQueueLength(id), 0);
+  await coordinator.submit(request); await coordinator.resume();
+  assert.equal(executions, 1);
 });

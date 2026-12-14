@@ -123,21 +123,28 @@ export class MeshTaskCoordinator {
     }).catch(() => undefined);
   }
 
+  private receiptOutcome(task: MeshTaskRecord, interrupted = false): MeshTaskRecord {
+    const delivery = task.delivery;
+    if (delivery !== undefined && (delivery.state === "queued" ||
+        delivery.state === "accepted" && delivery.evidence_kind !== "gateway_admission")) {
+      return { ...task, status: "completed", result: {
+        text: `Request ${delivery.state} (${delivery.reason_code}); no reply comes back through this task. Do not resend.`, artifacts: []
+      } };
+    }
+    if (delivery?.state === "refused") return { ...task, status: "failed",
+      error: { code: "transport_failure", message: delivery.reason_code } };
+    if (delivery?.state === "delivered" || delivery?.state === "read") return { ...task, status: "failed",
+      error: { code: "result_timeout", message: "No correlated result was collected through this task. Do not resend; delivery evidence is retained." } };
+    return { ...task, status: "failed",
+      delivery: delivery?.state === "unknown" ? delivery : sessionDelivery("unknown", interrupted ? "executor_interrupted" : "execution_uncertain", "unknown"),
+      error: { code: "delivery_uncertain", message: "Delivery is uncertain. Do not resend; this task will not retry the attempt." } };
+  }
+
   private async run(taskId: string): Promise<void> {
     let task = await this.store.get(taskId);
     if (task === undefined || TERMINAL.has(task.status)) return;
     if (task.status === "working") {
-      if (task.delivery !== undefined && task.delivery.state !== "accepted") return;
-      // still working after a restart: the session and prompt may already exist, don't risk doing either twice
-      await this.store.update({
-        ...task,
-        status: "failed",
-        delivery: sessionDelivery("unknown", "executor_interrupted", "unknown"),
-        error: {
-          code: "delivery_uncertain",
-          message: "Task execution was interrupted; delivery may have happened and is not retried."
-        }
-      });
+      await this.store.update(this.receiptOutcome(task, true));
       return;
     }
     task = await this.store.update({ ...task, status: "working" });
@@ -155,11 +162,10 @@ export class MeshTaskCoordinator {
       let latest = await this.store.get(taskId);
       if (latest === undefined || TERMINAL.has(latest.status)) return;
       if (execution.delivery !== undefined) latest = await this.store.update({ ...latest, delivery: execution.delivery });
-      if (latest.delivery?.state === "refused") {
-        await this.store.update({ ...latest, status: "failed", error: { code: "transport_failure", message: latest.delivery.reason_code } });
+      if (execution.text === undefined || ["queued", "unknown", "refused"].includes(latest.delivery?.state ?? "")) {
+        await this.store.update(this.receiptOutcome(latest));
         return;
       }
-      if (execution.text === undefined || latest.delivery?.state === "queued" || latest.delivery?.state === "unknown") return;
       await this.store.update({
         ...latest,
         delivery: latest.delivery === undefined || latest.delivery.state === "accepted"
@@ -175,7 +181,8 @@ export class MeshTaskCoordinator {
         status: "failed",
         error: {
           code: executionErrorCode(error),
-          message: error instanceof Error ? error.message : String(error)
+          message: (error instanceof Error ? error.message : String(error)) +
+            (executionErrorCode(error) === "result_timeout" && !(error instanceof Error && /do not resend/i.test(error.message)) ? " Do not resend; delivery evidence is retained." : "")
         }
       });
     }

@@ -1,3 +1,4 @@
+import { legacyStoredDeliveryStatus } from "../schema/delivery.js";
 import type { SessionDelivery } from "../schema/session-delivery.js";
 import { createHash } from "crypto";
 import { mkdir, unlink, writeFile } from "fs/promises";
@@ -42,10 +43,11 @@ export class TmuxDispatchStore {
   }
 
   async append(record: TmuxDispatchRecord): Promise<TmuxDispatchStoreEvent> {
+    const stored = { ...record, status: record.status === "queued" ? "stubbed" : legacyStoredDeliveryStatus(record.status) };
     return appendStoreEvent(
       this.filePath,
-      `tmux_dispatch.${record.status}`,
-      record as TmuxDispatchRecord & Record<string, unknown>,
+      `tmux_dispatch.${stored.status}`,
+      stored as TmuxDispatchRecord & Record<string, unknown>,
       {
         eventId: record.id,
         clock: this.clock

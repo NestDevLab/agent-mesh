@@ -352,11 +352,13 @@ test("a failed session creation fails the task without falling back to another s
   }
 });
 
-test("an uncertain paste after creation stays observable without completing or resending", async () => {
+test("an uncertain paste after creation fails without resending", async () => {
   const h = await harness({ send: () => ({ code: 1, stdout: "", stderr: "ERROR: paste failed" }) });
   try {
     const { task } = await h.facade.callTask(fresh(), 100);
-    assert.equal(task.status, "working");
+    assert.equal(task.status, "failed");
+    assert.equal(task.error.code, "delivery_uncertain");
+    assert.match(task.error.message, /not resend/i);
     assert.equal(task.delivery.state, "unknown");
     assert.equal(task.result, undefined);
     assert.match(task.session_id, UUID);

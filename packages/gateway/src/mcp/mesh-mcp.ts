@@ -628,11 +628,11 @@ const taskDispatchInputSchema = z.object({
   message: z.string().min(1).max(MAX_MESSAGE_LENGTH),
   idempotency_key: z.string().min(1).max(MAX_IDEMPOTENCY_KEY_LENGTH),
   labels: z.array(z.string().min(1).max(MAX_LABEL_LENGTH)).max(20).optional(),
-  priority: z.enum(["normal", "urgent"]).optional().describe("normal (default) queues for the session's next turn. urgent steers the running turn of a Codex session and returns its correlated reply through the task. Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one. Needs session_id.")
+  priority: z.enum(["normal", "urgent"]).optional().describe("normal (default) queues for the session's next turn. urgent attempts to steer the running Codex turn. A collected result is returned here; an acknowledgement alone completes with a receipt and no later reply. Claude sessions cannot be interrupted. Check task.delivery for the actual outcome; a receipt-only task does not return a later reply. Needs session_id.")
 });
 
 const taskCallInputSchema = taskDispatchInputSchema.extend({
-  wait_seconds: z.number().int().min(1).max(120).optional().describe(`Seconds to wait for the reply. Default ${DEFAULT_CALL_WAIT_SECONDS}, capped at ${MAX_CALL_WAIT_SECONDS}.`)
+  wait_seconds: z.number().int().min(1).max(120).optional().describe(`Seconds to wait for the task outcome (reply or receipt). Default ${DEFAULT_CALL_WAIT_SECONDS}, capped at ${MAX_CALL_WAIT_SECONDS}.`)
 });
 
 const taskIdSchema = z.object({ task_id: identifierSchema });
@@ -759,7 +759,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
     "mesh_call",
     {
       title: "Call an Agent Mesh agent",
-      description: "Sends a message to an agent session (pass session_id) or a new one (session_mode \"fresh\") and waits up to 45 seconds for the reply. If the session is busy it returns right away. When task.status is not final, read the reply later with mesh_task_get and the returned task_id, and don't send the message again.",
+      description: "Sends a message to an agent session (pass session_id) or a new one (session_mode \"fresh\") and waits up to 45 seconds for the reply. If the session is busy it returns right away. When task.status is not final, use mesh_task_get with the returned task_id for its terminal outcome. Receipt-only tasks return no later reply. Do not send the message again.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       inputSchema: taskCallInputSchema
     },
@@ -775,7 +775,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
     "mesh_submit",
     {
       title: "Submit an Agent Mesh task",
-      description: "Sends a message like mesh_call but never waits: it returns right away with task_id and session_state. Read the reply later with mesh_task_get. Accepts the same session_id or session_mode \"fresh\" selection as mesh_call.",
+      description: "Sends a message like mesh_call but never waits: it returns right away with task_id and session_state. Use mesh_task_get for the terminal outcome (reply or receipt). Receipt-only tasks return no later reply. Do not resend. Accepts the same session_id or session_mode \"fresh\" selection as mesh_call.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       inputSchema: taskDispatchInputSchema
     },
@@ -979,8 +979,9 @@ function dispatchResult(output: MeshTaskDispatchOutput, priority: "normal" | "ur
     task: publicTask(output.task),
     ...(output.sessionState === undefined ? {} : { session_state: output.sessionState }),
     ...(output.task.delivery?.state === "queued" ? { delivery: "queued" } : {}),
-    ...(notSteerable ? { priority_note: "Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one." } : {}),
-    ...(running ? { next_action: `${busy ? "The session is busy. " : ""}Not finished yet. Call mesh_task_get with task_id ${output.task.task_id} later to read the reply. Don't send the message again.` } : {})
+    ...(notSteerable ? { priority_note: "Claude sessions cannot be interrupted. Check task.delivery for the actual outcome; a receipt-only task does not return a later reply." } : {}),
+    ...(!running && ["accepted", "queued"].includes(output.task.delivery?.state ?? "") ? { next_action: "No reply comes back through this task. Do not resend." } : {}),
+    ...(running ? { next_action: `${busy ? "The session is busy. " : ""}Not finished yet. Call mesh_task_get with task_id ${output.task.task_id} later for the terminal outcome; it may be a receipt without a reply. Don't send the message again.` } : {})
   };
 }
 
@@ -1067,8 +1068,13 @@ export async function executeMeshTask(
     : state === "stubbed" || state === "expired" || state === "refused" ? sessionDelivery("refused", "transport_unavailable", false)
     : sessionDelivery("unknown", "transport_failure", "unknown");
   await options.recordDelivery?.(receipt);
+  if (typeof adapter?.result_error_code === "string" && isResultErrorCode(adapter.result_error_code)) {
+    const code = adapter.result_error_code;
+    throw new MeshTaskExecutionError(code, resultErrorMessage(code) +
+      (code === "result_timeout" ? " Do not resend; delivery evidence is retained." : ""));
+  }
   if (["accepted", "queued", "unknown"].includes(receipt.state)) {
-    // Legacy failed records retain their error; typed uncertainty is observation-only.
+    // Collection and delivery are independent; the coordinator closes receipt-only tasks.
     if (adapter?.delivery !== undefined || state === "queued" || state === "waiting_capacity") return { delivery: receipt };
   }
   if (receipt.state === "refused" || transport === undefined || !["delivered", "read"].includes(transport.status)) {
@@ -1096,7 +1102,7 @@ export async function executeMeshTask(
       if (typeof adapter.result_error_code === "string") {
         const code = adapter.result_error_code;
         if (isResultErrorCode(code)) {
-          throw new MeshTaskExecutionError(code, typeof adapter.result_error === "string" ? adapter.result_error : resultErrorMessage(code));
+          throw new MeshTaskExecutionError(code, (typeof adapter.result_error === "string" ? adapter.result_error : resultErrorMessage(code)) + (code === "result_timeout" ? " Do not resend; delivery evidence is retained." : ""));
         }
       }
       if (typeof adapter.reply === "string") {
@@ -1114,7 +1120,7 @@ export async function executeMeshTask(
   } while (true);
   if (observedUncorrelated) throw new MeshTaskExecutionError("result_uncorrelated", "Agent output was produced with a correlation ID that does not match the task.");
   if (observedEmpty) throw new MeshTaskExecutionError("result_no_output", "Agent produced no textual result for the correlated task.");
-  throw new MeshTaskExecutionError("result_timeout", "The result collector did not persist a correlated result before the grace period expired.");
+  throw new MeshTaskExecutionError("result_timeout", "The result collector did not persist a correlated result before the grace period expired. Do not resend; delivery evidence is retained.");
 }
 
 type ResultErrorCode = "result_no_output" | "result_uncorrelated" | "result_parsing_failure" | "result_timeout";
@@ -1122,7 +1128,7 @@ type FreshSessionFailureCode =
   | "fresh_session_unsupported"
   | "fresh_session_workspace_unauthorized"
   | "fresh_session_create_failed";
-type ExecutionErrorCode = ResultErrorCode | FreshSessionFailureCode | "transport_failure" | "result_too_large";
+type ExecutionErrorCode = ResultErrorCode | FreshSessionFailureCode | "delivery_uncertain" | "transport_failure" | "result_too_large";
 
 const FRESH_SESSION_FAILURES: readonly string[] = [
   "fresh_session_unsupported",

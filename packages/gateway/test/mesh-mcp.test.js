@@ -306,13 +306,14 @@ test("mesh_send targets are real routes plus simulated canaries", () => {
   assert.equal(meshSendTargets({ agents: [] }), undefined);
 });
 
-for (const name of ["mesh_call", "mesh_submit"]) {
-  test(`${name} explains urgent Claude delivery without inventing queue evidence`, async (t) => {
+for (const name of ["mesh_call", "mesh_submit"]) for (const deliveryState of [undefined, "queued", "accepted"]) {
+  test(`${name} explains urgent Claude delivery with receipt ${deliveryState}`, async (t) => {
     const setup = options();
     setup.principal.allowedTools.push(name);
     const output = { duplicate: false, sessionState: "busy", task: {
       task_id: "task-urgent", context_id: "context", message_id: "message-urgent",
-      target_agent_id: "agent.claude", session_id: "synthetic-session", status: "running",
+      target_agent_id: "agent.claude", session_id: "synthetic-session", status: deliveryState === undefined ? "running" : "completed",
+      ...(deliveryState === undefined ? {} : { delivery: { state: deliveryState } }),
       created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z", message: "Adjust the response."
     } };
     t.mock.method(MeshMcpFacade.prototype, name === "mesh_call" ? "callTask" : "submitTask", async () => output);
@@ -333,7 +334,9 @@ for (const name of ["mesh_call", "mesh_submit"]) {
     const result = (await response.json()).result;
     assert.equal(result.isError, undefined, JSON.stringify(result));
     const body = JSON.parse(result.content[0].text);
-    assert.equal(body.delivery, undefined);
-    assert.equal(body.priority_note, "Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one.");
+    assert.equal(body.delivery, deliveryState === "queued" ? "queued" : undefined);
+    if (deliveryState === undefined) assert.match(body.next_action, /terminal outcome; it may be a receipt without a reply/);
+    else assert.match(body.next_action, /No reply.*through this task.*not resend/i);
+    assert.equal(body.priority_note, "Claude sessions cannot be interrupted. Check task.delivery for the actual outcome; a receipt-only task does not return a later reply.");
   });
 }
