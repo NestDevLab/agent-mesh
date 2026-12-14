@@ -273,8 +273,8 @@ REPLY_CURSOR=""
 if [[ "$AGENT_NAME" == codex && "$SUBMIT_ONLY" != true ]]; then
     PANE_PID="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
     if [[ "$PANE_PID" =~ ^[1-9][0-9]*$ ]]; then
-        REPLY_CURSOR="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply-cursor --target "$TARGET" \
-            --pane-pid "$PANE_PID" --launches "$MESH_LAUNCH_RECORD_FILE")" || REPLY_CURSOR=""
+        REPLY_CURSOR="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply-cursor \
+            --pane-pid "$PANE_PID")" || REPLY_CURSOR=""
     fi
 fi
 TMPFILE=$(mktemp)
@@ -425,8 +425,8 @@ _warn_reply_from_pane() {
 # long reply looks complete in the pane. The thread's rollout has all of it.
 RECORDED=""
 if [[ -n "$REPLY_CURSOR" ]]; then
-    RECORDED="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply --target "$TARGET" \
-        --launches "$MESH_LAUNCH_RECORD_FILE" --cursor "$REPLY_CURSOR" <<<"$PROMPT")" || RECORDED=""
+    RECORDED="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply \
+        --pane-pid "$PANE_PID" --cursor "$REPLY_CURSOR" <<<"$PROMPT")" || RECORDED=""
     if [[ -n "$RECORDED" && -z "$RESULT_TOKEN" ]]; then
         printf '%s\n' "$RECORDED"
         exit 0

@@ -61,7 +61,8 @@ def hold(age_ms):
 def record(prompt, reply):
     thread = os.path.basename(lock.name)[:-5]
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    turn = uuid.uuid4().hex
+    tail = uuid.uuid4().hex[13:]
+    turn = str(uuid.UUID(f"{time.time_ns() // 1_000_000:012x}7{tail}"))
     events = [{"type": "item_completed", "turn_id": turn,
                "item": {"type": "UserMessage", "content": [{"type": "text", "text": prompt}]}},
               {"type": "task_complete", "turn_id": turn, "last_agent_message": reply}]
