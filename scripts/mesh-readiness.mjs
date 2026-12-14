@@ -62,6 +62,7 @@ const agentTmuxBundleFiles = [
   "bin/mesh-models.sh",
   "bin/mesh-send.sh",
   "bin/session-writer-status.mjs",
+  "bin/codex-writer-ownership.mjs",
   "agents/claude.conf",
   "agents/codex.conf"
 ];

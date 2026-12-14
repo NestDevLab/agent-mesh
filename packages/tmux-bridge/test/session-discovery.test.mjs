@@ -78,6 +78,7 @@ test("Codex writer status identifies the process that owns the thread lock", asy
   await mkdir(join(procRoot, "4242", "fd"), { recursive: true });
   await writeFile(join(procRoot, "4242", "cmdline"), "/usr/local/bin/codex\0app-server\0");
   await symlink(lock, join(procRoot, "4242", "fd", "7"));
+  await symlink("/opt/mesh-bin/codex", join(procRoot, "4242", "exe"));
 
   const status = await run(home, ["--agent", "codex", "writer-status", id, "--json"], {
     AGENT_WRITER_PROC_ROOT: procRoot

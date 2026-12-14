@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +46,7 @@ async function fakeWriter(f, argv) {
   await mkdir(join(procRoot, "4242", "fd"), { recursive: true });
   await writeFile(join(procRoot, "4242", "cmdline"), argv.join("\0") + "\0");
   await symlink(lock, join(procRoot, "4242", "fd", "7"));
+  await symlink("/opt/mesh-bin/codex", join(procRoot, "4242", "exe"));
   return procRoot;
 }
 
@@ -164,6 +165,9 @@ async function holderScript(f, server) {
   await mkdir(dir, { recursive: true });
   const name = server ? "app-server" : "holder.py";
   await writeFile(join(dir, name), HOLDER + "\n");
+  const python = execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  await copyFile(python, join(dir, "codex"));
+  await chmod(join(dir, "codex"), 0o755);
   return { dir, name };
 }
 
@@ -171,7 +175,7 @@ async function holdLock(f, target, { banner = "", server = false, onInput = fals
   const lock = join(f.codex, "thread-writer-locks", `${f.id}.lock`);
   await mkdir(dirname(lock), { recursive: true });
   const { dir, name } = await holderScript(f, server);
-  const holder = `cd ${dir} && exec -a codex python3 ${name} ${lock} '${banner}' ${onInput ? 1 : 0} ${rolloutPath(f)}`;
+  const holder = `cd ${dir} && exec ./codex ${name} ${lock} '${banner}' ${onInput ? 1 : 0} ${rolloutPath(f)}`;
   assert.notEqual(tmux("new-session", "-d", "-s", target, "bash", "-c", holder), null);
   for (let i = 0; i < 50; i++) {
     const status = await run(f, ["--agent", "codex", "writer-status", f.id, "--json"]);
@@ -333,7 +337,7 @@ test("a writer spawned inside the target after the pane scan is never treated as
   const target = `mesh-resume-guard-late-${process.pid}`;
   // the pane starts a child `codex app-server` lookalike only once release has blocked input
   const { dir } = await holderScript(f, true);
-  const pane = `until [ "$(tmux -L ${socket} display-message -p -t ${target} '#{pane_input_off}')" = 1 ]; do sleep 0.02; done; (cd ${dir} && exec -a codex python3 app-server ${lock} late 0 ${rolloutPath(f)}) & wait`;
+  const pane = `until [ "$(tmux -L ${socket} display-message -p -t ${target} '#{pane_input_off}')" = 1 ]; do sleep 0.02; done; (cd ${dir} && exec ./codex app-server ${lock} late 0 ${rolloutPath(f)}) & wait`;
   assert.notEqual(tmux("new-session", "-d", "-s", target, "bash", "-c", pane), null);
   const panePid = tmux("display-message", "-p", "-t", target, "#{pane_pid}").trim();
 

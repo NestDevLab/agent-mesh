@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createAppServer } from './fixtures/fake-app-server.mjs';
+import { writeCodexProcess } from './fixtures/codex-writer-inventory.mjs';
 
 const exec = promisify(execFile);
 const bin = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin');
@@ -17,7 +18,7 @@ async function fixture(t, mode = 'active') {
   t.after(() => rm(root, { recursive: true, force: true }));
   const procRoot = join(root, 'proc');
   if (mode !== 'unknown-owner') await mkdir(procRoot);
-  if (mode === 'standalone') {
+  if (mode === 'standalone' || mode === 'cli-incomplete') {
     const locks = join(root, '.codex/thread-writer-locks');
     await mkdir(locks, { recursive: true });
     const lock = join(locks, `${session}.lock`);
@@ -25,6 +26,23 @@ async function fixture(t, mode = 'active') {
     await mkdir(join(procRoot, '123/fd'), { recursive: true });
     await writeFile(join(procRoot, '123/cmdline'), ['codex', 'resume', session, ''].join('\0'));
     await symlink(lock, join(procRoot, '123/fd/7'));
+    await symlink('/opt/mesh-bin/codex', join(procRoot, '123/exe'));
+  }
+  if (['foreign-idle', 'wrapper-idle', 'root-unknown', 'cli-incomplete'].includes(mode)) {
+    const locks = join(root, '.codex/thread-writer-locks');
+    await mkdir(locks, { recursive: true });
+    const lock = join(locks, `${session}.lock`);
+    await writeFile(lock, '');
+    await chmod(root, 0o750);
+    if (mode === 'foreign-idle') {
+      for (const [pid, uid] of [[800, 2001], [801, 2002]]) await writeCodexProcess(procRoot, pid, {
+        observable: false, uids: Array(4).fill(uid), gids: Array(4).fill(2003),
+      });
+    } else if (mode === 'wrapper-idle') {
+      await writeCodexProcess(procRoot, 800, { observable: false, executable: null, argv: ['runuser', '--', 'codex'], uids: [0, 0, 0, 0] });
+    } else {
+      await writeCodexProcess(procRoot, 800, { observable: false, uids: [0, 0, 0, 0] });
+    }
   }
   const sessions = join(root, 'sessions');
   await mkdir(sessions);
@@ -41,7 +59,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
     requests.push(message);
     if (!message.id) return;
     if (message.method === 'thread/turns/list') {
-      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'unknown-owner'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
+      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'unknown-owner', 'foreign-idle', 'wrapper-idle', 'root-unknown', 'cli-incomplete'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
     } else if (message.method === 'turn/steer') {
       if (mode === 'timeout') return;
       if (mode === 'error') peer.send({ id: message.id, error: { code: -32600, message: 'synthetic steer failure' } });
@@ -181,7 +199,7 @@ for (const mode of ['active', 'reply-no-anchor', 'reply-stale-only']) {
   });
 }
 
-for (const [mode, code] of [['standalone', 80], ['unknown-owner', 81]]) {
+for (const [mode, code] of [['standalone', 80], ['cli-incomplete', 80], ['unknown-owner', 81], ['root-unknown', 81]]) {
   for (const flags of [['--steer-or-queue', '--delivery-only', '--resume'], ['--steer-or-queue']]) {
     test(`${mode} refuses composed delivery (${flags.join(' ')}) without queue or receipt`, async t => {
       const f = await fixture(t, mode);
@@ -205,5 +223,25 @@ for (const [mode, code] of [['standalone', 80], ['unknown-owner', 81]]) {
     assert.equal(JSON.parse(result.stdout).outcome, 'unknown');
     assert.deepEqual(await f.queueCalls(), []);
     assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
+  });
+}
+
+for (const mode of ['foreign-idle', 'wrapper-idle']) {
+  test(`${mode} retains queue fallback with an existing lock and unrelated unreadable processes`, async t => {
+    const f = await fixture(t, mode);
+    const result = await f.invoke({ extra: ['--resume'] });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).deliveryMethod, 'queue');
+    assert.deepEqual(await f.queueCalls(), [['queue', '--thread', session, '--message', 'Synthetic response', '--resume']]);
+    assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
+  });
+  test(`${mode} held replay still delivers through the queue exactly once`, async t => {
+    const f = await fixture(t, mode);
+    assert.equal((await f.gate('queue')).code, 0);
+    assert.equal(JSON.parse((await f.invoke()).stdout).held, true);
+    const flushed = await f.gate('on');
+    assert.equal(flushed.code, 0, flushed.stderr);
+    assert.equal(JSON.parse(flushed.stdout).counts.delivered, 1);
+    assert.equal((await f.queueCalls()).length, 1);
   });
 }

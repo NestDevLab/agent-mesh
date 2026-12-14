@@ -116,7 +116,7 @@ test("steer refuses Claude and invalid input before connecting", async (t) => {
   assert.deepEqual(f.requests, []);
 });
 
-for (const owner of ['cli', 'cli-stale-active', 'none', 'stale-lock', 'unknown', 'incomplete', 'app-server']) {
+for (const owner of ['cli', 'cli-stale-active', 'cli-incomplete', 'none', 'stale-lock', 'unknown', 'incomplete', 'app-server']) {
   test(`unloaded thread with ${owner} ownership never mistakes a live CLI for idle`, async t => {
     const f = await fixture(t, (message, peer) => {
       peer.send({ id: message.id, result: message.method === 'thread/turns/list'
@@ -124,7 +124,7 @@ for (const owner of ['cli', 'cli-stale-active', 'none', 'stale-lock', 'unknown',
         : message.method === 'thread/read' ? { thread: { status: { type: 'notLoaded' } } } : {} });
     });
     if (owner === 'unknown') await rm(f.procRoot, { recursive: true });
-    if (['cli', 'cli-stale-active', 'incomplete', 'stale-lock', 'app-server'].includes(owner)) {
+    if (['cli', 'cli-stale-active', 'cli-incomplete', 'incomplete', 'stale-lock', 'app-server'].includes(owner)) {
       const locks = join(f.root, '.codex/thread-writer-locks');
       await mkdir(locks, { recursive: true });
       const lock = join(locks, `${session}.lock`);
@@ -132,6 +132,12 @@ for (const owner of ['cli', 'cli-stale-active', 'none', 'stale-lock', 'unknown',
       await mkdir(join(f.procRoot, '123/fd'), { recursive: true });
       await writeFile(join(f.procRoot, '123/cmdline'), ['codex', owner === 'app-server' ? 'app-server' : 'resume', session, ''].join('\0'));
       await symlink(lock, join(f.procRoot, '123/fd/7'));
+      await symlink('/opt/mesh-bin/codex', join(f.procRoot, '123/exe'));
+      if (owner === 'cli-incomplete') {
+        await mkdir(join(f.procRoot, '999'));
+        await writeFile(join(f.procRoot, '999/cmdline'), 'codex\0');
+        await symlink('/opt/mesh-bin/codex', join(f.procRoot, '999/exe'));
+      }
       if (owner === 'incomplete') await rm(join(f.procRoot, '123/fd'), { recursive: true });
       if (owner === 'stale-lock') await rm(join(f.procRoot, '123'), { recursive: true });
     }

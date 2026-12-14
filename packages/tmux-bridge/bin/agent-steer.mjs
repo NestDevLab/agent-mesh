@@ -56,14 +56,17 @@ async function steerCodex(threadId, text, timeout) {
           "--agent", "codex", "--session", threadId, "--json", "--require-complete",
         ], { timeout, maxBuffer: 1024 * 1024 });
         ownership = JSON.parse(stdout);
-      } catch {
-        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
+      } catch (error) {
+        // Strict discovery can return positive writer evidence alongside an incomplete inventory.
+        if (error.code === 5) {
+          try { ownership = JSON.parse(error.stdout); } catch { /* No trustworthy inventory. */ }
+        }
       }
-      if (!Array.isArray(ownership.writers) || ownership.discovery?.complete !== true) {
-        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
-      }
-      if (ownership.writers.some(writer => writer.role !== "app-server")) {
+      if (Array.isArray(ownership?.writers) && ownership.writers.some(writer => writer.role === "cli")) {
         throw Object.assign(new Error("standalone session owned by a live local Codex CLI; nothing was sent; send with agent-send.sh when idle, or interrupt with Escape as the agent-tmux guide explains"), { exitCode: STANDALONE_SESSION });
+      }
+      if (!Array.isArray(ownership?.writers) || ownership.discovery?.complete !== true) {
+        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
       }
       throw Object.assign(new Error(`thread ${threadId} has no active turn; nothing was sent, use codex queue --thread ${threadId} --message <text> --resume`), { exitCode: NO_ACTIVE_TURN });
     }

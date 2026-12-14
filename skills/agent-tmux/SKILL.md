@@ -634,7 +634,15 @@ an empty value that disables attachment.
 For an existing session, use `agent-session.sh --agent codex writer-status
 <SESSION_ID> --json` to inspect the local owner. For a completeness check, use
 `node "$BIN/session-writer-status.mjs" --agent codex --session <SESSION_ID>
---json --require-complete`; incomplete discovery exits 5. A CLI writer plus steer exit 80
+--json --require-complete`; incomplete discovery exits 5. Positive CLI owner
+proof takes precedence over incomplete discovery: steer still exits 80 and sends
+nothing. Protected executable links use only argv[0] to identify a candidate;
+a readable non-Codex executable is excluded, and Codex appearing in wrapper
+arguments does not make the wrapper an owner. Children are inspected separately.
+Unreadable native Codex processes are excluded only when verified lock or ancestor
+permissions deny access, including group membership and ACL uncertainty. A real
+root Codex process, or one with effective capabilities, remains a possible owner
+when descriptors are unreadable; no DAC-based exclusion is allowed for it. A CLI writer plus steer exit 80
 identifies the standalone case; persisted `interrupted` history alone does not
 prove it is idle. `--steer-or-queue` propagates exits 80 and 81 without a queue,
 resume, second writer, or delivery receipt. Wait for the existing pane to become
