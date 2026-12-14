@@ -159,7 +159,7 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
   const taskCoordinator = new MeshTaskCoordinator({
     store: new MeshTaskStore({ stateDir }),
     execute: (task, hooks) => task.worker_id === undefined
-      ? executeMeshTask(gateway, task, undefined, { bindSession: hooks.bindSession })
+      ? executeMeshTask(gateway, task, undefined, { bindSession: hooks.bindSession, recordDelivery: hooks.recordDelivery })
       : workspaceWorkers === undefined ? Promise.reject(new Error("workspace_worker_unavailable")) : workspaceWorkers.execute(task, hooks)
   });
   const targets = meshSendTargets(config);
@@ -627,6 +627,7 @@ function createAgentSessionRegistry(config: AgentSessionsConfig | undefined): Ag
     agentId: provider.target_agent_id,
     agentType: provider.agent_type,
     agentSessionPath: config.agentSessionPath,
+    onDiagnostic: (event) => { process.stderr.write(`${JSON.stringify({ type: "session_provider_diagnostic", ...event })}\n`); },
     agentSendPath: config.agentSendPath,
     ...(config.agentNativeCallPath === undefined ? {} : { agentNativeCallPath: config.agentNativeCallPath }),
     ...(config.agentManagedInboxRoot === undefined ? {} : { agentManagedInboxRoot: config.agentManagedInboxRoot }),

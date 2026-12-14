@@ -244,7 +244,10 @@ test("active Codex result collection failures remain delivered with typed result
     });
     assert.equal(result.ok, true);
     assert.equal(result.result_error_code, resultErrorCode);
-    assert.match(result.error, /collection detail/);
+    if (code === 124) {
+      assert.equal(result.delivery.state, "unknown");
+      assert.match(result.error, /timed out/);
+    } else assert.match(result.error, /collection detail/);
   }
 });
 
@@ -267,7 +270,8 @@ test("active Codex spawned sub-agents return a typed unsupported-interaction err
     messageId: "message-subagent", contextId: "context", correlationId: "task-subagent",
     idempotencyKey: "idem-subagent"
   });
-  assert.deepEqual(result, {
+  assert.deepEqual({ ...result, delivery: undefined }, {
+    delivery: undefined,
     ok: false,
     error_code: "session_interaction_unsupported",
     error: "Codex spawned sub-agent sessions are readable but do not accept direct queued turns."
@@ -559,7 +563,7 @@ test("cloud sessions are reachable only when listed and only as delivery", async
     cloudSessions: { "workspace.allowed": ["session_abc123"] },
     run: async (command, args) => {
       calls.push({ command, args: [...args] });
-      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued" }), stderr: "" };
+      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued", agent: "claude", sessionId: "session_abc123", correlationId: "task-cloud" }), stderr: "" };
       return { code: 3, stdout: "", stderr: "not found" };
     }
   });
@@ -569,7 +573,8 @@ test("cloud sessions are reachable only when listed and only as delivery", async
   assert.equal(calls.length, 0);
   const sent = await instance.send({ ...scope, message: "hello", messageId: "m", contextId: "c", correlationId: "task-cloud", idempotencyKey: "i" });
   assert.equal(sent.ok, true);
-  assert.match(sent.reply, /no reply comes back/);
+  assert.equal(sent.delivery.state, "queued");
+  assert.equal(sent.reply, undefined);
   const native = calls.find((call) => call.command === process.execPath).args;
   assert.deepEqual(native.slice(1, 7), ["--agent", "claude", "--cloud", "--delivery-only", "--session", "session_abc123"]);
   assert.match(native.at(-1), /grants no approval/);
@@ -642,18 +647,18 @@ test("urgent with a live writer doesn't wait behind a queued send", async () => 
   await stuck;
 });
 
-for (const urgent of [true, false]) test(urgent ? "a held delivery is not reported as queued" : "a non-urgent held receipt keeps the native result mapping", async () => {
+for (const urgent of [true, false]) test(urgent ? "an urgent held delivery stays queued without a result" : "a non-urgent held delivery stays queued without a result", async () => {
   const { instance } = provider({
     agentNativeCallPath: "/bridge/agent-native-call.mjs",
     run: async (command, args) => {
-      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued", held: true }), stderr: "" };
+      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued", held: true, agent: "codex", sessionId: "session-new", correlationId: "t" }), stderr: "" };
       if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ agent_type: "codex", sessions: [sessions[0]] }), stderr: "" };
       return { code: 0, stdout: JSON.stringify({ agent: "codex", sessionId: "session-new", writers: [{ pid: 42, kind: "codex" }] }), stderr: "" };
     }
   });
   const result = await instance.send({ sessionId: "session-new", workspaceId: "workspace.allowed", urgent, message: "m", messageId: "m", contextId: "c", correlationId: "t", idempotencyKey: "i" });
-  if (urgent) assert.match(result.reply, /^Held/);
-  else assert.equal(result.reply, JSON.stringify({ status: "queued", held: true }));
+  assert.equal(result.reply, undefined);
+  assert.equal(result.delivery.state, "queued");
 });
 
 test("urgent native result timeout stays a result timeout without a second send", async () => {

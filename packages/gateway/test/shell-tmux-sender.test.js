@@ -111,7 +111,8 @@ test("maps a spawn rejection to ok:false", async () => {
   const res = await sender.send(baseInput);
 
   assert.equal(res.ok, false);
-  assert.match(res.error, /ENOENT/);
+  assert.equal(res.delivery.state, "unknown");
+  assert.equal(res.delivery.attempted, "unknown");
 });
 
 test("defaults timeout to 120 and omits MESH_TMUX_SOCKET when unset", async () => {

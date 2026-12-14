@@ -2,7 +2,7 @@ import type { DeliveryRecord } from "../schema/delivery.js";
 import type { AgentMessageEnvelopeV1 } from "../schema/envelope.js";
 
 export interface AdapterDispatchResult {
-  status: "delivered" | "failed" | "stubbed" | "waiting_capacity";
+  status: DeliveryRecord["status"];
   external_id?: string;
   details?: Record<string, unknown>;
 }

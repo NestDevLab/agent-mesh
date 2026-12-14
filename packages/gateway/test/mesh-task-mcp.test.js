@@ -38,7 +38,7 @@ async function setup(
     agents: [{ id: "agent.codex", name: "Codex", provider: "codex" }],
     rateLimiter: new FixedWindowMeshMcpRateLimiter(),
     taskCoordinator,
-    ...(sessionRegistry === undefined ? {} : { sessionRegistry })
+    ...(sessionRegistry === undefined ? {} : { sessionRegistry: { resolve: async (_agentId, input) => input.sessionId, ...sessionRegistry } })
   });
   return { stateDir, store, taskCoordinator, principal, facade };
 }
@@ -113,7 +113,7 @@ test("session discovery and targeted tasks remain scoped to the principal worksp
   assert.equal((await store.get(output.task.task_id)).session_id, "session-1");
   await assert.rejects(
     facade.callTask(input({ sessionId: "session-outside", idempotencyKey: "outside" }), 2_000),
-    /not available in the authenticated workspace/
+    /session_selector_unknown/
   );
 });
 
@@ -446,7 +446,8 @@ test("urgent overtakes a task stuck on the same session", async () => {
 });
 
 test("cse_ and session_ forms of a cloud id share one task key", async () => {
-  const { facade, store } = await setup(neverEnds, sessionsIn("free"));
+  const registry = { ...sessionsIn("free"), resolve: async (_agentId, input) => input.sessionId.replace(/^cse_/, "session_") };
+  const { facade, store } = await setup(neverEnds, registry);
   const { task } = await facade.submitTask(input({ sessionId: "cse_abc" }));
   assert.equal((await store.get(task.task_id)).session_id, "session_abc");
 });

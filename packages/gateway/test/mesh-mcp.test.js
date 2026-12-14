@@ -307,7 +307,7 @@ test("mesh_send targets are real routes plus simulated canaries", () => {
 });
 
 for (const name of ["mesh_call", "mesh_submit"]) {
-  test(`${name} explains urgent Claude delivery while keeping queued status`, async (t) => {
+  test(`${name} explains urgent Claude delivery without inventing queue evidence`, async (t) => {
     const setup = options();
     setup.principal.allowedTools.push(name);
     const output = { duplicate: false, sessionState: "busy", task: {
@@ -333,7 +333,7 @@ for (const name of ["mesh_call", "mesh_submit"]) {
     const result = (await response.json()).result;
     assert.equal(result.isError, undefined, JSON.stringify(result));
     const body = JSON.parse(result.content[0].text);
-    assert.equal(body.delivery, "queued");
+    assert.equal(body.delivery, undefined);
     assert.equal(body.priority_note, "Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one.");
   });
 }

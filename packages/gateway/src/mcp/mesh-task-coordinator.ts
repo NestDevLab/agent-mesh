@@ -1,3 +1,4 @@
+import { sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import type { MeshTaskArtifact, MeshTaskRecord, MeshTaskStoreLike } from "./mesh-task-store.js";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -19,11 +20,15 @@ const EXECUTION_ERROR_CODES = new Set([
 ]);
 
 export interface MeshTaskExecutionResult {
-  text: string;
+  text?: string;
+  delivery?: SessionDelivery;
   artifacts?: readonly MeshTaskArtifact[];
 }
 
-export interface MeshTaskExecutionHooks { bindSession(sessionId: string): Promise<void> }
+export interface MeshTaskExecutionHooks {
+  bindSession(sessionId: string): Promise<void>;
+  recordDelivery(delivery: SessionDelivery): Promise<void>;
+}
 
 export type MeshTaskExecutor = (task: MeshTaskRecord, hooks: MeshTaskExecutionHooks) => Promise<MeshTaskExecutionResult>;
 
@@ -40,7 +45,7 @@ export class MeshTaskCoordinator {
 
   async submit(input: Parameters<MeshTaskStoreLike["create"]>[0]): Promise<{ task: MeshTaskRecord; duplicate: boolean }> {
     const created = await this.store.create(input);
-    if (!TERMINAL.has(created.task.status)) this.schedule(created.task);
+    if (!TERMINAL.has(created.task.status) && created.task.status === "submitted") this.schedule(created.task);
     return created;
   }
 
@@ -121,37 +126,50 @@ export class MeshTaskCoordinator {
   private async run(taskId: string): Promise<void> {
     let task = await this.store.get(taskId);
     if (task === undefined || TERMINAL.has(task.status)) return;
-    if (task.status === "working" && task.session_mode === "fresh") {
+    if (task.status === "working") {
+      if (task.delivery !== undefined && task.delivery.state !== "accepted") return;
       // still working after a restart: the session and prompt may already exist, don't risk doing either twice
       await this.store.update({
         ...task,
         status: "failed",
+        delivery: sessionDelivery("unknown", "executor_interrupted", "unknown"),
         error: {
           code: "delivery_uncertain",
-          message: "Fresh session task was interrupted; session creation or delivery may have happened and is not retried."
+          message: "Task execution was interrupted; delivery may have happened and is not retried."
         }
       });
       return;
     }
     task = await this.store.update({ ...task, status: "working" });
     try {
-      const execution = await this.execute(task, { bindSession: async (sessionId) => {
+      const execution = await this.execute(task, { recordDelivery: async (delivery) => {
+        const latest = await this.store.get(taskId);
+        if (latest !== undefined && !TERMINAL.has(latest.status)) await this.store.update({ ...latest, delivery });
+      }, bindSession: async (sessionId) => {
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(sessionId)) throw new Error("Invalid native session ID.");
         const latest = await this.store.get(taskId);
         if (latest === undefined || TERMINAL.has(latest.status) || latest.session_mode !== "fresh") return;
         await this.store.update({ ...latest, session_id: sessionId,
           ...(latest.session_provenance === undefined ? {} : { session_provenance: { ...latest.session_provenance, session_id: sessionId } }) });
       } });
-      const latest = await this.store.get(taskId);
-      if (latest === undefined || latest.status === "cancelled") return;
+      let latest = await this.store.get(taskId);
+      if (latest === undefined || TERMINAL.has(latest.status)) return;
+      if (execution.delivery !== undefined) latest = await this.store.update({ ...latest, delivery: execution.delivery });
+      if (latest.delivery?.state === "refused") {
+        await this.store.update({ ...latest, status: "failed", error: { code: "transport_failure", message: latest.delivery.reason_code } });
+        return;
+      }
+      if (execution.text === undefined || latest.delivery?.state === "queued" || latest.delivery?.state === "unknown") return;
       await this.store.update({
         ...latest,
+        delivery: latest.delivery === undefined || latest.delivery.state === "accepted"
+          ? sessionDelivery("read", "correlated_result", true, false, "correlated_processing") : latest.delivery,
         status: "completed",
         result: { text: execution.text, artifacts: execution.artifacts ?? [] }
       });
     } catch (error) {
       const latest = await this.store.get(taskId);
-      if (latest === undefined || latest.status === "cancelled") return;
+      if (latest === undefined || TERMINAL.has(latest.status)) return;
       await this.store.update({
         ...latest,
         status: "failed",

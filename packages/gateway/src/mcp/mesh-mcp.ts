@@ -1,3 +1,5 @@
+import { SessionSelectorError } from "../adapters/agent-session-provider.js";
+import { sessionDelivery, isSessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { MeshReadError } from "./mesh-read-error.js";
 import { isPlexusServicePrincipal, PLEXUS_GRAPH_TOOLS, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
 import type { PlexusReadAccess } from "./plexus-access.js";
@@ -23,7 +25,7 @@ import type {
   AgentSessionSearchPage,
   AgentTranscriptPage
 } from "../adapters/agent-session-provider.js";
-import { canonicalCloudSessionId } from "../adapters/agent-session-provider.js";
+
 import type { AgentSessionLiveStatus, SessionAccessProfile } from "../adapters/agent-session-provider.js";
 import { MeshTaskCoordinator } from "./mesh-task-coordinator.js";
 import type { MeshTaskRecord } from "./mesh-task-store.js";
@@ -364,8 +366,8 @@ export class MeshMcpFacade {
     this.assertAllowed("mesh_session_status");
     const target = this.allowedTarget(input.targetAgentId);
     const workspaceId = resolveScope("workspace", input.workspaceId, this.options.principal.allowedWorkspaceIds);
-    const scope = { workspaceId, sessionId: input.sessionId };
-    const session = await this.sessions(target.id).get(target.id, scope);
+    const scope = { workspaceId, sessionId: await this.resolveSession(target.id, workspaceId, input.sessionId) };
+    const session = await sessionLookup(async () => this.sessions(target.id).get(target.id, scope));
     if (session === undefined) throw new Error("Agent session is not available in the authenticated workspace.");
     const live = await this.sessions(target.id).status(target.id, scope);
     return {
@@ -375,7 +377,7 @@ export class MeshMcpFacade {
       last_step: live.last_step,
       checklist: live.checklist,
       last_activity_at: live.last_activity_at ?? session.last_activity_at ?? null,
-      queue_length: await this.options.taskCoordinator?.sessionQueueLength(canonicalCloudSessionId(input.sessionId)) ?? 0
+      queue_length: await this.options.taskCoordinator?.sessionQueueLength(scope.sessionId) ?? 0
     };
   }
 
@@ -424,10 +426,10 @@ export class MeshMcpFacade {
     this.assertAllowed("mesh_agent_session_get");
     const target = this.allowedTarget(input.targetAgentId);
     const workspaceId = resolveScope("workspace", input.workspaceId, this.options.principal.allowedWorkspaceIds);
-    const session = await this.sessions(target.id).get(target.id, {
+    const session = await sessionLookup(async () => this.sessions(target.id).get(target.id, {
       workspaceId,
-      sessionId: input.sessionId
-    });
+      sessionId: await this.resolveSession(target.id, workspaceId, input.sessionId)
+    }));
     if (session === undefined) {
       throw new Error("Agent session is not available in the authenticated workspace.");
     }
@@ -462,12 +464,12 @@ export class MeshMcpFacade {
     this.assertAllowed("mesh_agent_session_transcript");
     const target = this.allowedTarget(input.targetAgentId);
     const workspaceId = resolveScope("workspace", input.workspaceId, this.options.principal.allowedWorkspaceIds);
-    const transcript = await this.sessions(target.id).transcript(target.id, {
+    const transcript = await sessionLookup(async () => this.sessions(target.id).transcript(target.id, {
       workspaceId,
-      sessionId: input.sessionId,
+      sessionId: await this.resolveSession(target.id, workspaceId, input.sessionId),
       cursor: input.cursor,
       limit: input.limit
-    });
+    }));
     if (transcript === undefined) {
       throw new Error("Agent session is not available in the authenticated workspace.");
     }
@@ -490,11 +492,24 @@ export class MeshMcpFacade {
     return this.sessions(target.id).create(target.id, { workspaceId, accessProfile: input.accessProfile });
   }
 
+  private async resolveSession(agentId: string, workspaceId: string, selector: string): Promise<string> {
+    const authorize = async (id: string) => {
+      const binding = await this.options.taskCoordinator?.sessionBinding(id);
+      return binding === undefined || (binding.principal_id === this.options.principal.id && binding.target_agent_id === agentId && binding.workspace_id === workspaceId);
+    };
+    const sessionId = this.options.sessionRegistry === undefined ? selector
+      : await this.sessions(agentId).resolve(agentId, { workspaceId, sessionId: selector, authorize });
+    const binding = await this.options.taskCoordinator?.sessionBinding(sessionId);
+    if (binding !== undefined && (binding.principal_id !== this.options.principal.id || binding.target_agent_id !== agentId || binding.workspace_id !== workspaceId)) {
+      throw new Error("session_selector_unknown");
+    }
+    return sessionId;
+  }
+
   private async taskInput(rawInput: MeshTaskDispatchInput) {
-    // cse_ and session_ name the same cloud session, the binding and queue need one key
-    const input = rawInput.sessionId === undefined ? rawInput : { ...rawInput, sessionId: canonicalCloudSessionId(rawInput.sessionId) };
-    const target = this.allowedTarget(input.targetAgentId);
-    const workspaceId = resolveScope("workspace", input.workspaceId, this.options.principal.allowedWorkspaceIds);
+    const target = this.allowedTarget(rawInput.targetAgentId);
+    const workspaceId = resolveScope("workspace", rawInput.workspaceId, this.options.principal.allowedWorkspaceIds);
+    const input = rawInput.sessionId === undefined ? rawInput : { ...rawInput, sessionId: await this.resolveSession(target.id, workspaceId, rawInput.sessionId) };
     const binding = input.sessionId === undefined ? undefined : await this.options.taskCoordinator?.sessionBinding(input.sessionId);
     if (binding !== undefined && (binding.principal_id !== this.options.principal.id || binding.target_agent_id !== target.id || binding.workspace_id !== workspaceId)) {
       throw new Error("Session access denied: principal, agent or workspace mismatch.");
@@ -527,10 +542,10 @@ export class MeshMcpFacade {
       }
     }
     if (input.sessionId !== undefined && workerId === undefined) {
-      const session = await this.sessions(target.id).get(target.id, {
+      const session = await sessionLookup(async () => this.sessions(target.id).get(target.id, {
         workspaceId,
-        sessionId: input.sessionId
-      });
+        sessionId: input.sessionId!
+      }));
       if (session === undefined) {
         throw new Error("Agent session is not available in the authenticated workspace.");
       }
@@ -603,7 +618,7 @@ const deliveryStatusSchema = z.object({
 
 const taskDispatchInputSchema = z.object({
   target_agent_id: identifierSchema,
-  session_id: identifierSchema.optional(),
+  session_id: z.string().min(1).max(2048).optional(),
   session_mode: z.enum(["fresh"]).optional(),
   access_mode: z.enum(["read-only", "workspace-write"]).optional().describe("Defaults to read-only for new sessions. workspace-write requires an explicit owner grant and isolated worker. Existing sessions retain their original mode; explicit changes are rejected."),
   workspace_id: identifierSchema.optional(),
@@ -638,7 +653,7 @@ const agentSessionCreateSchema = z.object({
 export const agentSessionGetSchema = z.object({
   target_agent_id: identifierSchema,
   workspace_id: identifierSchema.optional(),
-  session_id: identifierSchema
+  session_id: z.string().min(1).max(2048)
 });
 const sessionStatusSchema = agentSessionGetSchema;
 const agentSessionsSearchSchema = z.object({
@@ -651,7 +666,7 @@ const agentSessionsSearchSchema = z.object({
 const agentSessionTranscriptSchema = z.object({
   target_agent_id: identifierSchema,
   workspace_id: identifierSchema.optional(),
-  session_id: identifierSchema,
+  session_id: z.string().min(1).max(2048),
   cursor: z.string().min(1).max(512).optional(),
   limit: z.number().int().min(1).max(100).optional()
 });
@@ -963,7 +978,7 @@ function dispatchResult(output: MeshTaskDispatchOutput, priority: "normal" | "ur
     duplicate: output.duplicate,
     task: publicTask(output.task),
     ...(output.sessionState === undefined ? {} : { session_state: output.sessionState }),
-    ...(running && busy && (priority !== "urgent" || notSteerable) ? { delivery: "queued" } : {}),
+    ...(output.task.delivery?.state === "queued" ? { delivery: "queued" } : {}),
     ...(notSteerable ? { priority_note: "Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one." } : {}),
     ...(running ? { next_action: `${busy ? "The session is busy. " : ""}Not finished yet. Call mesh_task_get with task_id ${output.task.task_id} later to read the reply. Don't send the message again.` } : {})
   };
@@ -981,6 +996,7 @@ export function publicTask(task: MeshTaskRecord) {
     access_mode: task.access_mode ?? "read-only",
     ...(task.workspace_path === undefined ? {} : { workspace_path: task.workspace_path }),
     status: task.status,
+    ...(task.delivery === undefined ? {} : { delivery: task.delivery }),
     created_at: task.created_at,
     updated_at: task.updated_at,
     message: task.message,
@@ -995,6 +1011,7 @@ export async function executeMeshTask(
   now: () => Date = () => new Date(),
   options: {
     bindSession?: (sessionId: string) => Promise<void>;
+    recordDelivery?: (delivery: SessionDelivery) => Promise<void>;
     resultWaitMs?: number;
     resultPollMs?: number;
     sleep?: (ms: number) => Promise<void>;
@@ -1040,11 +1057,25 @@ export async function executeMeshTask(
       if (event.details.adapter_id === transportAdapterId && details?.correlation_id === task.task_id && typeof details.resolved_session_id === "string") await options.bindSession(details.resolved_session_id);
     }
   }
-  if (transport === undefined || transport.status !== "delivered") {
+  const audits = await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id });
+  const adapter = [...audits].reverse().find(event => event.details.adapter_id === transportAdapterId &&
+    (event.details.adapter_details as Record<string, unknown> | undefined)?.correlation_id === task.task_id)?.details.adapter_details as Record<string, unknown> | undefined;
+  const state = transport?.status;
+  const receipt = isSessionDelivery(adapter?.delivery) ? adapter.delivery
+    : state === "delivered" || state === "read" ? sessionDelivery("delivered", "transport_delivered", true)
+    : state === "queued" || state === "waiting_capacity" ? sessionDelivery("queued", "transport_queued", false)
+    : state === "stubbed" || state === "expired" || state === "refused" ? sessionDelivery("refused", "transport_unavailable", false)
+    : sessionDelivery("unknown", "transport_failure", "unknown");
+  await options.recordDelivery?.(receipt);
+  if (["accepted", "queued", "unknown"].includes(receipt.state)) {
+    // Legacy failed records retain their error; typed uncertainty is observation-only.
+    if (adapter?.delivery !== undefined || state === "queued" || state === "waiting_capacity") return { delivery: receipt };
+  }
+  if (receipt.state === "refused" || transport === undefined || !["delivered", "read"].includes(transport.status)) {
     const freshFailure = task.session_mode === "fresh"
-      ? await freshSessionFailure(gateway, task.message_id, transportAdapterId)
-      : undefined;
+      ? await freshSessionFailure(gateway, task.message_id, transportAdapterId) : undefined;
     if (freshFailure !== undefined) throw new MeshTaskExecutionError(freshFailure, freshSessionFailureMessage(freshFailure));
+    if (receipt.state === "refused" && adapter?.delivery !== undefined) return { delivery: receipt };
     throw new MeshTaskExecutionError("transport_failure", `Agent transport did not deliver the request: ${transport?.status ?? "missing"}.`);
   }
   const deadline = Date.now() + (options.resultWaitMs ?? 2_000);
@@ -1074,6 +1105,7 @@ export async function executeMeshTask(
           continue;
         }
         if (adapter.reply.length > 131_072) throw new MeshTaskExecutionError("result_too_large", "Agent result exceeds the MCP task result limit.");
+        await options.recordDelivery?.(sessionDelivery("read", "correlated_result", true, false, "correlated_processing"));
         return { text: adapter.reply, artifacts: [] };
       }
     }
@@ -1146,6 +1178,16 @@ function resultErrorMessage(code: ResultErrorCode): string {
     result_timeout: "Agent result collection timed out."
   };
   return messages[code];
+}
+
+async function sessionLookup<T>(read: () => Promise<T | undefined>): Promise<T> {
+  try {
+    const value = await read();
+    if (value !== undefined) return value;
+  } catch (error) {
+    if (error instanceof SessionSelectorError) throw error;
+  }
+  throw new SessionSelectorError("session_selector_unknown");
 }
 
 function resolveScope(kind: "workspace" | "domain", supplied: string | undefined, allowed: readonly string[]): string {
@@ -1241,6 +1283,7 @@ function errorResult(error: unknown) {
   const message = error instanceof Error ? error.message : "Unknown Agent Mesh MCP error";
   return {
     content: [{ type: "text" as const, text: message }],
+    ...(/^session_selector_(unknown|ambiguous|unsupported)$/.test(message) ? { structuredContent: { error_code: message } } : {}),
     isError: true
   };
 }

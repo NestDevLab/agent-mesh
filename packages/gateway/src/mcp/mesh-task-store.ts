@@ -1,3 +1,4 @@
+import { sessionDelivery, deliveryAdvances, isSessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -70,6 +71,7 @@ export interface MeshTaskRecord {
   status: MeshTaskStatus;
   created_at: string;
   updated_at: string;
+  delivery?: SessionDelivery;
   result?: MeshTaskResult;
   error?: MeshTaskError;
 }
@@ -180,6 +182,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
       idempotency_key: input.idempotencyKey,
       input_hash: inputHash,
       status: "submitted",
+      delivery: sessionDelivery("accepted", "task_admitted", false, false, "gateway_admission", now),
       created_at: now,
       updated_at: now
     };
@@ -190,8 +193,14 @@ export class MeshTaskStore implements MeshTaskStoreLike {
 
   async update(task: MeshTaskRecord): Promise<MeshTaskRecord> {
     return this.exclusive(async () => {
+    const current = (await this.listUnlocked()).find(item => item.task_id === task.task_id);
+    if (task.delivery !== undefined && !isSessionDelivery(task.delivery)) throw new Error("Invalid delivery record.");
+    if (current !== undefined && ["completed", "failed", "cancelled"].includes(current.status)) return current;
+    const delivery = current?.delivery !== undefined && (task.delivery === undefined || !deliveryAdvances(current.delivery.state, task.delivery.state))
+      ? current.delivery : task.delivery;
     const updated = {
       ...task,
+      ...(delivery === undefined ? {} : { delivery }),
       labels: [...task.labels],
       updated_at: (this.clock?.now() ?? new Date()).toISOString()
     };

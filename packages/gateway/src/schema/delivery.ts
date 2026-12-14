@@ -17,7 +17,11 @@ export const DELIVERY_STATUSES = [
   "failed",
   "expired",
   "stubbed",
-  "waiting_capacity"
+  "waiting_capacity",
+  "accepted",
+  "read",
+  "refused",
+  "unknown"
 ] as const;
 
 export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];

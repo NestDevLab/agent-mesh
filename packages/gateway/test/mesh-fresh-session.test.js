@@ -352,14 +352,15 @@ test("a failed session creation fails the task without falling back to another s
   }
 });
 
-test("a delivery failure after creation fails the task instead of completing it", async () => {
+test("an uncertain paste after creation stays observable without completing or resending", async () => {
   const h = await harness({ send: () => ({ code: 1, stdout: "", stderr: "ERROR: paste failed" }) });
   try {
-    const { task } = await h.facade.callTask(fresh(), 2_000);
-    assert.equal(task.status, "failed");
-    assert.equal(task.error.code, "transport_failure");
+    const { task } = await h.facade.callTask(fresh(), 100);
+    assert.equal(task.status, "working");
+    assert.equal(task.delivery.state, "unknown");
     assert.equal(task.result, undefined);
     assert.match(task.session_id, UUID);
+    assert.equal(h.bridge.calls.filter(call => call.command === "/bridge/agent-send.sh").length, 1);
   } finally { await h.cleanup(); }
 });
 

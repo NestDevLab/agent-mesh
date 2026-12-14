@@ -801,8 +801,8 @@ export class GatewayService implements AgentMeshGateway {
   }
 }
 
-function isAdapterFinalStatus(status: string): status is "delivered" | "failed" | "stubbed" | "waiting_capacity" {
-  return status === "delivered" || status === "failed" || status === "stubbed" || status === "waiting_capacity";
+function isAdapterFinalStatus(status: string): status is DeliveryRecord["status"] {
+  return ["delivered", "failed", "stubbed", "waiting_capacity", "accepted", "queued", "read", "refused", "unknown"].includes(status);
 }
 
 function isValidDeliveryTransition(
@@ -811,7 +811,8 @@ function isValidDeliveryTransition(
 ): boolean {
   const allowed: Record<DeliveryRecord["status"], readonly DeliveryRecord["status"][]> = {
     queued: ["dispatching", "expired"],
-    dispatching: ["dispatching", "delivered", "failed", "stubbed", "expired", "waiting_capacity"],
+    dispatching: ["dispatching", "delivered", "failed", "stubbed", "expired", "waiting_capacity", "accepted", "queued", "read", "refused", "unknown"],
+    accepted: [], read: [], refused: [], unknown: [],
     delivered: [],
     failed: [],
     expired: [],

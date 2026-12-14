@@ -559,3 +559,53 @@ revocation. Signature and expiry verification remain mandatory.
 
 Before enabling the profile, independently qualify that the upstream proxy does
 not expose `/oikuma` externally. No assertion or user payload may be logged.
+
+## Session selectors and delivery evidence
+
+Session-taking tools resolve a selector once, through the selected provider,
+prior to session authorization, task binding, queue selection and idempotency.
+Accepted selectors are native UUIDs, `local_<uuid>`, `session_…`, `cse_…`, and
+`https://claude.ai/code/session_…` (or its `cse_…` form). The native metadata and
+Plexus catalogue used by `session-link-sources.py` supply the aliases; no alias
+store is created. Local evidence takes precedence over a configured cloud list.
+An alias does not identify a cloud runtime merely because it has a web address.
+Graph selections use the same provider resolver and exact graph grants, retaining
+qualified graph identities. Unknown or unauthorized selectors return
+`session_selector_unknown`; unsupported syntax (including `cshk_`) returns
+`session_selector_unsupported`; multiple authorized matches return
+`session_selector_ambiguous`. Neither errors nor aliases disclose unauthorized
+candidates or grant access to another workspace, principal or worker binding.
+
+New tasks carry a `delivery` record independently of task/result status:
+`state`, `reason_code`, `attempted` (`true`, `false`, or `"unknown"`), `retryable`,
+`timestamp`, and `evidence_kind`. Older records and `transport_failure` errors
+remain readable. There is no inferred receipt when reading an old record.
+
+| State | Evidence |
+| --- | --- |
+| accepted | Gateway admission or correlated native steer acceptance |
+| queued | Native queue acknowledgement, a communications hold, or capacity deferral |
+| delivered | Recipient input/transport observation, separate from the result |
+| read | Correlated processing output; never human comprehension |
+| refused | Proven no-send refusal; a busy composer uses `session_busy`, retryable |
+| unknown | Uncertain attempt, mismatched receipt, or interrupted executor |
+
+A held/queued receipt is never an assistant reply or a completed result. Queued
+and uncertain tasks remain observable as working and are not resent by duplicate
+submission or gateway restart. The external queue owns deferred delivery; polling
+an unchanged receipt is not a request to dispatch again. This change does not add
+a background observer or a return route. Result timeouts/parsing failures preserve
+the established delivery evidence. Cached gate acceptance alone proves neither
+recipient delivery nor processing. Retries/fallback require proven no-send
+conditions and a separately authorized request, never just a failed collector.
+
+Writer inspection retries once only after an unexpected subprocess crash and
+strictly before sending. Ownership refusals and sends are not retried. Diagnostics
+retain an exit code and an allowlisted error class, never raw subprocess stderr.
+This improves future diagnostic evidence; the cause of earlier exceptions remains
+unknown. Terminal outcomes and newer delivery evidence survive stale task updates.
+
+The lightweight session status reader first inspects a 1 MiB transcript tail. If
+that contains no recognized turn state, it looks back at most 8 MiB before returning
+unknown. It never revives a prior active turn past an observed completion or
+abort; an older start beyond that budget can still be unknown.

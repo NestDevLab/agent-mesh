@@ -93,5 +93,96 @@ def collect(sessions):
             connection.close()
     return result
 
+UUID = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.I)
+
+
+def resolve_selector(agent, selector):
+    from urllib.parse import urlsplit
+    if selector.startswith('https://'):
+        url = urlsplit(selector)
+        if url.netloc != 'claude.ai' or url.query or url.fragment or not url.path.startswith('/code/'):
+            return dict(error_code='session_selector_unsupported')
+        selector = url.path[6:]
+    local = selector[6:] if selector.startswith('local_') else None
+    native = selector if UUID.fullmatch(selector) else local if local and UUID.fullmatch(local) else None
+    remote = bridge(selector)
+    if not native and not remote:
+        return dict(error_code='session_selector_unsupported')
+    if UUID.fullmatch(selector):
+        return dict(candidates=[selector.lower()])
+    home = Path.home()
+    root = Path(os.environ.get('CLAUDE_SESSION_ROOT', home / '.claude/projects'))
+    pidroot = Path(os.environ.get('CLAUDE_SESSION_METADATA_ROOT', home / '.claude/sessions'))
+    desktop = Path(os.environ.get('CLAUDE_DESKTOP_SESSION_ROOT', home / '.config/Claude/claude-code-sessions'))
+    graphroot = Path(os.environ.get('MESH_GRAPH_STATE', os.environ.get('AGENT_MESH_GRAPH_DIR', Path(os.environ.get('XDG_STATE_HOME', home / '.local/state')) / 'agent-mesh/graph')))
+    candidates = set()
+    successors = {}
+    def add(value):
+        if isinstance(value, str) and UUID.fullmatch(value):
+            candidates.add(value.lower())
+    if native:
+        add(native)
+    if agent != 'claude':
+        return dict(candidates=sorted(candidates))
+    for path in files(pidroot, '*.json'):
+        try:
+            value = read_json(path)
+            if remote and bridge(value.get('bridgeSessionId')) == remote:
+                add(value.get('sessionId'))
+        except (OSError, ValueError):
+            continue
+    for path in files(desktop, '*/*/local_*.json'):
+        try:
+            value = read_json(path)
+            aliases = value.get('bridgeSessionIds', []) + [value.get('remoteControlSpawn', {}).get('ccrSessionId')]
+            if path.stem == selector or remote and remote in [bridge(v) for v in aliases]:
+                add(value.get('cliSessionId'))
+        except (OSError, ValueError, TypeError):
+            continue
+    if (graphroot / 'graph.json').exists():
+        graph = read_json(graphroot / 'graph.json')
+        for node in graph.get('nodes', []):
+            successor = node.get('supersededBy', '')
+            if node.get('agent') == agent and isinstance(successor, str) and successor.startswith(agent + ':') and UUID.fullmatch(successor.split(':', 1)[1]):
+                successors.setdefault(node.get('runtimeUuid'), set()).add(successor.split(':', 1)[1])
+        for node in graph.get('nodes', []):
+            if node.get('agent') != agent:
+                continue
+            link = node.get('sessionLink') or {}
+            if remote and link.get('link') == 'https://claude.ai/code/' + remote:
+                add(node.get('runtimeUuid'))
+    # Native transcript bridge records remain the source when projections are absent.
+    if remote:
+        for path in files(root, '*/*.jsonl'):
+            if not UUID.fullmatch(path.stem):
+                continue
+            with path.open() as stream:
+                for line in stream:
+                    if 'bridgeSessionId' not in line:
+                        continue
+                    try:
+                        value = json.loads(line)
+                    except ValueError:
+                        continue
+                    if value.get('type') == 'bridge-session' and bridge(value.get('bridgeSessionId')) == remote:
+                        if value.get('sessionId') == path.stem:
+                            add(path.stem)
+    if remote:
+        resolved = set()
+        for candidate in candidates:
+            seen = set()
+            while candidate in successors:
+                if candidate in seen or len(successors[candidate]) != 1:
+                    return dict(error_code='session_selector_unknown')
+                seen.add(candidate)
+                candidate = next(iter(successors[candidate]))
+            resolved.add(candidate)
+        candidates = resolved
+    return dict(candidates=sorted(candidates))
+
+
 if __name__ == '__main__':
-    print(json.dumps(collect(json.load(sys.stdin))))
+    if len(sys.argv) == 4 and sys.argv[1] == '--resolve':
+        print(json.dumps(resolve_selector(sys.argv[2], sys.argv[3])))
+    else:
+        print(json.dumps(collect(json.load(sys.stdin))))

@@ -1,3 +1,4 @@
+import { sessionDelivery } from "../schema/session-delivery.js";
 import { execFile } from "child_process";
 import { createHash } from "crypto";
 import { env as processEnv } from "process";
@@ -84,15 +85,27 @@ export class ShellTmuxSender implements TmuxSessionSender {
           : { ok: true, reply };
       }
       const error = (result.stderr || `exit ${result.code}`).trim();
+      if (result.code === 6 && /prompt was not pasted|COMPOSER_OCCUPIED/i.test(error)) {
+        return { ok: false, error: "Session is busy.", delivery: sessionDelivery("refused", "session_busy", false, true) };
+      }
+      if (result.code === 4 && result.stdout.trim().startsWith("{")) {
+        try {
+          const receipt = JSON.parse(result.stdout);
+          if (receipt.status === "queued") return { ok: true, delivery: sessionDelivery("queued", "communications_held", false) };
+          if (["expired", "refused"].includes(receipt.status)) return { ok: false, delivery: sessionDelivery("refused", "transport_refused", false) };
+          return { ok: false, delivery: sessionDelivery("unknown", "cached_acceptance", "unknown") };
+        } catch { return { ok: false, delivery: sessionDelivery("unknown", "transport_uncertain", "unknown") }; }
+      }
       const resultErrorCode = resultCodeForExit(result.code);
       if (resultErrorCode !== undefined) {
         return { ok: true, result_error_code: resultErrorCode, error };
       }
-      return { ok: false, error };
+      return { ok: false, error: "Transport outcome is uncertain.", delivery: sessionDelivery("unknown", "transport_uncertain", "unknown") };
     } catch (error) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : String(error)
+        error: "Transport outcome is uncertain.",
+        delivery: sessionDelivery("unknown", "transport_uncertain", "unknown")
       };
     }
   }

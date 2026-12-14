@@ -198,7 +198,7 @@ test("an existing read-only session cannot be upgraded and revoked workers never
   await assert.rejects(removed.submitTask({ targetAgentId: "agent.codex", sessionId: task.session_id, message: "resume", idempotencyKey: "missing" }), /workspace_worker_unavailable/);
 });
 
-test("legacy Codex native session ID binds before a transport failure is reported", async () => {
+test("legacy Codex native session ID binds before uncertainty is reported", async () => {
   const { executeMeshTask } = await import("../dist/mcp/mesh-mcp.js");
   const { AgentSessionTransportAdapter } = await import("../dist/adapters/agent-session-transport-adapter.js");
   const { AgentSessionRegistry } = await import("../dist/adapters/agent-session-provider.js");
@@ -210,7 +210,8 @@ test("legacy Codex native session ID binds before a transport failure is reporte
     submitEnvelope: async (envelope) => { delivery = await adapter.dispatch({ target_agent_id: "agent.codex" }, envelope); return { deliveries: [{ adapter_id: adapter.id, status: delivery.status }] }; },
     listAudit: async () => [{ details: { adapter_id: adapter.id, adapter_details: delivery.details } }]
   };
-  await assert.rejects(executeMeshTask(gateway, request, undefined, { bindSession: async (id) => { bound = id; } }), /did not deliver/);
+  const result = await executeMeshTask(gateway, request, undefined, { bindSession: async (id) => { bound = id; } });
+  assert.equal(result.delivery.state, "unknown");
   assert.equal(bound, nativeId);
   assert.equal(delivery.details.correlation_id, request.task_id);
 });
@@ -243,7 +244,7 @@ test("private provider diagnostics contain bounded command metadata without raw 
  const provider=new ShellAgentSessionProvider({agentId:"agent.codex",agentType:"codex",agentSessionPath:"/bridge/session",agentSendPath:"/bridge/send",workspaceRoots:{"workspace.repo":["/srv/repo"]},freshSessionCwds:{"workspace.repo":"/srv/repo"},freshTaskSessions:true,isolatedAccessMode:"read-only",onDiagnostic:event=>diagnostics.push(event),run:async(_command,args)=>args[2]==="new"?{code:0,stdout:args[4],stderr:""}:args[2]==="kill"?{code:0,stdout:"",stderr:""}:{code:4,stdout:"fixture stdout must not persist",stderr:"fixture detail must not persist [stage=inventory.exe,code=ENOENT]"}});
  const output=await provider.send({sessionId,workspaceId:"workspace.repo",sessionMode:"fresh",message:"fixture",messageId:"m",contextId:"c",correlationId:"t",idempotencyKey:"k"});
  assert.equal(output.error_code,"fresh_session_create_failed");
- assert.deepEqual(diagnostics,[{stage:"target-session",exitCode:4,proofStage:"inventory.exe",proofCode:"ENOENT"}]);
+ assert.deepEqual(diagnostics,[{stage:"target-session",exitCode:4,errorClass:"ProcessError",proofStage:"inventory.exe",proofCode:"ENOENT"}]);
  assert.doesNotMatch(JSON.stringify(diagnostics),/fixture stdout|fixture detail/);
 });
 

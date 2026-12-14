@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 const TAIL_BYTES = 1024 * 1024;
+const LOOKBACK_BYTES = 8 * TAIL_BYTES;
 const SILENT_TURN_MS = 15 * 60 * 1000;
 const STEP_CHARS = 160;
 const CHECKLIST_ITEMS = 20;
@@ -19,7 +20,10 @@ if (!["codex", "claude"].includes(values.agent) || !/^[A-Za-z0-9_-]{1,128}$/.tes
 }
 
 const transcript = await newestTranscript(values.agent, values.session);
-const records = transcript === undefined ? [] : await tailRecords(transcript);
+let records = transcript === undefined ? [] : await tailRecords(transcript);
+if (transcript !== undefined && !(values.agent === "codex" ? codexTurn(records) : claudeTurn(records)).seen) {
+  records = await tailRecords(transcript, LOOKBACK_BYTES);
+}
 const turn = values.agent === "codex" ? codexTurn(records) : claudeTurn(records);
 const silentFor = turn.at === undefined ? Infinity : Date.now() - Date.parse(turn.at);
 const state = !turn.seen ? "unknown" : !turn.open ? "free" : silentFor > SILENT_TURN_MS ? "unknown" : "busy";
@@ -101,11 +105,11 @@ async function newestTranscript(agent, id) {
   return newest?.path;
 }
 
-async function tailRecords(path) {
+async function tailRecords(path, budget = TAIL_BYTES) {
   const handle = await open(path, "r");
   try {
     const { size } = await handle.stat();
-    const start = Math.max(0, size - TAIL_BYTES);
+    const start = Math.max(0, size - budget);
     const buffer = Buffer.alloc(size - start);
     await handle.read(buffer, 0, buffer.length, start);
     const lines = buffer.toString("utf8").split("\n");

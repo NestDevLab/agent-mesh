@@ -1,3 +1,4 @@
+import type { SessionDelivery } from "../schema/session-delivery.js";
 import { createHash } from "crypto";
 import { mkdir, unlink, writeFile } from "fs/promises";
 import { dirname } from "path";
@@ -17,7 +18,8 @@ export interface TmuxDispatchRecord {
   target_agent_id: string;
   tmux_target: string;
   idempotency_key: string;
-  status: "delivered" | "failed" | "stubbed" | "waiting_capacity";
+  status: "delivered" | "failed" | "stubbed" | "waiting_capacity" | SessionDelivery["state"];
+  delivery?: SessionDelivery;
   sender_called: boolean;
   reason: string;
   trace_id?: string | null;

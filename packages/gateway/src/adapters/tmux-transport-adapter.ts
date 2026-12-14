@@ -1,3 +1,4 @@
+import { sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import type { AdapterDispatchResult, MeshTransportAdapter } from "./adapter.js";
 import type { DeliveryRecord } from "../schema/delivery.js";
 import type { AgentMessageEnvelopeV1 } from "../schema/envelope.js";
@@ -22,6 +23,7 @@ export interface TmuxSendInput {
 }
 
 export interface TmuxSendResult {
+  delivery?: SessionDelivery;
   ok: boolean;
   reply?: string;
   error?: string;
@@ -112,7 +114,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     if (!antiLoop.accepted) {
       const reason = antiLoop.reason ?? "anti_loop_rejected";
       await this.record(delivery, envelope, "", "failed", false, reason);
-      return { status: "failed", details: { reason, ...correlation } };
+      return { status: "failed", details: { reason, delivery: sessionDelivery("refused", "anti_loop_rejected", false), ...correlation } };
     }
 
     // 2. Route resolution.
@@ -122,7 +124,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     if (route === undefined) {
       const reason = "no_route_for_target";
       await this.record(delivery, envelope, "", "failed", false, reason);
-      return { status: "failed", details: { reason, ...correlation } };
+      return { status: "failed", details: { reason, delivery: sessionDelivery("refused", "no_transport_route", false), ...correlation } };
     }
 
     // Public MCP ingress is a separate trust boundary. A real route must opt
@@ -130,7 +132,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     if (envelope.metadata?.ingress === "mcp" && route.allow_mcp_ingress !== true) {
       const reason = "mcp_ingress_not_allowed";
       await this.record(delivery, envelope, route.tmux_target, "failed", false, reason);
-      return { status: "failed", details: { reason, tmux_target: route.tmux_target, ...correlation } };
+      return { status: "failed", details: { reason, delivery: sessionDelivery("refused", "mcp_ingress_not_allowed", false), tmux_target: route.tmux_target, ...correlation } };
     }
 
     // 3. Idempotency dedup.
@@ -141,7 +143,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
       return {
         status: prior.status,
         external_id: prior.id,
-        details: { deduplicated: true, ...correlation }
+        details: { deduplicated: true, ...(prior.delivery ? { delivery: prior.delivery } : {}), ...correlation }
       };
     }
 
@@ -164,6 +166,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
         details: {
           tmux_target: route.tmux_target,
           prompt_preview: prompt.slice(0, 120),
+          delivery: sessionDelivery("refused", "dry_run", false),
           ...correlation
         }
       };
@@ -187,8 +190,9 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     const claimed = await this.store.claim(envelope.idempotency_key);
     if (!claimed) {
       return {
-        status: "stubbed",
+        status: "unknown",
         details: {
+          delivery: sessionDelivery("unknown", "concurrent_dispatch_in_flight", "unknown"),
           deduplicated: true,
           reason: "concurrent_dispatch_in_flight",
           tmux_target: route.tmux_target,
@@ -212,24 +216,25 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
       });
     } catch (error) {
       // Release the claim so a retry of this failed send is allowed.
-      await this.store.releaseClaim(envelope.idempotency_key);
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = "transport_uncertain";
       const record = await this.record(
         delivery,
         envelope,
         route.tmux_target,
-        "failed",
+        "unknown",
         true,
-        reason
+        reason,
+        sessionDelivery("unknown", reason, "unknown")
       );
       return {
-        status: "failed",
+        status: "unknown",
         external_id: record.id,
-        details: { reason, tmux_target: route.tmux_target, ...correlation }
+        details: { reason, delivery: record.delivery, tmux_target: route.tmux_target, ...correlation }
       };
     }
 
-    const status = result.ok ? "delivered" : "failed";
+    if (!result.ok && result.delivery === undefined) result = { ...result, delivery: sessionDelivery("unknown", "transport_uncertain", "unknown") };
+    const status = result.delivery?.state ?? (result.ok ? "delivered" : "failed");
     const reason = result.ok ? result.result_error_code ?? "delivered" : result.error ?? "send_failed";
     if (status === "failed") {
       // Release the claim so a retry of this failed send is allowed.
@@ -241,7 +246,8 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
       route.tmux_target,
       status,
       true,
-      reason
+      reason,
+      result.delivery
     );
     if (status === "delivered") {
       // The delivered record is now the durable dedup source; the claim was only
@@ -255,6 +261,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
       external_id: record.id,
       details: {
         tmux_target: route.tmux_target,
+        ...(result.delivery ? { delivery: result.delivery } : {}),
         ...(status === "failed" ? { reason } : {}),
         ...(result.reply !== undefined ? { reply: result.reply } : {}),
         ...(result.result_error_code !== undefined ? { result_error_code: result.result_error_code } : {}),
@@ -292,11 +299,11 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     await this.capacityQueue.append(record);
   }
 
-  private async finishQueued(delivery: DeliveryRecord, envelope: AgentMessageEnvelopeV1, route: CapacityRoutePolicy | undefined, status: "delivered" | "failed", reason: string): Promise<void> {
+  private async finishQueued(delivery: DeliveryRecord, envelope: AgentMessageEnvelopeV1, route: CapacityRoutePolicy | undefined, status: TmuxDispatchRecord["status"], reason: string): Promise<void> {
     if (!route) return;
     const previous = (await this.capacityQueue.latest()).find(item => item.idempotency_key === envelope.idempotency_key);
     if (!previous) return;
-    await this.capacityQueue.append({ ...previous, status: status === "delivered" ? "dispatched" : "failed", retry_at: this.nowMs(), attempts: previous.attempts + 1, delivery, envelope, route, reason, updated_at: new Date(this.nowMs()).toISOString() });
+    await this.capacityQueue.append({ ...previous, status: status === "failed" || status === "refused" ? "failed" : "dispatched", retry_at: this.nowMs(), attempts: previous.attempts + 1, delivery, envelope, route, reason, updated_at: new Date(this.nowMs()).toISOString() });
   }
 
   private nowMs(): number { return this.clock?.now().getTime() ?? Date.now(); }
@@ -307,7 +314,8 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     tmuxTarget: string,
     status: TmuxDispatchRecord["status"],
     senderCalled: boolean,
-    reason: string
+    reason: string,
+    receipt?: SessionDelivery
   ): Promise<TmuxDispatchRecord> {
     const record: TmuxDispatchRecord = {
       id: newEventId("tmux_dispatch"),
@@ -318,6 +326,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
       idempotency_key: envelope.idempotency_key,
       status,
       sender_called: senderCalled,
+      ...(receipt ? { delivery: receipt } : {}),
       reason,
       trace_id: envelope.trace_id ?? null,
       correlation_id: envelope.correlation_id ?? null,
