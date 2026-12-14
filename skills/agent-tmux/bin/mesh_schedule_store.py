@@ -469,6 +469,9 @@ class ScheduleStore:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_run_sources'").fetchone():
                 sources = db.execute('SELECT groups_json FROM event_run_sources WHERE run_key=?', (run['run_key'],)).fetchone()
                 run['source_groups'] = json.loads(sources[0]) if sources else []
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_run_facts'").fetchone():
+                facts = db.execute('SELECT ids_json FROM event_run_facts WHERE run_key=?', (run['run_key'],)).fetchone()
+                run['event_ids'] = json.loads(facts[0]) if facts else []
         return definition(json.loads(raw), now), run
 
     def pending_reason(self, key, reason, *, suppressed=False):
@@ -622,6 +625,7 @@ class ScheduleStore:
             cursor INTEGER NOT NULL, wakes INTEGER NOT NULL, pending INTEGER NOT NULL,
             last_event TEXT, reason TEXT)""")
         db.execute("CREATE TABLE IF NOT EXISTS event_run_sources (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), groups_json TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS event_run_facts (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), ids_json TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS event_turn_ends (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), event_id TEXT NOT NULL, observed_at REAL NOT NULL)")
 
     def baseline_events(self, identity, group_id, tail):
@@ -667,6 +671,7 @@ class ScheduleStore:
                 key = self._create_run(db, value, now, ['event', group_id, cursor, end], now)
                 db.execute("UPDATE runs SET origin='event' WHERE run_key=?", (key,))
                 db.execute('INSERT OR IGNORE INTO event_run_sources VALUES (?,?)', (key, json.dumps(sorted({e['group_id'] for e in pending}))))
+                db.execute('INSERT OR IGNORE INTO event_run_facts VALUES (?,?)', (key, json.dumps([e['event']['event_id'] for e in pending])))
                 cursor, wakes, remaining = end, wakes + 1, remaining - len(pending)
             last = last_event or (json.dumps(events[-1]['event'], sort_keys=True) if events else (old['last_event'] if old else None))
             db.execute('INSERT INTO event_batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor,wakes=excluded.wakes,pending=excluded.pending,last_event=excluded.last_event,reason=excluded.reason',

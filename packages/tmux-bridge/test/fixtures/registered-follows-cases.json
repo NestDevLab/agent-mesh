@@ -1,0 +1,18 @@
+[
+  {"activity": {"active": true, "last_started": 200}, "case": "idle-parent-resumed", "receipt": "responsible-resumed"},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "native-running-parent-ended-settle", "delay": "turn result settling", "now": 499},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "native-running-parent-completed", "now": 500, "receipt": "responsible-turn-completed"},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "bridge-running-parent-completed", "relation": "bridge"},
+  {"activity": {"last_started": 200}, "case": "bridge-parent-resumed", "receipt": "responsible-resumed", "relation": "bridge"},
+  {"activity": {"active": false, "last_started": 200}, "case": "named-target-parent-resumed", "recorded": false},
+  {"activity": {}, "case": "unknown-parent-activity"},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "unverified-native-runtime", "owner": "claude:owner"},
+  {"activity": {"active": true, "last_growth_at": 100, "last_started": 50, "stalled_seconds": 300}, "case": "crashed-active-parent"},
+  {"activity": {}, "case": "continuous-results-oldest-bound", "more": [1900], "now": 2000},
+  {"activity": {"active": true, "last_growth_at": 1999, "last_started": 50, "stalled_seconds": 300}, "case": "really-working-past-bound", "delay": "responsible turn in progress", "now": 2000},
+  {"activity": {}, "case": "child-resumed", "child_activity": {"last_started": 200}, "receipt": "child-resumed"},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "unverified-native-child-runtime", "child": "claude:child"},
+  {"activity": {}, "case": "named-target-resumed-still-wakes", "child_activity": {"last_started": 200}, "recorded": false},
+  {"activity": {"active": false, "last_completed": 200, "last_started": 50}, "case": "native-question-needs-wake", "turn_kind": "QUESTION"},
+  {"activity": {"last_started": 200}, "ambiguous": true, "case": "ambiguous-parents-never-receipt"}
+]

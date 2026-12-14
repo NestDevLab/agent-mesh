@@ -21,7 +21,8 @@ import time
 # Also support import-by-path tools and isolated controller tests.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mesh_schedule_store import ScheduleStore
-from mesh_group_store import GroupStore
+from mesh_group_store import GroupStore, GroupActor
+from mesh_follows import registrations, fact_time, wake_delay, result_policy, follow_candidates
 from mesh_event_dispatch import attribution, event_entries, identities, observe_turn, reduced_graph, scan_events
 from mesh_schedule_dispatch import NATIVE_CYCLE_SECONDS, deliver_one, scan_schedules
 
@@ -178,7 +179,7 @@ def replay_event_spans(state, event_sink, event_scope, errors, project='<project
                 del state['blocked_event_items'][scope]
 
 
-def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store=None, errors=None, event_sink=None, event_scope=None, event_ready=True):
+def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store=None, errors=None, event_sink=None, event_scope=None, event_ready=True, registered_fact=None):
     """Advance cursors only in the returned state; caller persists before delivery."""
     # Retain obsolete observations as receipts, including their full payloads.
     # Never alter a batch whose enqueue outcome still needs reconciliation.
@@ -265,6 +266,12 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 transition('ledger', filename, {'path': filename, 'sha256': hashes.get(filename)})
     state['ledger'] = hashes
 
+    def held_turn(raw):
+        try:
+            return json.loads(raw).get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}
+        except (ValueError, TypeError, AttributeError):
+            return False
+    held_sources = state.setdefault('held_event_sources', {})
     source_cache, dirty_spans, fresh_spans, invalid_spans = {}, set(), set(), set()
     def source_data(filename):
         if filename not in source_cache:
@@ -366,7 +373,16 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
             continue
         end = data.rfind(b'\n') + 1
         cursor = 0 if retry else state.setdefault('cursors', {}).get(str(path), 0 if pattern_state['known'] else None)
+        bootstraps = state.setdefault('bootstrap_event_sources', {})
+        if cursor is None and (registered_fact is not None or not event_ready):
+            cursor = 0
+            bootstraps[filename] = len(data)
+        if bootstraps.get(filename) is True:
+            bootstraps[filename] = len(data)  # Old state did not retain the first-sight boundary.
+        bootstrap = not retry and filename in bootstraps
         if cursor is not None:
+            if not retry:
+                state['cursors'].setdefault(filename, cursor)
             if cursor > end:
                 affected = [block for block in blocked.values() if str(path) in block['sources']]
                 if not affected:
@@ -381,6 +397,8 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                     except (ValueError, AttributeError, TypeError):
                         turn = True
                     if turn:
+                        held = held_sources.setdefault(filename, {'first_held_at': now})
+                        held.update(offset=cursor, through=end, held_facts=sum(1 for raw in data[cursor:end].splitlines() if held_turn(raw)))
                         if errors is not None:
                             errors.append({'component': 'events', 'source': filename, 'delay': 'event preparation unavailable', 'offset': cursor})
                         break
@@ -388,11 +406,15 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 if not retry:
                     state['cursors'][str(path)] = cursor
                 scope = None
+                selected_bootstrap = False
                 offset = pattern_state.get('offset', 0) if retry else cursor - len(line)
                 try:
                     item = json.loads(line)
                     if not isinstance(item, dict):
                         raise ValueError('event fact must be an object')
+                    if bootstrap and offset < bootstraps[filename] and (registered_fact is None or not registered_fact(item)):
+                        continue
+                    selected_bootstrap = True
                     scope = event_scope(item) if event_scope is not None else None
                     if not retry and scope in blocked:
                         overflow(line.decode('utf-8', 'surrogateescape'), str(path), offset, scope, blocked[scope]['reason'])
@@ -407,6 +429,8 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                         errors.append({'component': 'events', 'delay': str(error), 'source': filename, 'offset': offset})
                     break
                 except Exception as error:
+                    if bootstrap and offset < bootstraps[filename] and not selected_bootstrap:
+                        continue
                     retry_fact(line.decode('utf-8', 'surrogateescape'), str(path), pattern_state['shared'], offset, scope, error)
                     continue
                 if retry:
@@ -433,6 +457,10 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 transition('event', str(path), item)
         if cursor is None and not retry:
             state['cursors'][str(path)] = end
+        if bootstrap and state['cursors'].get(filename, 0) >= end:
+            bootstraps.pop(filename, None)
+        if not retry and filename in held_sources and state['cursors'].get(filename, 0) >= held_sources[filename]['through']:
+            held_sources.pop(filename)
 
     for scope, filename in dirty_spans:
         block = blocked[scope]
@@ -469,17 +497,42 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
 def collect(config, now=None):
     """Read-only adapters outside the short Plexus critical section."""
     mesh = Path(config['mesh_bin']).expanduser()
-    if config.get('follower_config'):
-        command([sys.executable, str(mesh / 'agent-follow.py'), 'run', '--name', 'global-controller',
-                 '--self', config['session'], '--config', config['follower_config'],
-                 '--max-runtime', '0.1'], timeout=60)
+    follower_error = None
+    try:
+        if config.get('follower_config'):
+            command([sys.executable, str(mesh / 'agent-follow.py'), 'run', '--name', 'global-controller',
+                     '--self', config['session'], '--config', config['follower_config'],
+                     '--max-runtime', '0.1'] + (['--schedule-state', str(config['schedule_state'])] if config.get('schedule_state') else []), timeout=60)
+    except Exception as error:
+        follower_error = str(error)[:512]
     snapshot = {'schema': 'agent-mesh.event-context.v1', 'created_at': time.time() if now is None else now}
     try:
-        if event_entries(ScheduleStore(config.get('schedule_state'))):
+        if follower_error:
+            raise ValueError('follower collection failed: ' + follower_error)
+        registry = ScheduleStore(config.get('schedule_state'))
+        if event_entries(registry) or registrations(registry, {'sessions': []}, snapshot['created_at']):
             graph = json.loads(command(['node', str(mesh / 'mesh-graph.mjs'), 'show', '--json'], timeout=12))
             adapters = json.loads(command([sys.executable, str(mesh / 'mesh-ledger.py'), 'adapters', '--json'], timeout=4))
             snapshot['item_schemes'] = [a['scheme'] for a in adapters['adapters']]
             snapshot['graph'] = reduced_graph(graph, snapshot['item_schemes'])
+            from mesh_follows import graph_catalog
+            active = [r for r in registrations(ScheduleStore(config.get('schedule_state')), graph_catalog(graph), snapshot['created_at']) if r['active']]
+            context_path = config.get('follower_event_context')
+            if not context_path and config.get('follower_config'):
+                context_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'agent-mesh/follow/global-controller/event-context.json'
+            context = read(context_path, {}) if context_path else {}
+            context_age = snapshot['created_at'] - context.get('created_at', 0)
+            if context.get('error') or not 0 <= context_age <= 120:
+                context = {}
+            if active and not context:
+                raise ValueError('registered follows require a fresh existing follower context')
+            parent_map = context.get('parents', {})
+            if not isinstance(parent_map, dict) or any(not isinstance(ref, str) or not isinstance(ps, list) or not all(isinstance(p, str) for p in ps) for ref, ps in parent_map.items()):
+                raise ValueError('invalid follower parent context')
+            snapshot['parents'] = parent_map
+            snapshot['relations'] = context.get('relations', {})
+            activity = context.get('activity', {})
+            snapshot['activity'] = {ref: row for ref, row in activity.items() if isinstance(row, dict)} if isinstance(activity, dict) else {}
     except Exception as error:
         snapshot['error'] = str(error)[:512]
     save(Path(config['state']).expanduser().parent / 'event-snapshot.json', snapshot)
@@ -568,9 +621,11 @@ def step(config, deliver=True, now=None):
         report['errors'].append({'component': 'schedules', 'error': str(error)})
     entries, event_sink, event_scope, groups = [], None, None, None
     event_ready = registry is not None
+    activity, follows, parents, relations = {}, [], {}, {}
     try:
         entries = event_entries(registry) if registry is not None else []
-        if entries:
+        follows = registrations(registry, catalog, now) if registry is not None else []
+        if entries or any(r['active'] for r in follows):
             snapshot = read(path.parent / 'event-snapshot.json', {})
             age = now - snapshot['created_at'] if type(snapshot.get('created_at')) in (int, float) else None
             max_age = config.get('event_snapshot_max_age', 120)
@@ -584,13 +639,18 @@ def step(config, deliver=True, now=None):
             default_groups = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'agent-mesh/groups'
             groups = GroupStore(config.get('groups_state') or os.environ.get('MESH_GROUPS_STATE') or default_groups)
             parents = identities(catalog, graph)
+            for ref, ps in snapshot.get('parents', {}).items():
+                parents.setdefault(ref, set()).update(ps)
+            activity = snapshot.get('activity', {})
+            relations = snapshot.get('relations', {})
+            follows = registrations(registry, catalog, now)
             def event_scope(fact):
                 if fact.get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}:
-                    return attribution(fact.get('ref'), catalog, graph, {e['item_ref'] for e in entries}, parents)[0]
+                    return attribution(fact.get('ref'), catalog, graph, {e['item_ref'] for e in entries}, parents, follows, fact_time(fact))[0]
             def event_sink(fact):
                 if time.monotonic() >= cycle_budget['deadline'] - 1:
                     raise TimeoutError('event observation budget exhausted')
-                return observe_turn(fact, catalog, graph, entries, groups, state, now, parents, registry)
+                return observe_turn(fact, catalog, graph, entries, groups, state, now, parents, registry, follows)
     except Exception as error:
         report['errors'].append({'component': 'events', 'error': str(error)})
         groups = None
@@ -601,16 +661,43 @@ def step(config, deliver=True, now=None):
             return False
     blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                      for ref, info in ps.get('blocked_event_items', {}).items()}
+    def event_guard(entry, run):
+        if groups is None:
+            return None  # unavailable activity remains unknown, never an inferred busy state
+        from mesh_schedule_dispatch import active_responsibles
+        owners = [c['session'] for c in active_responsibles(catalog, entry['item_ref'], now)]
+        settle, maximum = config.get('event_settle_seconds', 300), config.get('event_max_wait_seconds', 1800)
+        if type(settle) is not int or not 0 <= settle <= 3600 or type(maximum) is not int or not 1 <= maximum <= 86400:
+            raise ValueError('invalid event wait limits')
+        events = []
+        expected = set(run.get('event_ids', []))
+        batch = groups.event_batch(GroupActor(manage=True), list(expected))
+        missing = expected - {event['event_id'] for event in batch}
+        if missing:
+            return f'typed result batch incomplete: {len(missing)} missing'
+        for event in batch:
+            if event['receipt']:
+                continue
+            identity = event['event_id']
+            receipt, _ = result_policy(event, activity, owners, parents, relations, now, settle, maximum)
+            if receipt:
+                groups.event_receipt(GroupActor(manage=True), identity, receipt)
+                event['receipt'] = True
+            if event and not event['receipt']:
+                events.append({'event': event})
+        if run.get('event_ids') and not events:
+            return 'all results receipted'
+        return wake_delay(events, activity, owners, now, settle, parents=parents, relations=relations, maximum=maximum)
     if deliver and registry is not None:
         try:
-            report['schedules']['delivery'] = deliver_one(config, registry, catalog, now, pause_states=pause_states, cycle_budget=cycle_budget, blocked_event_items=blocked_items)
+            report['schedules']['delivery'] = deliver_one(config, registry, catalog, now, pause_states=pause_states, cycle_budget=cycle_budget, blocked_event_items=blocked_items, event_guard=event_guard)
         except Exception as error:
             report['errors'].append({'component': 'schedules', 'error': str(error)})
     dispatched = cycle_budget['native_calls'] > 0
     for project in config['projects']:
         ps = state['projects'].setdefault(project['id'], {})
         try:
-            observe(project, ps, now, catalog, snapshots, schedule_store=registry, errors=report['errors'], event_sink=event_sink, event_scope=event_scope, event_ready=event_ready)
+            observe(project, ps, now, catalog, snapshots, schedule_store=registry, errors=report['errors'], event_sink=event_sink, event_scope=event_scope, event_ready=event_ready, registered_fact=(lambda fact: bool(follow_candidates(fact.get('ref'), follows, parents, fact_time(fact)) or follow_candidates(fact.get('ref'), follows, parents, fact_time(fact), inherited=True))) if any(r['active'] for r in follows) else None)
             save(path, state)  # durable observations before any enqueue attempt
             pending = ps.get('pending', {})
             if not pending:
@@ -681,10 +768,31 @@ def step(config, deliver=True, now=None):
             return read_item(config['mesh_bin'], ref, min(2, max(0.1, cycle_budget['deadline'] - time.monotonic() - 1)))
         blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                          for ref, info in ps.get('blocked_event_items', {}).items()}
-        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items),
+        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items, catalog=catalog, activity=activity, parents=parents, relations=relations),
                             'diagnostics': state.get('event_diagnostics', {})}
+    held = {}
+    for ps in state['projects'].values():
+        for source, row in ps.get('held_event_sources', {}).items():
+            old = held.setdefault(source, row)
+            if row['offset'] < old['offset']:
+                held[source] = row
+    threshold = config.get('event_hold_alarm_seconds', 900)
+    if type(threshold) is not int or not 1 <= threshold <= 86400:
+        raise ValueError('invalid event_hold_alarm_seconds')
+    first = min((row['first_held_at'] for row in held.values()), default=None)
+    if event_ready:
+        state.pop('preparation_hold_since', None)
+    else:
+        state.setdefault('preparation_hold_since', now)
+    since = min((at for at in (first, state.get('preparation_hold_since')) if at is not None), default=None)
+    state['input_hold'] = {'state': 'clear' if since is None else 'alert' if now - since >= threshold else 'holding',
+        'first_blocked_at': since,
+        'first_held_at': first, 'held_facts': sum(row['held_facts'] for row in held.values()),
+        'sources': len(held), 'threshold_seconds': threshold}
+    report['input_hold'] = state['input_hold']
     state['last_cycle'] = report
     save(path, state)
+    save(path.parent / 'controller-alarm-state.json', {'last_cycle': {'at': now}, 'input_hold': state['input_hold']})
     return report
 
 

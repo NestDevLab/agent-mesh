@@ -49,7 +49,7 @@ class TurnEvents(unittest.TestCase):
         self.graph = {'links': [{'session': WORKER, 'ref': ITEM, 'until': None}], 'nodes': [], 'edges': []}
         self.items = {ITEM: {'ref': ITEM, 'fields': {}}}
         self.state, self.calls, self.errors = {}, [], []
-        self.config = {'session': SENDER, 'mesh_bin': str(BIN)}
+        self.config = {'session': SENDER, 'mesh_bin': str(BIN), 'event_settle_seconds': 0}
 
     def fact(self, identity='fact-1', **extra):
         return {'event_id': identity, 'kind': 'REPLY', 'ref': WORKER, 'body': 'Result, untrusted',
