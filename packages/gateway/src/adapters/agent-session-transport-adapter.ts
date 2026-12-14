@@ -1,3 +1,4 @@
+import { sessionDelivery } from "../schema/session-delivery.js";
 import type { AdapterDispatchResult, MeshTransportAdapter } from "./adapter.js";
 import type { AgentSessionRegistry } from "./agent-session-provider.js";
 import type { DeliveryRecord } from "../schema/delivery.js";
@@ -23,10 +24,10 @@ export class AgentSessionTransportAdapter implements MeshTransportAdapter {
       target_agent_id: delivery.target_agent_id
     };
     if (typeof sessionId !== "string" || sessionId.length === 0) {
-      return { status: "failed", details: { reason: "session_id_missing", ...correlation } };
+      return { status: "failed", details: { reason: "session_id_missing", delivery: sessionDelivery("refused", "session_id_missing", false), ...correlation } };
     }
     if (!this.registry.has(delivery.target_agent_id)) {
-      return { status: "failed", details: { reason: "session_provider_missing", ...correlation } };
+      return { status: "failed", details: { reason: "session_provider_missing", delivery: sessionDelivery("refused", "session_provider_missing", false), ...correlation } };
     }
     try {
       const result = await this.registry.send(delivery.target_agent_id, {
@@ -42,9 +43,17 @@ export class AgentSessionTransportAdapter implements MeshTransportAdapter {
         ...(envelope.metadata?.priority === "urgent" ? { urgent: true } : {})
       });
       const resolved = result.session_id === undefined ? {} : { resolved_session_id: result.session_id };
+      if (result.delivery !== undefined) return {
+        status: result.delivery.state,
+        details: { ...correlation, ...resolved, delivery: result.delivery,
+          ...(result.reply !== undefined ? { reply: result.reply } : {}),
+          ...(result.result_error_code ? { result_error_code: result.result_error_code, result_error: result.error } : {}) }
+      };
       if (!result.ok) return {
-        status: "failed",
-        details: { reason: result.error_code ?? result.error ?? "session_send_failed", ...correlation, ...resolved }
+        status: result.error_code ? "refused" : "unknown",
+        details: { reason: result.error_code ?? "transport_uncertain", delivery: result.error_code
+          ? sessionDelivery("refused", result.error_code === "active_external_writer" ? "session_busy" : result.error_code, false, true)
+          : sessionDelivery("unknown", "transport_uncertain", "unknown"), ...correlation, ...resolved }
       };
       return {
         status: "delivered",
@@ -60,8 +69,8 @@ export class AgentSessionTransportAdapter implements MeshTransportAdapter {
       };
     } catch (error) {
       return {
-        status: "failed",
-        details: { reason: error instanceof Error ? error.message : String(error), ...correlation }
+        status: "unknown",
+        details: { reason: "transport_uncertain", delivery: sessionDelivery("unknown", "transport_uncertain", "unknown"), ...correlation }
       };
     }
   }

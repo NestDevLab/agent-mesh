@@ -23,6 +23,21 @@ async function fixture(t) {
 }
 function dirname(path) { return resolve(path,".."); }
 
+const uncertain = " Delivery could not be confirmed. Check the session or delivery status before sending again.";
+const unownedError = { code: "agent_execution_failed", message: "Agent execution failed. See private diagnostics." + uncertain };
+const unavailableError = { code: "workspace_worker_unavailable", message: "The isolated workspace worker is unavailable." + uncertain };
+async function providerTrap(cfg, root) {
+  const source = join(root, "fixture-provider");
+  await writeFile(source, "#!/bin/sh\nprintf attempted > /workspace/provider-attempt\nexit 88\n", { mode: 0o700 });
+  cfg.providerBinary = { source, name: cfg.provider };
+}
+async function noProviderAttempt(cfg, destination) {
+  await assert.rejects(readFile(join(destination, "provider-attempt")), { code: "ENOENT" });
+  for (const digest of await readdir(cfg.stateRoot)) {
+    await assert.rejects(readFile(join(cfg.stateRoot, digest, "control/worker-events.ndjson")), { code: "ENOENT" });
+  }
+}
+
 test("client can select plain folders, but not system, credential, protected or escaping paths", async(t)=>{
   const {root,cfg,destination}=await fixture(t);
   assert.equal(selectWorkspacePath(destination,cfg,[cfg.codeRoot,cfg.stateRoot]),destination);
@@ -50,13 +65,18 @@ test("client-selected path requires explicit policy and is immutable on session 
 });
 
 test("broker launches a real isolated worker for a plain folder and rejects protected paths before launch",async(t)=>{
-  const {cfg,destination}=await fixture(t);
+  const {cfg,destination,root}=await fixture(t);
+  await providerTrap(cfg,root);
   const broker=await startWorkspaceBroker(cfg); t.after(()=>broker.close());
   const router=new WorkspaceWorkerRouter([cfg]);
   const task={schema:"agent-mesh.mcp-task.v1",task_id:"task-test",message_id:"m",context_id:"c",principal_id:cfg.principalId,target_agent_id:cfg.agentId,workspace_id:cfg.workspaceId,workspace_path:destination,access_mode:cfg.accessMode,worker_id:cfg.id,session_id:"11111111-1111-4111-8111-111111111111",message:"test",labels:[],idempotency_key:"first"};
-  await assert.rejects(router.execute(task,{bindSession:async()=>{}}),/Session is not owned/);
+  await assert.rejects(router.execute(task,{bindSession:async()=>{}}),unownedError);
+  await noProviderAttempt(cfg,destination);
+  const before = (await readdir(cfg.stateRoot,{recursive:true})).sort();
   assert.equal((await readdir(cfg.stateRoot)).length,1);
-  await assert.rejects(router.execute({...task,task_id:"blocked",workspace_path:"/etc"},{bindSession:async()=>{}}),/workspace_path_denied/);
+  await assert.rejects(router.execute({...task,task_id:"blocked",workspace_path:"/etc"},{bindSession:async()=>{}}),{code:"workspace_path_denied",message:"The selected workspace path is not permitted."+uncertain});
+  assert.deepEqual((await readdir(cfg.stateRoot,{recursive:true})).sort(),before);
+  await noProviderAttempt(cfg,destination);
   assert.equal((await readdir(cfg.stateRoot)).length,1);
 });
 
@@ -84,13 +104,15 @@ test("provider auth is an individual read-only file and its source home is not e
 for (const provider of ["codex", "claude"]) test(`${provider} broker starts a real isolated worker with a deep state root`, async t => {
   const { cfg, destination, root } = await fixture(t);
   cfg.provider = provider;
+  await providerTrap(cfg, root);
   cfg.stateRoot = join(root, "s".repeat(60 - Buffer.byteLength(root) - 1));
   await mkdir(cfg.stateRoot, { mode: 0o700 });
   assert.equal(Buffer.byteLength(cfg.stateRoot), 60);
   const broker = await startWorkspaceBroker(cfg); t.after(() => broker.close());
   const task = { schema: "agent-mesh.mcp-task.v1", task_id: "deep-task", message_id: "m", context_id: "c", principal_id: cfg.principalId, target_agent_id: cfg.agentId, workspace_id: cfg.workspaceId, workspace_path: destination, access_mode: cfg.accessMode, worker_id: cfg.id, session_id: "11111111-1111-4111-8111-111111111111", message: "test", labels: [], idempotency_key: "deep" };
   // An unowned resume reaches the real worker policy; no provider is invoked.
-  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), /Session is not owned/);
+  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), unownedError);
+  await noProviderAttempt(cfg, destination);
   const [digest] = await readdir(cfg.stateRoot);
   const child = JSON.parse(await readFile(join(cfg.stateRoot, digest, "worker.json"), "utf8"));
   assert.equal(child.socketPath, join(cfg.stateRoot, digest, "control/s"));
@@ -104,7 +126,7 @@ test("broker refuses an overlong derived socket before creating child state", as
   await mkdir(cfg.stateRoot, { mode: 0o700 });
   const broker = await startWorkspaceBroker(cfg); t.after(() => broker.close());
   const task = { schema: "agent-mesh.mcp-task.v1", task_id: "long-task", principal_id: cfg.principalId, target_agent_id: cfg.agentId, workspace_id: cfg.workspaceId, workspace_path: destination, access_mode: cfg.accessMode, worker_id: cfg.id };
-  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), /workspace_worker_unavailable/);
+  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), unavailableError);
   assert.deepEqual(await readdir(cfg.stateRoot), []);
 });
 
@@ -113,10 +135,16 @@ for (const legacy of [false, true]) test(`broker refuses an existing ${legacy ? 
   const digest = createHash("sha256").update(JSON.stringify([cfg.id, cfg.principalId, cfg.agentId, cfg.workspaceId, cfg.accessMode, destination])).digest("hex").slice(0, 32);
   const control = join(cfg.stateRoot, digest, "control"); await mkdir(control, { recursive: true, mode: 0o700 });
   const socket = join(control, legacy ? "worker.sock" : "s"); await writeFile(socket, "retained endpoint", { mode: 0o600 });
+  const retained = await lstat(socket);
   const broker = await startWorkspaceBroker(cfg); t.after(() => broker.close());
   const task = { schema: "agent-mesh.mcp-task.v1", task_id: "existing-task", principal_id: cfg.principalId, target_agent_id: cfg.agentId, workspace_id: cfg.workspaceId, workspace_path: destination, access_mode: cfg.accessMode, worker_id: cfg.id };
-  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), /workspace_worker_unavailable/);
+  await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), unavailableError);
   assert.equal(await readFile(socket, "utf8"), "retained endpoint");
+  const after = await lstat(socket);
+  for (const key of ["dev", "ino", "size", "mode", "mtimeMs"]) assert.equal(after[key], retained[key]);
+  for (const path of ["worker.json", "home-ready", "control/worker-events.ndjson"]) {
+    await assert.rejects(readFile(join(cfg.stateRoot, digest, path)), { code: "ENOENT" });
+  }
 });
 
 async function staleSocket(path) {

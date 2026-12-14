@@ -47,7 +47,14 @@ fields keeps the static route. When `context_id` is omitted the gateway mints
 one, and it is excluded from the idempotency comparison, so an exact replay
 returns the original task.
 
-`mesh_call` and `mesh_submit` accept `priority`. `normal` (the default) leaves the message for the session's next turn. `urgent` needs `session_id` and steers a running Codex turn and returns its correlated reply through the task. A result timeout remains `result_timeout` and never triggers a second send after an accepted steer. Claude sessions can't be interrupted from the gateway. The message arrives without stopping the running turn, at the latest on the next one. The result keeps `delivery: "queued"` and explains this in `priority_note`. Results carry `session_state`, and `next_action` when the task isn't finished.
+`mesh_call` and `mesh_submit` accept `priority`. `normal` (the default) requests
+the session's next turn. `urgent` needs `session_id` and attempts to steer a
+running Codex turn. A correlated reply is returned when collected; a queue/hold
+or steer acknowledgement alone completes with a receipt and no later reply
+through the task. Collector timeouts remain `result_timeout` and never trigger
+a second send. Claude sessions cannot be interrupted. `delivery` reports the
+actual evidence; a busy session alone proves no queue admission. Results carry
+`session_state` and a `next_action` describing the task outcome.
 
 ### Capability discovery
 
@@ -159,7 +166,8 @@ declares, so a typo fails startup instead of creating an unaudited path.
 The MCP caller never receives a shell. It submits a prompt, and a local agent
 executes under its own sandbox and approval policy. `mesh_call` returns the
 correlated reply directly when it completes within the wait bound;
-`mesh_task_get` retrieves it later. `mesh_send` and `mesh_delivery_status`
+`mesh_task_get` retrieves the terminal outcome later if the task is still
+processing. Receipt-only tasks return no later reply. `mesh_send` and `mesh_delivery_status`
 remain transport diagnostics, and when `tmuxIngress` is declared `mesh_send`
 rejects any target without an MCP-enabled route, except simulated agents. Point a route at a dedicated, least-privilege
 ingress session — never at an operator session.
@@ -348,7 +356,7 @@ correlated result-marker path as other session turns.
 | Launch, readiness, or writer ownership fails | Task `failed`: `fresh_session_create_failed`; no other session is used |
 | Prompt not delivered | Task `failed`: `transport_failure` |
 | Result missing, uncorrelated, or late | Task `failed` with the usual `result_*` code |
-| Gateway restarts while the task is `working` | Task `failed`: `delivery_uncertain`; it is not re-run |
+| Gateway restarts while the task is `working` | Recover a durable correlated reply first; otherwise close from retained delivery evidence without re-running |
 
 The session UUID is minted once, when the task is created. A replay with the
 same `idempotency_key` and input returns that task and session and starts
@@ -559,3 +567,166 @@ revocation. Signature and expiry verification remain mandatory.
 
 Before enabling the profile, independently qualify that the upstream proxy does
 not expose `/oikuma` externally. No assertion or user payload may be logged.
+
+## Session selectors and delivery evidence
+
+Session-taking tools resolve a selector once, through the selected provider,
+prior to session authorization, task binding, queue selection and idempotency.
+Accepted selectors are native UUIDs, `local_<uuid>`, `session_…`, `cse_…`, and
+`https://claude.ai/code/session_…` (or its `cse_…` form). The native metadata and
+Plexus catalogue used by `session-link-sources.py` supply the aliases; no alias
+store is created. PID/Desktop metadata and the graph are checked first; a hit
+opens no transcript when it supplies local evidence. Unconfigured IDs use a
+bounded fallback: newest transcripts first, 32 KiB head plus 32 KiB tail per
+file, 1 MiB total. Missing evidence stays `session_selector_unknown`.
+
+An explicitly configured cloud ID first requires a complete negative local
+check. That check streams transcripts at nice level 19 and idle I/O priority,
+with a 60-second helper deadline and 65-second gateway bound. Concurrent checks
+share in-flight work. A private in-memory checkpoint records file identity,
+size, mtime/ctime and catalogue successors; later checks stat the sources and
+reread only new or changed contents. The checkpoint crosses the helper's stdin
+and is capped at 10 MiB. It is never a new persistent store. A failed check drops
+the checkpoint. Principal and workspace checks still apply to admission.
+
+Admission fixes the task destination. Immediately before a cloud send, the
+provider refreshes the local check without redirecting or authorizing a local
+recipient. Any local evidence refuses the saved cloud send with
+`destination_changed`, attempted false. A removed route or incomplete/failed
+check refuses it with `destination_unverified`, attempted false and retryable.
+A new task must resolve and authorize any replacement destination normally.
+Already-authorized reads also keep their canonical destination.
+
+Both modes validate metadata/graph shapes and skip malformed records. Limits are
+256 KiB per metadata file, 8 MiB metadata total, 32 MiB for the graph, 20,000
+paths per source and 32 candidates. The graph cap accommodates the measured
+approximately 14.5 MiB catalogue. Bounded helper work has a four-second deadline;
+its gateway lookup, candidate inspection and authorization share ten seconds.
+A complete check scans oversized non-bridge transcript lines without retaining
+them; an oversized record containing bridge evidence fails safely. There is no
+new alias store. Any found local evidence, including denied evidence, wins.
+Graph selections use the same provider resolver and exact graph grants, retaining
+qualified graph identities. Unknown or unauthorized selectors return
+`session_selector_unknown`; unsupported syntax (including `cshk_`) returns
+`session_selector_unsupported`; multiple authorized matches return
+`session_selector_ambiguous`. Neither errors nor aliases disclose unauthorized
+candidates or grant access to another workspace, principal or worker binding.
+
+New tasks carry a `delivery` record independently of task/result status:
+`state`, `reason_code`, `attempted` (`true`, `false`, or `"unknown"`), `retryable`,
+`timestamp`, and `evidence_kind`. Older records and `transport_failure` errors
+remain readable. There is no inferred receipt when reading an old record.
+
+| State | Evidence |
+| --- | --- |
+| accepted | Gateway admission or correlated native steer acceptance |
+| queued | Native queue acknowledgement, a communications hold, or capacity deferral |
+| delivered | Recipient input/transport observation, separate from the result |
+| read | Correlated processing output; never human comprehension |
+| refused | Proven no-send refusal; a busy composer uses `session_busy`, retryable |
+| unknown | Uncertain attempt, mismatched receipt, or interrupted executor |
+
+A proven held/queued or native steer acknowledgement completes the task with a
+short receipt explicitly saying no reply comes back through this task. That text
+is a transport receipt, never an assistant reply. An uncertain attempt fails with
+`delivery_uncertain`; a collector timeout fails with `result_timeout`, retaining
+its established delivery state and explicitly telling the caller not to resend.
+A refusal fails with `transport_failure`. Receipt-only working records reach the
+same terminal outcomes on restart without executing again. An interrupted gateway
+admission alone proves no send and becomes uncertain. Task and maintenance drain
+counts therefore return to zero when receipt processing finishes.
+
+One pure `taskOutcome` function classifies correlated durable records for live
+gateway execution, audit recovery, and broker execute/recover. It retains delivery,
+collector errors and a verified native ID together; the coordinator only persists
+that normalized outcome. `waiting_capacity` without a structured receipt is
+reconstructed as queued. `delivery_receipt_only` is a compatibility message, never
+a collector error. The live collector may wait for a result; recovery never sends.
+The outcome table checks complete terminal-record parity for both routes, including
+all collector codes and fresh native identity. No duplicate classification runs
+in the recovery path.
+
+Public task errors use only the fixed code/message list in `task-outcome.ts`,
+including when reading older task records. Unknown codes become
+`agent_execution_failed`. Transport stderr, collector diagnostic text and
+exception messages stay out of public task errors; raw adapter diagnostics remain
+in private audits, which are not exposed as MCP tools.
+
+Do not enable a capacity limit on a route until recovery also reads its durable
+delivery record after a stop between the delivery write and the audit write.
+That crash boundary is not fixed here: audit-only recovery can still report an
+unknown outcome while a capacity item remains pending.
+
+Before closing a working task after restart, the coordinator reads durable,
+exactly correlated delivery audits or the broker journal through `/recover`.
+A saved reply, delivery `read`, native fresh-session binding and task completion
+are persisted together in one task update. Receipt-only audit/journal evidence
+also restores its verified fresh native binding with the terminal receipt in one
+write. A durable reply takes precedence over a later receipt-only audit.
+Recovery never invokes execution.
+Without a durable reply it retains the no-resend terminal outcome. Stale broker
+evidence cannot downgrade stronger delivery proof. Recovery of a broker journal
+retains the original request session identity across later native-ID binding.
+The gateway reads the initial durable task event when requesting broker recovery,
+so journals written by earlier brokers also match the original request hash.
+
+The workspace broker protocol and journal carry the optional `delivery` object;
+the gateway records it before interpreting results/errors. Receipt-only replies
+also carry a safe `delivery_receipt_only` legacy error saying no reply comes back
+through the task and not to resend. Older routers terminate with that clear error,
+including after an older broker replays the journal. New routers use the valid
+structured delivery instead of that compatibility error. Older peers keep
+correlated text replies; without evidence their outcome is `unknown`, including
+old queued/refused/error responses. The read-only recovery RPC is scoped by the
+same worker grant and request identity, has a five-second timeout and does not
+write a new journal entry. An uncertain capacity dispatch also closes its queue
+item and retains the claim, so draining it cannot send again.
+
+The gateway and bridge must come from the same release, including upgrade and
+rollback. Before the first native send, the gateway runs only the configured
+helper's `--help` and requires it to list `--receipt-exit-code`. The probe does
+not address a session. A successful capability check is shared/cached per process
+and helper path; failed checks are not cached. A missing/unsupported helper is
+refused with `bridge_version_mismatch`, attempted false, and an operator message
+to install the matching gateway/bridge release. There is no legacy protocol
+selection or retry of a native send.
+
+The gateway opts into `--receipt-exit-code` on native calls. The bridge then
+signals a transport receipt with exit 83 and
+`schema: "agent-mesh.transport-receipt.v1"`; both framing and identity are checked.
+On reply-capable calls exit 0 always carries the result, even if its JSON uses
+the reserved schema or other receipt-shaped fields. Delivery-only calls require
+the versioned schema: unsupported stdout is unknown, never a reply. CLI callers
+without the option retain their existing exit codes. A framed receipt with
+mismatched routing/correlation is unknown. The tmux bridge uses exit
+82 for pre-paste correlation rejection: refused, attempted false. Exit 66 keeps
+its post-submit collector-error meaning; the known old pre-paste error text is
+also treated as a no-send refusal for compatibility with older bridges.
+
+The external queue owns deferred delivery. This change adds no background observer
+or return route. Result timeouts/parsing failures preserve delivery evidence.
+Cached gate acceptance alone proves neither delivery nor processing. Retries or
+fallback require proven no-send conditions and a separately authorized request,
+never just a failed collector. Terminal results and receipts survive stale updates.
+
+Writer inspection retries once only after an unexpected subprocess crash and
+strictly before sending. Ownership refusals and sends are not retried. Task delivery
+and the diagnostic log retain the same sanitized diagnostic: exit code, allowlisted
+error class, errno-style code (or `UNKNOWN`), and the basename/line of the first
+allowlisted script stack frame when present. No message text, raw stderr or paths
+are retained. The cause of earlier exceptions remains unknown.
+
+Persistent delivery/dispatch events retain the legacy status vocabulary for
+rollback readers. Precise new semantics are stored in the separate `delivery`
+object: `read` uses legacy `delivered`; `accepted`, `refused`, and `unknown` use
+legacy `stubbed`. A tmux queued receipt also uses legacy `stubbed` so the previous
+adapter deduplicates it instead of sending again. Event types follow the stored
+legacy status. Terminal task statuses remain unchanged. The release-reader fixture
+pins source from the rollback release and checks replay, validation and restart
+without resending. Legacy `stubbed` is a compatibility marker; clients use the
+`delivery` object for the precise outcome.
+
+The lightweight session status reader first inspects a 1 MiB transcript tail. If
+that contains no recognized turn state, it looks back at most 8 MiB before returning
+unknown. It never revives a prior active turn past an observed completion or
+abort; an older start beyond that budget can still be unknown.

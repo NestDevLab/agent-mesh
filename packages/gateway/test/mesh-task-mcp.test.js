@@ -38,7 +38,7 @@ async function setup(
     agents: [{ id: "agent.codex", name: "Codex", provider: "codex" }],
     rateLimiter: new FixedWindowMeshMcpRateLimiter(),
     taskCoordinator,
-    ...(sessionRegistry === undefined ? {} : { sessionRegistry })
+    ...(sessionRegistry === undefined ? {} : { sessionRegistry: { resolve: async (_agentId, input) => input.sessionId, ...sessionRegistry } })
   });
   return { stateDir, store, taskCoordinator, principal, facade };
 }
@@ -113,7 +113,7 @@ test("session discovery and targeted tasks remain scoped to the principal worksp
   assert.equal((await store.get(output.task.task_id)).session_id, "session-1");
   await assert.rejects(
     facade.callTask(input({ sessionId: "session-outside", idempotencyKey: "outside" }), 2_000),
-    /not available in the authenticated workspace/
+    /session_selector_unknown/
   );
 });
 
@@ -280,7 +280,9 @@ test("executeMeshTask selects the latest terminal delivery and audit reply", asy
       return [{ type: "delivery.updated", details: { adapter_id: "tmux-transport", adapter_details: { correlation_id: task.task_id, reply: "Codex result" } } }];
     }
   };
-  assert.deepEqual(await executeMeshTask(gateway, task), { text: "Codex result", artifacts: [] });
+  const outcome = await executeMeshTask(gateway, task);
+  assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "Codex result", artifacts: [] });
+  assert.equal(outcome.status, "completed");
 });
 
 test("executeMeshTask targets the session adapter and preserves session metadata", async () => {
@@ -303,7 +305,9 @@ test("executeMeshTask targets the session adapter and preserves session metadata
       } } }];
     }
   };
-  assert.deepEqual(await executeMeshTask(gateway, task), { text: "SESSION_RESULT_OK", artifacts: [] });
+  const outcome = await executeMeshTask(gateway, task);
+  assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "SESSION_RESULT_OK", artifacts: [] });
+  assert.equal(outcome.status, "completed");
 });
 
 function executionTask() {
@@ -360,19 +364,16 @@ test("executeMeshTask distinguishes empty, uncorrelated, parsing, timeout, and t
   const cases = [
     [correlated({ correlation_id: task.task_id, reply: "" }), "result_no_output"],
     [correlated({ correlation_id: "mesh_task_wrong", reply: "wrong task" }), "result_uncorrelated"],
+    [correlated({ correlation_id: "mesh_task_wrong", result_error_code: "result_timeout" }), "result_uncorrelated"],
     [correlated({ correlation_id: task.task_id, result_error_code: "result_parsing_failure", result_error: "bad markers" }), "result_parsing_failure"],
     [[], "result_timeout"]
   ];
   for (const [audits, code] of cases) {
-    await assert.rejects(
-      executeMeshTask(executionGateway(task, async () => audits), task, () => new Date(), { resultWaitMs: 0 }),
-      (error) => error.code === code
-    );
+    const outcome = await executeMeshTask(executionGateway(task, async () => audits), task, () => new Date(), { resultWaitMs: 0 });
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.error.code, code);
   }
-  await assert.rejects(
-    executeMeshTask(executionGateway(task, async () => [], { adapter_id: "tmux-transport", status: "failed" }), task),
-    (error) => error.code === "transport_failure"
-  );
+  assert.equal((await executeMeshTask(executionGateway(task, async () => [], { adapter_id: "tmux-transport", status: "failed" }), task)).error.code, "transport_failure");
 });
 
 test("coordinator persists a typed result error instead of generic agent_execution_failed", async () => {
@@ -446,7 +447,8 @@ test("urgent overtakes a task stuck on the same session", async () => {
 });
 
 test("cse_ and session_ forms of a cloud id share one task key", async () => {
-  const { facade, store } = await setup(neverEnds, sessionsIn("free"));
+  const registry = { ...sessionsIn("free"), resolve: async (_agentId, input) => input.sessionId.replace(/^cse_/, "session_") };
+  const { facade, store } = await setup(neverEnds, registry);
   const { task } = await facade.submitTask(input({ sessionId: "cse_abc" }));
   assert.equal((await store.get(task.task_id)).session_id, "session_abc");
 });

@@ -352,14 +352,17 @@ test("a failed session creation fails the task without falling back to another s
   }
 });
 
-test("a delivery failure after creation fails the task instead of completing it", async () => {
+test("an uncertain paste after creation fails without resending", async () => {
   const h = await harness({ send: () => ({ code: 1, stdout: "", stderr: "ERROR: paste failed" }) });
   try {
-    const { task } = await h.facade.callTask(fresh(), 2_000);
+    const { task } = await h.facade.callTask(fresh(), 100);
     assert.equal(task.status, "failed");
-    assert.equal(task.error.code, "transport_failure");
+    assert.equal(task.error.code, "delivery_uncertain");
+    assert.match(task.error.message, /not resend/i);
+    assert.equal(task.delivery.state, "unknown");
     assert.equal(task.result, undefined);
     assert.match(task.session_id, UUID);
+    assert.equal(h.bridge.calls.filter(call => call.command === "/bridge/agent-send.sh").length, 1);
   } finally { await h.cleanup(); }
 });
 
@@ -508,7 +511,9 @@ test("a sessionless task without fresh keeps the static transport path", async (
     const task = { ...created.task, task_id: "mesh_task_static" };
     assert.equal(task.session_id, undefined);
     assert.equal(task.session_mode, undefined);
-    assert.deepEqual(await executeMeshTask(gateway, task), { text: "static", artifacts: [] });
+    const outcome = await executeMeshTask(gateway, task);
+    assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "static", artifacts: [] });
+    assert.equal(outcome.status, "completed");
     assert.equal(envelope.metadata.session_id, undefined);
     assert.equal(envelope.metadata.session_mode, undefined);
   } finally { await rm(stateDir, { recursive: true, force: true }); }

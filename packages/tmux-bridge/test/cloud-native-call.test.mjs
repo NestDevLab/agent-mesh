@@ -51,6 +51,7 @@ test('cloud delivery verifies exact provider JSON and needs no local transcript'
   const result = await f.invoke();
   assert.equal(result.code, 0, result.stderr);
   const receipt = JSON.parse(result.stdout);
+  assert.equal(receipt.schema, 'agent-mesh.transport-receipt.v1');
   assert.equal(receipt.status, 'queued');
   assert.equal(receipt.sessionId, session);
   assert.equal(receipt.transport, 'claude-cloud');
@@ -126,4 +127,8 @@ test('Claude cloud rejects the Codex-only hold flag', async () => {
   await assert.rejects(exec(process.execPath, [join(bin, "agent-native-call.mjs"), '--agent', 'claude', '--session', 'session_Synthetic123',
     '--correlation-id', 'cloud-hold', '--message', 'Synthetic', '--cloud', '--delivery-only', '--no-resume']),
     error => error.code === 2 && /only for Codex/.test(error.stderr));
+});
+
+test('receipt exit negotiation is opt-in and returns the versioned receipt on 83', async t => {
+  const f=await fixture(t);const result=await f.invoke(['--receipt-exit-code']);assert.equal(result.code,83,result.stderr);assert.equal(JSON.parse(result.stdout).schema,'agent-mesh.transport-receipt.v1');assert.equal(JSON.parse(result.stdout).status,'queued');
 });

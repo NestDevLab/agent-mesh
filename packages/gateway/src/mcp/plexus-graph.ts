@@ -1,3 +1,4 @@
+import { SessionSelectorError } from "../adapters/agent-session-provider.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { readPlexusWithAccess } from "./plexus-access.js";
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -28,7 +29,7 @@ const selection = {
 const limit = z.number().int().min(1).max(200).default(100);
 const depth = z.number().int().min(0).max(2).default(1);
 export const graphSnapshotQuery = z.strictObject({
-  ...selection, sessions: z.array(sessionId).min(1).max(20).optional(), limit, depth
+  ...selection, sessions: z.array(z.string().min(1).max(2048)).min(1).max(20).optional(), limit, depth
 }).refine(value => value.refs !== undefined || value.sessions !== undefined);
 export const graphChangesQuery = z.strictObject({
   ...selection, cursor: z.string().min(1).max(4096), limit
@@ -75,9 +76,18 @@ export class PlexusGraphReads {
 
   async snapshot(options: MeshMcpOptions, input: z.output<typeof graphSnapshotQuery>) {
     const { refs, workspace, scope } = this.admit(options, PLEXUS_GRAPH_TOOLS[0], input);
+    const sessions = input.sessions === undefined ? undefined : await Promise.all(input.sessions.map(async selector => {
+      if (sessionId.safeParse(selector).success) return selector;
+      if (options.sessionRegistry === undefined) throw new SessionSelectorError("session_selector_unknown");
+      return options.sessionRegistry.resolveGraph({ workspaceId: workspace!, sessionId: selector,
+        allowed: scope.exact.sessions, authorize: async (agentId, id) => {
+          const binding = await options.taskCoordinator?.sessionBinding(id);
+          return binding === undefined || (binding.principal_id === options.principal.id && binding.target_agent_id === agentId && binding.workspace_id === workspace);
+        } });
+    }));
     const page = this.pageFor(options.principal, PLEXUS_GRAPH_TOOLS[1], { workspace, refs });
     const data = await this.reader.readGraph("subgraph", {
-      refs, sessions: input.sessions, depth: input.depth, limit: input.limit, includeCursor: true
+      refs, sessions, depth: input.depth, limit: input.limit, includeCursor: true
     }, scope);
     if (z.object({ tooLarge: z.literal(true) }).safeParse(data).success) throw new MeshReadError("snapshot_too_large");
     const { cursor, ...view } = snapshot.parse(data);
@@ -141,7 +151,7 @@ async function graphResult(read: () => Promise<object>) {
     const data = await read();
     return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data as Record<string, unknown> };
   } catch (error) {
-    const code = error instanceof MeshReadError ? error.code : "unavailable";
+    const code = error instanceof MeshReadError || error instanceof SessionSelectorError ? error.code : "unavailable";
     return { isError: true as const, content: [{ type: "text" as const, text: code }] };
   }
 }

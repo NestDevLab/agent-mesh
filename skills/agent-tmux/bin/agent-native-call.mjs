@@ -55,6 +55,7 @@ function stopTransportTree(pid) {
 }
 
 
+let receiptExitRequested = false;
 try {
 const { values } = parseArgs({
   options: {
@@ -63,6 +64,7 @@ const { values } = parseArgs({
     "correlation-id": { type: "string" },
     timeout: { type: "string", default: "120" },
     "delivery-only": { type: "boolean", default: false },
+    "receipt-exit-code": { type: "boolean", default: false },
     "delivery-budget": { type: "string" },
     cloud: { type: "boolean", default: false },
     "steer-or-queue": { type: "boolean", default: false },
@@ -77,8 +79,9 @@ const { values } = parseArgs({
   strict: true
 });
 
+receiptExitRequested = values["receipt-exit-code"];
 if (values.help) {
-  console.log("Usage: agent-native-call.mjs --agent codex|claude --session <ID> --correlation-id <ID> --message <TEXT> [--timeout <SECONDS>] [--delivery-budget <SECONDS> (delivery-only)] [--resume (Codex only)] [--cloud --delivery-only (Claude cloud only)] [--steer-or-queue (Codex only)] [--goal TEXT (Codex, local Claude)] [--goal-resume blocked|any|off (Codex only)] [--delivery-only]");
+  console.log("Usage: agent-native-call.mjs --agent codex|claude --session <ID> --correlation-id <ID> --message <TEXT> [--timeout <SECONDS>] [--delivery-budget <SECONDS> (delivery-only)] [--resume (Codex only)] [--cloud --delivery-only (Claude cloud only)] [--steer-or-queue (Codex only)] [--goal TEXT (Codex, local Claude)] [--goal-resume blocked|any|off (Codex only)] [--delivery-only] [--receipt-exit-code (transport receipts exit 83)]");
   process.exit(0);
 }
 
@@ -146,8 +149,8 @@ activeComms = comms;
 if (comms.status !== 'send') {
   await comms.complete(false);
   activeComms = undefined;
-  console.log(JSON.stringify({ status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId, ...(comms.reason ? { reason: comms.reason } : {}) }));
-  process.exit(0);
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId, ...(comms.reason ? { reason: comms.reason } : {}) }));
+  process.exit(receiptExitRequested ? 83 : 0);
 }
 // Cloud follow-ups have a provider queue acknowledgement, but no local transcript.
 // All failures after invoking the provider retain the gate's unknown receipt.
@@ -163,9 +166,9 @@ if (values.cloud) {
   }
   await comms.complete(true);
   activeComms = undefined;
-  console.log(JSON.stringify({ status: "queued", agent, sessionId, correlationId,
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent, sessionId, correlationId,
     commsId: comms.id, transport: "claude-cloud", readBack: false, responseObserved: false }));
-  process.exit(0);
+  process.exit(receiptExitRequested ? 83 : 0);
 }
 
 const claudeInbox = agent === "claude"
@@ -252,12 +255,12 @@ const goal = goalOptions ? await applyGoal(agent, sessionId, goalOptions) : unde
 
 // Queue acknowledgement is transport proof, never proof that the turn ran.
 if (values["delivery-only"]) {
-  console.log(JSON.stringify({ status: deliveryMethod === "steer" ? "steered" : "queued", agent, sessionId, correlationId,
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: deliveryMethod === "steer" ? "steered" : "queued", agent, sessionId, correlationId,
     ...(values["steer-or-queue"] ? { deliveryMethod, ...(steeredTurnId ? { turnId: steeredTurnId } : {}) } : {}),
     ...(gateCompletionError ? { gateCompletionError } : {}),
     ...(goal ? { goal } : {}),
     ...(resume && deliveryMethod === "queue" ? { resumeRequested: true, resumeVerified: false, resumeDiagnostic } : {}) }));
-  process.exit(0);
+  process.exit(receiptExitRequested ? 83 : 0);
 }
 
 const deadline = Date.now() + timeoutSeconds * 1000;
@@ -596,10 +599,11 @@ function blockClaudeVisibleTurn(id, correlation, reasonOverride) {
     catch (completionError) { if (deliveryDeadline === undefined) throw completionError; }
   }
   if (deliveryDeadline !== undefined && !receiptWritten) {
-    process.stdout.write(JSON.stringify({ status: enqueueStarted ? 'unknown' : 'blocked',
+    process.stdout.write(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: enqueueStarted ? 'unknown' : 'blocked',
       agent: valuesForReceipt?.agent, sessionId: valuesForReceipt?.session,
       correlationId: valuesForReceipt?.correlation,
       delivery: { attempted: enqueueStarted }, reason: error.message }) + '\n');
+    if (receiptExitRequested) process.exit(83);
   }
   process.stderr.write(`agent-native-call: ${error.message}\n`);
   process.exit(deliveryDeadline !== undefined && !enqueueStarted ? 78 : error.exitCode || 1);

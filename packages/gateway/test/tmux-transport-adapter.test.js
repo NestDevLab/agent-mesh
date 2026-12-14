@@ -276,7 +276,7 @@ test("preserves trace and correlation ids in the dispatch result", async () => {
 
 // ── Regression coverage from Codex's review (failure paths + gaps) ───────────
 
-test("sender result {ok:false} returns failed WITH reason and tmux_target", async () => {
+test("untyped sender failure remains unknown with its target", async () => {
   const stateDir = await freshStateDir();
   const sender = fakeSender({ ok: false, error: "pane_busy" });
   const adapter = new TmuxTransportAdapter({
@@ -288,12 +288,12 @@ test("sender result {ok:false} returns failed WITH reason and tmux_target", asyn
 
   const result = await adapter.dispatch(baseDelivery(), baseEnvelope());
 
-  assert.equal(result.status, "failed");
-  assert.equal(result.details.reason, "pane_busy");
+  assert.equal(result.status, "unknown");
+  assert.equal(result.details.delivery.state, "unknown");
   assert.equal(result.details.tmux_target, "mesh-codex-main");
 });
 
-test("sender throwing returns failed WITH reason and tmux_target", async () => {
+test("sender throwing remains unknown with its target", async () => {
   const stateDir = await freshStateDir();
   const sender = {
     calls: [],
@@ -310,8 +310,8 @@ test("sender throwing returns failed WITH reason and tmux_target", async () => {
 
   const result = await adapter.dispatch(baseDelivery(), baseEnvelope());
 
-  assert.equal(result.status, "failed");
-  assert.equal(result.details.reason, "tmux socket gone");
+  assert.equal(result.status, "unknown");
+  assert.equal(result.details.reason, "transport_uncertain");
   assert.equal(result.details.tmux_target, "mesh-codex-main");
 });
 
@@ -419,7 +419,7 @@ test("concurrent same-key dispatches send exactly once (atomic claim)", async ()
   assert.ok(statuses.includes("delivered") || statuses.includes("stubbed"));
 });
 
-test("claim is released on failure so a later retry can send again", async () => {
+test("uncertain sender failure is retained so a duplicate cannot send again", async () => {
   const stateDir = await freshStateDir();
   let calls = 0;
   const sender = {
@@ -439,9 +439,9 @@ test("claim is released on failure so a later retry can send again", async () =>
   const first = await adapter.dispatch(baseDelivery(), baseEnvelope());
   const second = await adapter.dispatch(baseDelivery(), baseEnvelope());
 
-  assert.equal(first.status, "failed");
-  assert.equal(second.status, "delivered");
-  assert.equal(calls, 2, "retry after a failed send must reach the sender again");
+  assert.equal(first.status, "unknown");
+  assert.equal(second.status, "unknown");
+  assert.equal(calls, 1, "uncertain delivery must never be resent automatically");
 });
 
 test("a prior STUBBED record dedups a later enabled send (contract-consistent)", async () => {

@@ -1,3 +1,5 @@
+import { MeshReadError } from "./mesh-read-error.js";
+import { sessionDelivery, deliveryAdvances, isSessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -70,6 +72,7 @@ export interface MeshTaskRecord {
   status: MeshTaskStatus;
   created_at: string;
   updated_at: string;
+  delivery?: SessionDelivery;
   result?: MeshTaskResult;
   error?: MeshTaskError;
 }
@@ -115,7 +118,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
 
   async create(input: CreateMeshTaskInput): Promise<{ task: MeshTaskRecord; duplicate: boolean }> {
     if (input.sessionMode === "fresh" && (input.sessionId !== undefined || input.sessionProvider === undefined)) {
-      throw new Error("A fresh session task requires a provider and must not name an existing session.");
+      throw new MeshReadError("invalid_query", "A fresh session task requires a provider and must not name an existing session.");
     }
     return this.exclusive(async () => {
     const normalized = {
@@ -141,7 +144,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
       (task) => task.principal_id === input.principalId && task.idempotency_key === input.idempotencyKey
     );
     if (prior !== undefined) {
-      if (prior.input_hash !== inputHash) throw new Error("Task idempotency key conflicts with different input.");
+      if (prior.input_hash !== inputHash) throw new MeshReadError("invalid_query", "Task idempotency key conflicts with different input.");
       return { task: prior, duplicate: true };
     }
 
@@ -180,6 +183,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
       idempotency_key: input.idempotencyKey,
       input_hash: inputHash,
       status: "submitted",
+      delivery: sessionDelivery("accepted", "task_admitted", false, false, "gateway_admission", now),
       created_at: now,
       updated_at: now
     };
@@ -190,13 +194,26 @@ export class MeshTaskStore implements MeshTaskStoreLike {
 
   async update(task: MeshTaskRecord): Promise<MeshTaskRecord> {
     return this.exclusive(async () => {
+    const current = (await this.listUnlocked()).find(item => item.task_id === task.task_id);
+    if (task.delivery !== undefined && !isSessionDelivery(task.delivery)) throw new Error("Invalid delivery record.");
+    if (current !== undefined && ["completed", "failed", "cancelled"].includes(current.status)) return current;
+    const delivery = current?.delivery !== undefined && (task.delivery === undefined || !deliveryAdvances(current.delivery.state, task.delivery.state))
+      ? current.delivery : task.delivery;
     const updated = {
       ...task,
+      ...(delivery === undefined ? {} : { delivery }),
       labels: [...task.labels],
       updated_at: (this.clock?.now() ?? new Date()).toISOString()
     };
     await this.append(updated);
     return updated;
+    });
+  }
+
+  async getInitial(taskId: string): Promise<MeshTaskRecord | undefined> {
+    return this.exclusive(async () => {
+      const replay = await replayStoreEvents<MeshTaskRecord & Record<string, unknown>>(this.filePath, { quarantineCorruptFinalLine: true });
+      return replay.records.find(event => event.data.task_id === taskId)?.data;
     });
   }
 

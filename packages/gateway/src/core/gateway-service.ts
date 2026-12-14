@@ -1,3 +1,4 @@
+import { isSessionDelivery } from "../schema/session-delivery.js";
 import type { AuditEvent, AuditFilter } from "../schema/audit.js";
 import type { ApprovalGateEvaluation } from "../schema/approval.js";
 import type { DeliveryRecord } from "../schema/delivery.js";
@@ -671,7 +672,8 @@ export class GatewayService implements AgentMeshGateway {
 
       if (result.status !== "failed") {
         return {
-          delivery: await this.transitionDelivery(current, result.status),
+          delivery: await this.transitionDelivery(current, result.status,
+            isSessionDelivery(result.details?.delivery) ? { delivery: result.details.delivery } : {}),
           result: lastResult
         };
       }
@@ -697,7 +699,7 @@ export class GatewayService implements AgentMeshGateway {
   private async transitionDelivery(
     current: DeliveryRecord,
     nextStatus: DeliveryRecord["status"],
-    updates: Partial<Pick<DeliveryRecord, "attempts" | "last_error">> = {}
+    updates: Partial<Pick<DeliveryRecord, "attempts" | "last_error" | "delivery">> = {}
   ): Promise<DeliveryRecord> {
     if (!isValidDeliveryTransition(current.status, nextStatus)) {
       await this.auditInvalidTransition(current, nextStatus);
@@ -801,8 +803,8 @@ export class GatewayService implements AgentMeshGateway {
   }
 }
 
-function isAdapterFinalStatus(status: string): status is "delivered" | "failed" | "stubbed" | "waiting_capacity" {
-  return status === "delivered" || status === "failed" || status === "stubbed" || status === "waiting_capacity";
+function isAdapterFinalStatus(status: string): status is DeliveryRecord["status"] {
+  return ["delivered", "failed", "stubbed", "waiting_capacity", "accepted", "queued", "read", "refused", "unknown"].includes(status);
 }
 
 function isValidDeliveryTransition(
@@ -811,7 +813,8 @@ function isValidDeliveryTransition(
 ): boolean {
   const allowed: Record<DeliveryRecord["status"], readonly DeliveryRecord["status"][]> = {
     queued: ["dispatching", "expired"],
-    dispatching: ["dispatching", "delivered", "failed", "stubbed", "expired", "waiting_capacity"],
+    dispatching: ["dispatching", "delivered", "failed", "stubbed", "expired", "waiting_capacity", "accepted", "queued", "read", "refused", "unknown"],
+    accepted: [], read: [], refused: [], unknown: [],
     delivered: [],
     failed: [],
     expired: [],

@@ -40,7 +40,7 @@ import { createMcpHubHandler, type McpHubProfile } from "./hub-mcp.js";
 import { StdioMemoryRecallRunner, type MemoryRecallConfig } from "./memory-recall.js";
 import {
   createMeshMcpHandler,
-  executeMeshTask,
+  executeMeshTask, recoverMeshTask,
   FixedWindowMeshMcpRateLimiter,
   MESH_MCP_TOOLS,
   type MeshMcpAgent
@@ -156,10 +156,13 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
   };
   const plexusLedgerReader = config.plexusLedger === undefined ? undefined : new ShellPlexusLedgerReader(config.plexusLedger);
   const workspaceWorkers = config.workspaceWorkers === undefined ? undefined : new WorkspaceWorkerRouter(config.workspaceWorkers);
+  const taskStore = new MeshTaskStore({ stateDir });
   const taskCoordinator = new MeshTaskCoordinator({
-    store: new MeshTaskStore({ stateDir }),
+    store: taskStore,
+    recover: async task => task.worker_id === undefined ? recoverMeshTask(gateway, task)
+      : workspaceWorkers?.recover((await taskStore.getInitial(task.task_id)) ?? task),
     execute: (task, hooks) => task.worker_id === undefined
-      ? executeMeshTask(gateway, task, undefined, { bindSession: hooks.bindSession })
+      ? executeMeshTask(gateway, task, undefined, { bindSession: hooks.bindSession, recordDelivery: hooks.recordDelivery })
       : workspaceWorkers === undefined ? Promise.reject(new Error("workspace_worker_unavailable")) : workspaceWorkers.execute(task, hooks)
   });
   const targets = meshSendTargets(config);
@@ -627,6 +630,7 @@ function createAgentSessionRegistry(config: AgentSessionsConfig | undefined): Ag
     agentId: provider.target_agent_id,
     agentType: provider.agent_type,
     agentSessionPath: config.agentSessionPath,
+    onDiagnostic: (event) => { process.stderr.write(`${JSON.stringify({ type: "session_provider_diagnostic", ...event })}\n`); },
     agentSendPath: config.agentSendPath,
     ...(config.agentNativeCallPath === undefined ? {} : { agentNativeCallPath: config.agentNativeCallPath }),
     ...(config.agentManagedInboxRoot === undefined ? {} : { agentManagedInboxRoot: config.agentManagedInboxRoot }),

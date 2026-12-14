@@ -13,7 +13,8 @@
 # Exit codes: 0 success, 4 progress checkpoint, 5 no live agent TUI,
 # 6 blocked (approval-pending, busy agent, occupied composer, pane not on the
 # expected conversation, or an unconfirmed submit), 65 no textual output,
-# 66 output was not correlated, 67 correlated output could not be parsed,
+# 66 post-submit output was not correlated, 67 correlated output could not be parsed,
+# 82 stale correlation rejected before paste (nothing was sent),
 # 124 stalled checkpoint.
 #
 # Environment overrides:
@@ -85,7 +86,7 @@ if ! IFS= read -r COMMS_RECEIPT <&"$COMMS_OUT"; then
 fi
 COMMS_STATUS="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["status"])' "$COMMS_RECEIPT")"
 if [[ "$COMMS_STATUS" != send ]]; then
-    echo "$COMMS_RECEIPT"
+    python3 -c 'import json,sys;r=json.loads(sys.argv[1]);r["schema"]="agent-mesh.transport-receipt.v1";print(json.dumps(r))' "$COMMS_RECEIPT"
     wait "$COMMS_PID"
     exit 4  # Accepted/held checkpoint, never a completed response.
 fi
@@ -265,7 +266,7 @@ if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
     PRE_SEND_OUTPUT="$(mtmux capture-pane -t "$TARGET" -p -S - 2>/dev/null)" || exit 5
     if [[ "$PRE_SEND_OUTPUT" == *"$RESULT_BEGIN"* || "$PRE_SEND_OUTPUT" == *"$RESULT_END"* || "$PRE_SEND_OUTPUT" == *"$PROTOCOL_ANCHOR"* ]]; then
         echo "UNCORRELATED-OUTPUT: current correlation already exists before send; prompt was not pasted" >&2
-        exit 66
+        exit 82
     fi
 fi
 # The reply is later read from this thread, after this point of its rollout.

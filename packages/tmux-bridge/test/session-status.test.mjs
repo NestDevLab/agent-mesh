@@ -72,3 +72,22 @@ test('codex turn state follows task events and the plan', async (t) => {
   const free = await status(t, 'codex', [started, plan, { type: 'event_msg', timestamp: now, payload: { type: 'task_complete' } }]);
   assert.equal(free.state, 'free');
 });
+
+test('codex active turn is recovered when its start precedes the tail', async (t) => {
+  const records = [{ type: 'event_msg', timestamp: now, payload: { type: 'task_started' } },
+    ...Array.from({ length: 1500 }, () => ({ type: 'event_msg', timestamp: now, payload: { type: 'item_completed', padding: 'x'.repeat(1000) } }))];
+  assert.equal((await status(t, 'codex', records)).state, 'busy');
+});
+
+test('lookback does not revive an older turn after a completion', async (t) => {
+  const records = [{ type: 'event_msg', timestamp: now, payload: { type: 'task_started' } },
+    ...Array.from({ length: 1500 }, () => ({ type: 'event_msg', timestamp: now, payload: { type: 'token_count', padding: 'x'.repeat(1000) } })),
+    { type: 'event_msg', timestamp: now, payload: { type: 'task_complete' } }];
+  assert.equal((await status(t, 'codex', records)).state, 'free');
+});
+
+test('claude active turn is recovered behind a tail containing only progress records', async (t) => {
+  const records = [{ type: 'user', timestamp: now, message: { content: 'request' } },
+    ...Array.from({ length: 1500 }, () => ({ type: 'api-request', timestamp: now, padding: 'x'.repeat(1000) }))];
+  assert.equal((await status(t, 'claude', records)).state, 'busy');
+});

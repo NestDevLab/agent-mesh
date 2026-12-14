@@ -133,7 +133,7 @@ test("gateway rejects invalid delivery transitions loudly and audits them", asyn
   const invalidAdapter = {
     id: "simulated-agent",
     async dispatch() {
-      return { status: "queued", details: { invalid: true } };
+      return { status: "invalid", details: { invalid: true } };
     }
   };
   const gateway = createGateway(stateDir, {
@@ -151,7 +151,7 @@ test("gateway rejects invalid delivery transitions loudly and audits them", asyn
   const invalidTransition = audit.find((event) => event.type === "delivery.invalid_transition");
   assert.equal(invalidTransition.details.message_id, "msg-invalid");
   assert.equal(invalidTransition.details.from_status, "dispatching");
-  assert.equal(invalidTransition.details.attempted_status, "queued");
+  assert.equal(invalidTransition.details.attempted_status, "invalid");
 });
 
 test("gateway idempotency returns duplicates without re-dispatch", async () => {

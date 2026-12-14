@@ -1,4 +1,4 @@
-import type { DeliveryRecord } from "../schema/delivery.js";
+import { legacyStoredDeliveryStatus, type DeliveryRecord } from "../schema/delivery.js";
 import {
   appendStoreEvent,
   replayStoreEvents,
@@ -20,10 +20,11 @@ export class DeliveryStore {
   }
 
   async append(record: DeliveryRecord): Promise<DeliveryStoreEvent> {
+    const stored = { ...record, status: legacyStoredDeliveryStatus(record.status) };
     return appendStoreEvent(
       this.filePath,
-      `delivery.${record.status}`,
-      record as DeliveryRecord & Record<string, unknown>,
+      `delivery.${stored.status}`,
+      stored as DeliveryRecord & Record<string, unknown>,
       {
         eventId: record.id,
         clock: this.clock

@@ -1,3 +1,4 @@
+import { sessionDelivery } from "../schema/session-delivery.js";
 import { execFile } from "child_process";
 import { createHash } from "crypto";
 import { env as processEnv } from "process";
@@ -16,7 +17,7 @@ export interface ShellRunResult {
 export type ShellRun = (
   command: string,
   args: readonly string[],
-  options: { env: Record<string, string | undefined>; timeoutMs?: number }
+  options: { env: Record<string, string | undefined>; timeoutMs?: number; input?: string }
 ) => Promise<ShellRunResult>;
 
 export interface ShellTmuxSenderOptions {
@@ -84,15 +85,30 @@ export class ShellTmuxSender implements TmuxSessionSender {
           : { ok: true, reply };
       }
       const error = (result.stderr || `exit ${result.code}`).trim();
+      if (result.code === 82 || result.code === 66 && /current correlation already exists before send; prompt was not pasted/.test(error)) return { ok: false, error: "Correlation rejected before paste.",
+        delivery: sessionDelivery("refused", "correlation_conflict", false, false) };
+      if (result.code === 6 && /prompt was not pasted|COMPOSER_OCCUPIED/i.test(error)) {
+        return { ok: false, error: "Session is busy.", delivery: sessionDelivery("refused", "session_busy", false, true) };
+      }
+      if (result.code === 4 && result.stdout.trim().startsWith("{")) {
+        try {
+          const receipt = JSON.parse(result.stdout);
+          if (receipt.schema !== "agent-mesh.transport-receipt.v1") return { ok: false, delivery: sessionDelivery("unknown", "legacy_transport_receipt", "unknown") };
+          if (receipt.status === "queued") return { ok: true, delivery: sessionDelivery("queued", "communications_held", false) };
+          if (["expired", "refused"].includes(receipt.status)) return { ok: false, delivery: sessionDelivery("refused", "transport_refused", false) };
+          return { ok: false, delivery: sessionDelivery("unknown", "cached_acceptance", "unknown") };
+        } catch { return { ok: false, delivery: sessionDelivery("unknown", "transport_uncertain", "unknown") }; }
+      }
       const resultErrorCode = resultCodeForExit(result.code);
       if (resultErrorCode !== undefined) {
         return { ok: true, result_error_code: resultErrorCode, error };
       }
-      return { ok: false, error };
+      return { ok: false, error: "Transport outcome is uncertain.", delivery: sessionDelivery("unknown", "transport_uncertain", "unknown") };
     } catch (error) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : String(error)
+        error: "Transport outcome is uncertain.",
+        delivery: sessionDelivery("unknown", "transport_uncertain", "unknown")
       };
     }
   }
@@ -109,7 +125,7 @@ function resultCodeForExit(code: number): TmuxSendResult["result_error_code"] | 
 function defaultRun(
   command: string,
   args: readonly string[],
-  options: { env: Record<string, string | undefined>; timeoutMs?: number }
+  options: { env: Record<string, string | undefined>; timeoutMs?: number; input?: string }
 ): Promise<ShellRunResult> {
   return new Promise((resolve) => {
     execFile(

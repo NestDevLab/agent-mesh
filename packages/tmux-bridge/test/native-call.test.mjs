@@ -62,12 +62,12 @@ if (${JSON.stringify(mode)} === "rotation" || ${JSON.stringify(mode)} === "split
   return { root, transcript, rotatedTranscript, decoyTranscript, codex };
 }
 
-async function invoke(mode) {
+async function invoke(mode, extra = []) {
   const value = await fixture(mode);
   try {
     const result = await exec(process.execPath, [nativeCall,
       "--agent", "codex", "--session", sessionId,
-      "--correlation-id", "task-native-test", "--timeout", "1", "--message", "Return result"
+      "--correlation-id", "task-native-test", "--timeout", "1", "--message", "Return result", ...extra
     ], { env: {
       ...process.env,
       MESH_COMMS_STATE: join(value.root, "comms"),
@@ -301,6 +301,7 @@ console.error('synthetic resume diagnostic');
     assert.equal(args.includes("--resume"), resume);
     assert.equal(args.filter(arg => arg === "queue").length, 1);
     assert.equal(args[args.indexOf("--message") + 1], "Continue");
+    assert.equal(ack.schema, "agent-mesh.transport-receipt.v1");
     assert.equal(ack.status, "queued");
     assert.equal(ack.resumeRequested, resume ? true : undefined);
     assert.equal(ack.resumeVerified, resume ? false : undefined);
@@ -313,4 +314,11 @@ test("native resume flags are mutually exclusive before delivery", async () => {
   await assert.rejects(exec(process.execPath, [nativeCall, "--agent", "codex", "--session", sessionId,
     "--correlation-id", "conflict", "--message", "Continue", "--resume", "--no-resume"]),
     error => error.code === 2 && /mutually exclusive/.test(error.stderr));
+});
+
+
+test("receipt exit negotiation leaves a collected reply on exit zero", async () => {
+  const result = await invoke("success", ["--receipt-exit-code"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "MULTI\nLINE\n");
 });

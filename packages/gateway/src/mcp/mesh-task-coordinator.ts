@@ -1,46 +1,42 @@
+import { MeshReadError } from "./mesh-read-error.js";
+import { publicTaskError, taskOutcome, type TaskOutcome } from "./task-outcome.js";
+import { type SessionDelivery } from "../schema/session-delivery.js";
 import type { MeshTaskArtifact, MeshTaskRecord, MeshTaskStoreLike } from "./mesh-task-store.js";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-const EXECUTION_ERROR_CODES = new Set([
-  "transport_failure",
-  "workspace_worker_unavailable",
-  "workspace_write_denied",
-  "worker_response_uncorrelated",
-  "worker_execution_failed",
-  "delivery_uncertain",
-  "result_no_output",
-  "result_uncorrelated",
-  "result_parsing_failure",
-  "result_timeout",
-  "result_too_large",
-  "fresh_session_unsupported",
-  "fresh_session_workspace_unauthorized",
-  "fresh_session_create_failed"
-]);
-
 export interface MeshTaskExecutionResult {
-  text: string;
+  status?: TaskOutcome["status"];
+  error?: TaskOutcome["error"];
+  pendingResult?: boolean;
+  sessionId?: string;
+  text?: string;
+  delivery?: SessionDelivery;
   artifacts?: readonly MeshTaskArtifact[];
 }
 
-export interface MeshTaskExecutionHooks { bindSession(sessionId: string): Promise<void> }
+export interface MeshTaskExecutionHooks {
+  bindSession(sessionId: string): Promise<void>;
+  recordDelivery(delivery: SessionDelivery): Promise<void>;
+}
 
 export type MeshTaskExecutor = (task: MeshTaskRecord, hooks: MeshTaskExecutionHooks) => Promise<MeshTaskExecutionResult>;
 
 export class MeshTaskCoordinator {
   private readonly store: MeshTaskStoreLike;
   private readonly execute: MeshTaskExecutor;
+  private readonly recover?: (task: MeshTaskRecord) => Promise<MeshTaskExecutionResult | undefined>;
   private readonly active = new Map<string, Promise<void>>();
   private readonly targetTails = new Map<string, Promise<void>>();
 
-  constructor(options: { store: MeshTaskStoreLike; execute: MeshTaskExecutor }) {
+  constructor(options: { store: MeshTaskStoreLike; execute: MeshTaskExecutor; recover?: (task: MeshTaskRecord) => Promise<MeshTaskExecutionResult | undefined> }) {
     this.store = options.store;
     this.execute = options.execute;
+    this.recover = options.recover;
   }
 
   async submit(input: Parameters<MeshTaskStoreLike["create"]>[0]): Promise<{ task: MeshTaskRecord; duplicate: boolean }> {
     const created = await this.store.create(input);
-    if (!TERMINAL.has(created.task.status)) this.schedule(created.task);
+    if (!TERMINAL.has(created.task.status) && created.task.status === "submitted") this.schedule(created.task);
     return created;
   }
 
@@ -61,7 +57,7 @@ export class MeshTaskCoordinator {
   async getOwned(taskId: string, principalId: string): Promise<MeshTaskRecord> {
     const task = await this.store.get(taskId);
     if (task === undefined || task.principal_id !== principalId) {
-      throw new Error("Task is not owned by the authenticated MCP principal.");
+      throw new MeshReadError("denied", "Task is not owned by the authenticated MCP principal.");
     }
     return task;
   }
@@ -118,56 +114,51 @@ export class MeshTaskCoordinator {
     }).catch(() => undefined);
   }
 
+  private finish(task: MeshTaskRecord, outcome: TaskOutcome) {
+    return this.store.update({ ...task, status: outcome.status, delivery: outcome.delivery,
+      result: outcome.status === "completed" ? { text: outcome.text ?? "", artifacts: outcome.artifacts ?? [] } : undefined,
+      error: outcome.error === undefined ? undefined : publicTaskError(outcome.error.code, outcome.delivery),
+      ...(task.session_mode === "fresh" && outcome.sessionId !== undefined ? { session_id: outcome.sessionId,
+        ...(task.session_provenance === undefined ? {} : { session_provenance: { ...task.session_provenance, session_id: outcome.sessionId } }) } : {}) });
+  }
+
+  private outcome(task: MeshTaskRecord, execution: MeshTaskExecutionResult = {}, interrupted = false): TaskOutcome {
+    if (execution.status !== undefined) return execution as TaskOutcome;
+    return taskOutcome({ delivery: execution.delivery ?? task.delivery, reply: execution.text, artifacts: execution.artifacts,
+      native_id: execution.sessionId, error_code: execution.error?.code, result_error: execution.error?.message,
+      timestamp: task.updated_at, interrupted });
+  }
+
   private async run(taskId: string): Promise<void> {
     let task = await this.store.get(taskId);
     if (task === undefined || TERMINAL.has(task.status)) return;
-    if (task.status === "working" && task.session_mode === "fresh") {
-      // still working after a restart: the session and prompt may already exist, don't risk doing either twice
-      await this.store.update({
-        ...task,
-        status: "failed",
-        error: {
-          code: "delivery_uncertain",
-          message: "Fresh session task was interrupted; session creation or delivery may have happened and is not retried."
-        }
-      });
+    if (task.status === "working") {
+      let recovered: MeshTaskExecutionResult | undefined;
+      try { recovered = await this.recover?.(task); } catch { /* No send on a failed read-only reconciliation. */ }
+      await this.finish(task, this.outcome(task, recovered, true));
       return;
     }
     task = await this.store.update({ ...task, status: "working" });
     try {
-      const execution = await this.execute(task, { bindSession: async (sessionId) => {
+      const execution = await this.execute(task, { recordDelivery: async (delivery) => {
+        const latest = await this.store.get(taskId);
+        if (latest !== undefined && !TERMINAL.has(latest.status)) await this.store.update({ ...latest, delivery });
+      }, bindSession: async (sessionId) => {
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(sessionId)) throw new Error("Invalid native session ID.");
         const latest = await this.store.get(taskId);
         if (latest === undefined || TERMINAL.has(latest.status) || latest.session_mode !== "fresh") return;
         await this.store.update({ ...latest, session_id: sessionId,
           ...(latest.session_provenance === undefined ? {} : { session_provenance: { ...latest.session_provenance, session_id: sessionId } }) });
       } });
-      const latest = await this.store.get(taskId);
-      if (latest === undefined || latest.status === "cancelled") return;
-      await this.store.update({
-        ...latest,
-        status: "completed",
-        result: { text: execution.text, artifacts: execution.artifacts ?? [] }
-      });
+      let latest = await this.store.get(taskId);
+      if (latest === undefined || TERMINAL.has(latest.status)) return;
+      await this.finish(latest, this.outcome(latest, execution));
     } catch (error) {
       const latest = await this.store.get(taskId);
-      if (latest === undefined || latest.status === "cancelled") return;
-      await this.store.update({
-        ...latest,
-        status: "failed",
-        error: {
-          code: executionErrorCode(error),
-          message: error instanceof Error ? error.message : String(error)
-        }
-      });
+      if (latest === undefined || TERMINAL.has(latest.status)) return;
+      const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "agent_execution_failed";
+      await this.finish(latest, taskOutcome({ delivery: latest.delivery, error_code: code,
+        result_error: error instanceof Error ? error.message : String(error), timestamp: latest.updated_at }));
     }
   }
-}
-
-function executionErrorCode(error: unknown): string {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    if (typeof code === "string" && EXECUTION_ERROR_CODES.has(code)) return code;
-  }
-  return "agent_execution_failed";
 }

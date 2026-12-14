@@ -45,6 +45,7 @@ const agentTmuxBundleFiles = [
   "bin/session-catalog.mjs",
   "bin/session-links.mjs",
   "bin/session-link-sources.py",
+  "bin/agent-session-status.mjs",
   "bin/session-metadata.mjs",
   "bin/session-controller.py",
   "bin/mesh-schedules.py",
