@@ -85,12 +85,15 @@ export class ShellTmuxSender implements TmuxSessionSender {
           : { ok: true, reply };
       }
       const error = (result.stderr || `exit ${result.code}`).trim();
+      if (result.code === 82 || result.code === 66 && /current correlation already exists before send; prompt was not pasted/.test(error)) return { ok: false, error: "Correlation rejected before paste.",
+        delivery: sessionDelivery("refused", "correlation_conflict", false, false) };
       if (result.code === 6 && /prompt was not pasted|COMPOSER_OCCUPIED/i.test(error)) {
         return { ok: false, error: "Session is busy.", delivery: sessionDelivery("refused", "session_busy", false, true) };
       }
       if (result.code === 4 && result.stdout.trim().startsWith("{")) {
         try {
           const receipt = JSON.parse(result.stdout);
+          if (receipt.schema !== "agent-mesh.transport-receipt.v1") return { ok: false, delivery: sessionDelivery("unknown", "legacy_transport_receipt", "unknown") };
           if (receipt.status === "queued") return { ok: true, delivery: sessionDelivery("queued", "communications_held", false) };
           if (["expired", "refused"].includes(receipt.status)) return { ok: false, delivery: sessionDelivery("refused", "transport_refused", false) };
           return { ok: false, delivery: sessionDelivery("unknown", "cached_acceptance", "unknown") };

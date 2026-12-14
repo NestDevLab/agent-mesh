@@ -244,7 +244,7 @@ test("private provider diagnostics contain bounded command metadata without raw 
  const provider=new ShellAgentSessionProvider({agentId:"agent.codex",agentType:"codex",agentSessionPath:"/bridge/session",agentSendPath:"/bridge/send",workspaceRoots:{"workspace.repo":["/srv/repo"]},freshSessionCwds:{"workspace.repo":"/srv/repo"},freshTaskSessions:true,isolatedAccessMode:"read-only",onDiagnostic:event=>diagnostics.push(event),run:async(_command,args)=>args[2]==="new"?{code:0,stdout:args[4],stderr:""}:args[2]==="kill"?{code:0,stdout:"",stderr:""}:{code:4,stdout:"fixture stdout must not persist",stderr:"fixture detail must not persist [stage=inventory.exe,code=ENOENT]"}});
  const output=await provider.send({sessionId,workspaceId:"workspace.repo",sessionMode:"fresh",message:"fixture",messageId:"m",contextId:"c",correlationId:"t",idempotencyKey:"k"});
  assert.equal(output.error_code,"fresh_session_create_failed");
- assert.deepEqual(diagnostics,[{stage:"target-session",exitCode:4,errorClass:"ProcessError",proofStage:"inventory.exe",proofCode:"ENOENT"}]);
+ assert.deepEqual(diagnostics,[{stage:"target-session",exitCode:4,errorClass:"ProcessError",diagnostic:{exit_code:4,error_class:"ProcessError",errno:"UNKNOWN"},proofStage:"inventory.exe",proofCode:"ENOENT"}]);
  assert.doesNotMatch(JSON.stringify(diagnostics),/fixture stdout|fixture detail/);
 });
 

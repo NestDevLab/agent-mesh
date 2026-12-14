@@ -563,14 +563,15 @@ test("cloud sessions are reachable only when listed and only as delivery", async
     cloudSessions: { "workspace.allowed": ["session_abc123"] },
     run: async (command, args) => {
       calls.push({ command, args: [...args] });
-      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued", agent: "claude", sessionId: "session_abc123", correlationId: "task-cloud" }), stderr: "" };
+      if (command === "ionice") return { code: 0, stdout: '{"candidates":[]}', stderr: "" };
+      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent: "claude", sessionId: "session_abc123", correlationId: "task-cloud" }), stderr: "" };
       return { code: 3, stdout: "", stderr: "not found" };
     }
   });
   const scope = { workspaceId: "workspace.allowed", sessionId: "cse_abc123" };
   assert.equal((await instance.get(scope)).session_id, "cse_abc123");
   assert.equal((await instance.status(scope)).state, "unknown");
-  assert.equal(calls.length, 0);
+  assert.equal(calls.filter(call => call.command === "ionice").length, 1);
   const sent = await instance.send({ ...scope, message: "hello", messageId: "m", contextId: "c", correlationId: "task-cloud", idempotencyKey: "i" });
   assert.equal(sent.ok, true);
   assert.equal(sent.delivery.state, "queued");
@@ -651,7 +652,7 @@ for (const urgent of [true, false]) test(urgent ? "an urgent held delivery stays
   const { instance } = provider({
     agentNativeCallPath: "/bridge/agent-native-call.mjs",
     run: async (command, args) => {
-      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ status: "queued", held: true, agent: "codex", sessionId: "session-new", correlationId: "t" }), stderr: "" };
+      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", held: true, agent: "codex", sessionId: "session-new", correlationId: "t" }), stderr: "" };
       if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ agent_type: "codex", sessions: [sessions[0]] }), stderr: "" };
       return { code: 0, stdout: JSON.stringify({ agent: "codex", sessionId: "session-new", writers: [{ pid: 42, kind: "codex" }] }), stderr: "" };
     }

@@ -79,3 +79,27 @@ test('fallback reads the newest transcript before older alphabetical entries exh
   assert.equal(observed.opened[0], id);
   assert.deepEqual(observed.result.candidates, [id]);
 });
+
+test('resolver skips malformed metadata/graph shapes and caps metadata, graph and candidates', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mesh-alias-shapes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const metadata=join(root,'metadata'), graph=join(root,'graph');mkdirSync(metadata);mkdirSync(graph);
+  writeFileSync(join(metadata,'bad.json'),'[]');writeFileSync(join(graph,'graph.json'),JSON.stringify({nodes:[null,[],{agent:'claude',sessionLink:[]},'invalid']}));
+  writeFileSync(join(metadata,'good.json'),JSON.stringify({sessionId:id,bridgeSessionId:'session_example'}));
+  const run=()=>JSON.parse(execFileSync('python3',['-B',script,'--resolve','claude','session_example'],{encoding:'utf8',env:{...process.env,HOME:root,CLAUDE_SESSION_ROOT:join(root,'projects'),CLAUDE_SESSION_METADATA_ROOT:metadata,CLAUDE_DESKTOP_SESSION_ROOT:join(root,'desktop'),MESH_GRAPH_STATE:graph}}));
+  assert.deepEqual(run().candidates,[id]);
+  for(let n=0;n<33;n++)writeFileSync(join(metadata,`${n}.json`),JSON.stringify({sessionId:`${String(n).padStart(8,'0')}-1111-4111-8111-111111111111`,bridgeSessionId:'session_example'}));
+  assert.equal(run().error_code,'session_selector_unknown');
+});
+test('complete local check finds an older collision beyond bounded windows', t => {
+  const root=mkdtempSync(join(tmpdir(),'mesh-complete-alias-'));t.after(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(join(root,'projects','example'),{recursive:true});
+  const path=join(root,'projects','example',`${id}.jsonl`);
+  writeFileSync(path,' '.repeat(64*1024)+'\n'+JSON.stringify({type:'bridge-session',sessionId:id,bridgeSessionId:'session_example'})+'\n'+' '.repeat(64*1024));
+  const result=JSON.parse(execFileSync('python3',['-B',script,'--resolve-complete','claude','session_example'],{encoding:'utf8',env:{...process.env,HOME:root,CLAUDE_SESSION_ROOT:join(root,'projects'),CLAUDE_SESSION_METADATA_ROOT:join(root,'metadata'),CLAUDE_DESKTOP_SESSION_ROOT:join(root,'desktop'),MESH_GRAPH_STATE:join(root,'graph')}}));assert.deepEqual(result.candidates,[id]);
+});
+
+test('oversized graph and metadata produce safe retryable unknown', t => {
+  const root=mkdtempSync(join(tmpdir(),'mesh-resolver-caps-'));t.after(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(join(root,'graph'));mkdirSync(join(root,'metadata'));
+  const code=`import runpy,pathlib,json,sys\nm=runpy.run_path(sys.argv[1])\nroot=pathlib.Path(sys.argv[2])\nwith (root/'graph/graph.json').open('wb') as stream: stream.truncate(32*1024*1024+1)\nfirst=m['resolve_selector']('claude','session_example')\n(root/'graph/graph.json').write_text('{}')\nwith (root/'metadata/oversized.json').open('wb') as stream: stream.truncate(256*1024+1)\nsecond=m['resolve_selector']('claude','session_example')\nprint(json.dumps([first,second]))`;
+  const values=JSON.parse(execFileSync('python3',['-B','-c',code,script,root],{encoding:'utf8',env:{...process.env,HOME:root,CLAUDE_SESSION_ROOT:join(root,'projects'),CLAUDE_SESSION_METADATA_ROOT:join(root,'metadata'),CLAUDE_DESKTOP_SESSION_ROOT:join(root,'desktop'),MESH_GRAPH_STATE:join(root,'graph')}}));for(const value of values)assert.deepEqual(value,{error_code:'session_selector_unknown',retryable:true});
+});

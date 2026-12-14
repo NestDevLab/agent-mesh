@@ -78,7 +78,7 @@ test("ownership refusal is never retried and no native message is sent", async (
 
 for (const receipt of [{ status: "queued", held: true }, { status: "queued" }, { status: "unknown", delivery: { attempted: true } }]) {
   test(`native ${JSON.stringify(receipt)} preserves delivery independently of result`, async () => {
-    const h = shell({ run: async command => command === process.execPath ? { code: receipt.status === "unknown" ? 70 : 0, stdout: JSON.stringify({ ...receipt, agent: "codex", sessionId: id, correlationId: input.correlationId }), stderr: "" } : undefined });
+    const h = shell({ run: async command => command === process.execPath ? { code: receipt.status === "unknown" ? 70 : 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", ...receipt, agent: "codex", sessionId: id, correlationId: input.correlationId }), stderr: "" } : undefined });
     const result = await h.provider.send({ ...input, urgent: true });
     assert.equal(result.delivery.state, receipt.status);
     assert.equal(result.reply, undefined);
@@ -156,7 +156,7 @@ test("a second inspection crash records only exit and error class and never send
 });
 
 test("mismatched native receipt never proves acceptance or a result", async () => {
-  const h = shell({ run: async command => command === process.execPath ? { code: 0, stdout: JSON.stringify({ status: "queued", agent: "codex", sessionId: id, correlationId: "different" }), stderr: "" } : undefined });
+  const h = shell({ run: async command => command === process.execPath ? { code: 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent: "codex", sessionId: id, correlationId: "different" }), stderr: "" } : undefined });
   const result = await h.provider.send(input);
   assert.equal(result.delivery.state, "unknown");
   assert.equal(result.delivery.reason_code, "receipt_uncorrelated");
@@ -188,7 +188,7 @@ test("graph selectors resolve through the same provider under exact graph grants
 });
 
 test("explicit local evidence wins over the cloud list, including denied local aliases", async () => {
-  const instance = new ShellAgentSessionProvider({ agentId: "agent.example", agentType: "claude", agentSessionPath: "/bridge/agent-session.sh", agentSendPath: "/bridge/agent-send.sh", agentNativeCallPath: "/bridge/agent-native-call.mjs", workspaceRoots: { [scope.workspaceId]: ["/workspace"] }, cloudSessions: { [scope.workspaceId]: ["session_example"] }, run: async (command, args) => command === "python3" ? { code: 0, stdout: JSON.stringify({ candidates: [id], incomplete: true }), stderr: "" } : { code: 0, stdout: JSON.stringify({ agent_type: "claude", sessions: [{ session_id: args[3], cwd: "/workspace/project", updated_at: "2026-01-01T00:00:00Z" }] }), stderr: "" } });
+  const instance = new ShellAgentSessionProvider({ agentId: "agent.example", agentType: "claude", agentSessionPath: "/bridge/agent-session.sh", agentSendPath: "/bridge/agent-send.sh", agentNativeCallPath: "/bridge/agent-native-call.mjs", workspaceRoots: { [scope.workspaceId]: ["/workspace"] }, cloudSessions: { [scope.workspaceId]: ["session_example"] }, run: async (command, args) => command === "ionice" ? { code: 0, stdout: JSON.stringify({ candidates: [id] }), stderr: "" } : { code: 0, stdout: JSON.stringify({ agent_type: "claude", sessions: [{ session_id: args[3], cwd: "/workspace/project", updated_at: "2026-01-01T00:00:00Z" }] }), stderr: "" } });
   assert.equal(await instance.resolve({ ...scope, sessionId: "cse_example" }), id);
   await assert.rejects(instance.resolve({ ...scope, sessionId: "session_example", authorize: async () => false }), { code: "session_selector_unknown" });
 });
@@ -282,7 +282,7 @@ for (const state of ["queued", "accepted", "delivered", "unknown"]) test(`collec
 });
 
 
-test("an exhausted local scan permits only owner-configured cloud aliases", async t => {
+test("complete configured cloud check and bounded unconfigured lookup retain their separate contracts", async t => {
   const root = await mkdtemp(join(tmpdir(), "mesh-cloud-budget-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const projects = join(root, "projects");
@@ -290,9 +290,10 @@ test("an exhausted local scan permits only owner-configured cloud aliases", asyn
   for (let n = 0; n < 20; n++) await writeFile(join(projects, "example", `${String(n).padStart(8, "0")}-1111-4111-8111-111111111111.jsonl`), " ".repeat(128 * 1024));
   const resolver = new URL("../../tmux-bridge/bin/session-link-sources.py", import.meta.url).pathname;
   const provider = new ShellAgentSessionProvider({ agentId: "agent.example", agentType: "claude", agentSessionPath: "/bridge/agent-session.sh", agentSendPath: "/bridge/agent-send.sh", agentNativeCallPath: "/bridge/agent-native-call.mjs", workspaceRoots: { [scope.workspaceId]: ["/workspace"] }, cloudSessions: { [scope.workspaceId]: ["session_example"] }, run: async (command, args) => {
-    assert.equal(command, "python3");
-    const stdout = execFileSync("python3", ["-B", resolver, ...args.slice(1)], { encoding: "utf8", env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: projects, CLAUDE_SESSION_METADATA_ROOT: join(root, "metadata"), CLAUDE_DESKTOP_SESSION_ROOT: join(root, "desktop"), MESH_GRAPH_STATE: join(root, "graph") } });
-    assert.deepEqual(JSON.parse(stdout), { candidates: [], incomplete: true });
+    assert.ok(["python3", "ionice"].includes(command));
+    const complete = command === "ionice";
+    const stdout = execFileSync("python3", ["-B", resolver, ...(complete ? args.slice(7) : args.slice(1))], { encoding: "utf8", env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: projects, CLAUDE_SESSION_METADATA_ROOT: join(root, "metadata"), CLAUDE_DESKTOP_SESSION_ROOT: join(root, "desktop"), MESH_GRAPH_STATE: join(root, "graph") } });
+    assert.deepEqual(JSON.parse(stdout), complete ? { candidates: [] } : { candidates: [], incomplete: true });
     return { code: 0, stdout, stderr: "" };
   } });
   for (const selector of ["session_example", "cse_example", "https://claude.ai/code/session_example"]) assert.equal(await provider.resolve({ ...scope, sessionId: selector }), "session_example");

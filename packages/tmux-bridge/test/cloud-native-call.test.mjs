@@ -51,6 +51,7 @@ test('cloud delivery verifies exact provider JSON and needs no local transcript'
   const result = await f.invoke();
   assert.equal(result.code, 0, result.stderr);
   const receipt = JSON.parse(result.stdout);
+  assert.equal(receipt.schema, 'agent-mesh.transport-receipt.v1');
   assert.equal(receipt.status, 'queued');
   assert.equal(receipt.sessionId, session);
   assert.equal(receipt.transport, 'claude-cloud');

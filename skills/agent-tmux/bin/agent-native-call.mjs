@@ -146,7 +146,7 @@ activeComms = comms;
 if (comms.status !== 'send') {
   await comms.complete(false);
   activeComms = undefined;
-  console.log(JSON.stringify({ status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId, ...(comms.reason ? { reason: comms.reason } : {}) }));
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId, ...(comms.reason ? { reason: comms.reason } : {}) }));
   process.exit(0);
 }
 // Cloud follow-ups have a provider queue acknowledgement, but no local transcript.
@@ -163,7 +163,7 @@ if (values.cloud) {
   }
   await comms.complete(true);
   activeComms = undefined;
-  console.log(JSON.stringify({ status: "queued", agent, sessionId, correlationId,
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent, sessionId, correlationId,
     commsId: comms.id, transport: "claude-cloud", readBack: false, responseObserved: false }));
   process.exit(0);
 }
@@ -252,7 +252,7 @@ const goal = goalOptions ? await applyGoal(agent, sessionId, goalOptions) : unde
 
 // Queue acknowledgement is transport proof, never proof that the turn ran.
 if (values["delivery-only"]) {
-  console.log(JSON.stringify({ status: deliveryMethod === "steer" ? "steered" : "queued", agent, sessionId, correlationId,
+  console.log(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: deliveryMethod === "steer" ? "steered" : "queued", agent, sessionId, correlationId,
     ...(values["steer-or-queue"] ? { deliveryMethod, ...(steeredTurnId ? { turnId: steeredTurnId } : {}) } : {}),
     ...(gateCompletionError ? { gateCompletionError } : {}),
     ...(goal ? { goal } : {}),
@@ -596,7 +596,7 @@ function blockClaudeVisibleTurn(id, correlation, reasonOverride) {
     catch (completionError) { if (deliveryDeadline === undefined) throw completionError; }
   }
   if (deliveryDeadline !== undefined && !receiptWritten) {
-    process.stdout.write(JSON.stringify({ status: enqueueStarted ? 'unknown' : 'blocked',
+    process.stdout.write(JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: enqueueStarted ? 'unknown' : 'blocked',
       agent: valuesForReceipt?.agent, sessionId: valuesForReceipt?.session,
       correlationId: valuesForReceipt?.correlation,
       delivery: { attempted: enqueueStarted }, reason: error.message }) + '\n');

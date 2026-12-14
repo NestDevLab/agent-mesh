@@ -96,122 +96,180 @@ def collect(sessions):
 UUID = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.I)
 
 
-def resolve_selector(agent, selector):
+def resolve_selector(agent, selector, complete=False):
+    import time
     from urllib.parse import urlsplit
-    if selector.startswith('https://'):
-        url = urlsplit(selector)
-        if url.netloc != 'claude.ai' or url.query or url.fragment or not url.path.startswith('/code/'):
-            return dict(error_code='session_selector_unsupported')
-        selector = url.path[6:]
-    local = selector[6:] if selector.startswith('local_') else None
-    native = selector if UUID.fullmatch(selector) else local if local and UUID.fullmatch(local) else None
-    remote = bridge(selector)
-    if not native and not remote:
-        return dict(error_code='session_selector_unsupported')
-    if UUID.fullmatch(selector):
-        return dict(candidates=[selector.lower()])
-    home = Path.home()
-    root = Path(os.environ.get('CLAUDE_SESSION_ROOT', home / '.claude/projects'))
-    pidroot = Path(os.environ.get('CLAUDE_SESSION_METADATA_ROOT', home / '.claude/sessions'))
-    desktop = Path(os.environ.get('CLAUDE_DESKTOP_SESSION_ROOT', home / '.config/Claude/claude-code-sessions'))
-    graphroot = Path(os.environ.get('MESH_GRAPH_STATE', os.environ.get('AGENT_MESH_GRAPH_DIR', Path(os.environ.get('XDG_STATE_HOME', home / '.local/state')) / 'agent-mesh/graph')))
-    candidates = set()
-    successors = {}
-    def add(value):
-        if isinstance(value, str) and UUID.fullmatch(value):
-            candidates.add(value.lower())
-    if native:
-        add(native)
-    if agent != 'claude':
-        return dict(candidates=sorted(candidates))
-    for path in files(pidroot, '*.json'):
+    deadline = time.monotonic() + (60 if complete else 4)
+    metadata_left = 8 * 1024 * 1024
+    class Limit(Exception):
+        pass
+    def check():
+        if time.monotonic() >= deadline:
+            raise Limit()
+    def paths(root, pattern):
+        count = 0
+        for path in root.glob(pattern):
+            check()
+            count += 1
+            if count > 20000:
+                raise Limit()
+            yield path
+    def document(path, cap, metadata=False):
+        nonlocal metadata_left
+        check()
+        if not path.exists():
+            return {}
+        size = path.stat().st_size
+        if metadata:
+            metadata_left -= size
+            if metadata_left < 0:
+                raise Limit()
+        if size > cap:
+            raise Limit()
+        with path.open('rb') as stream:
+            data = stream.read(cap + 1)
+        if len(data) > cap:
+            raise Limit()
         try:
-            value = read_json(path)
+            value = json.loads(data)
+            return value if isinstance(value, dict) else {}
+        except (ValueError, UnicodeError):
+            return {}
+    def lookup():
+        nonlocal selector
+        if selector.startswith('https://'):
+            url = urlsplit(selector)
+            if url.netloc != 'claude.ai' or url.query or url.fragment or not url.path.startswith('/code/'):
+                return dict(error_code='session_selector_unsupported')
+            selector = url.path[6:]
+        local = selector[6:] if selector.startswith('local_') else None
+        native = selector if UUID.fullmatch(selector) else local if local and UUID.fullmatch(local) else None
+        remote = bridge(selector)
+        if not native and not remote:
+            return dict(error_code='session_selector_unsupported')
+        if UUID.fullmatch(selector):
+            return dict(candidates=[selector.lower()])
+        home = Path.home()
+        root = Path(os.environ.get('CLAUDE_SESSION_ROOT', home / '.claude/projects'))
+        pidroot = Path(os.environ.get('CLAUDE_SESSION_METADATA_ROOT', home / '.claude/sessions'))
+        desktop = Path(os.environ.get('CLAUDE_DESKTOP_SESSION_ROOT', home / '.config/Claude/claude-code-sessions'))
+        graphroot = Path(os.environ.get('MESH_GRAPH_STATE', os.environ.get('AGENT_MESH_GRAPH_DIR', Path(os.environ.get('XDG_STATE_HOME', home / '.local/state')) / 'agent-mesh/graph')))
+        candidates, successors = set(), {}
+        def add(value):
+            if isinstance(value, str) and UUID.fullmatch(value):
+                candidates.add(value.lower())
+                if len(candidates) > 32:
+                    raise Limit()
+        if native:
+            add(native)
+        if agent != 'claude':
+            return dict(candidates=sorted(candidates))
+        for path in paths(pidroot, '*.json'):
+            value = document(path, 256 * 1024, True)
             if remote and bridge(value.get('bridgeSessionId')) == remote:
                 add(value.get('sessionId'))
-        except (OSError, ValueError):
-            continue
-    for path in files(desktop, '*/*/local_*.json'):
-        try:
-            value = read_json(path)
-            aliases = value.get('bridgeSessionIds', []) + [value.get('remoteControlSpawn', {}).get('ccrSessionId')]
-            if path.stem == selector or remote and remote in [bridge(v) for v in aliases]:
+        for path in paths(desktop, '*/*/local_*.json'):
+            value = document(path, 256 * 1024, True)
+            aliases = value.get('bridgeSessionIds', [])
+            aliases = aliases if isinstance(aliases, list) else []
+            spawn = value.get('remoteControlSpawn')
+            spawn = spawn if isinstance(spawn, dict) else {}
+            if path.stem == selector or remote and remote in [bridge(v) for v in aliases + [spawn.get('ccrSessionId')]]:
                 add(value.get('cliSessionId'))
-        except (OSError, ValueError, TypeError):
-            continue
-    if (graphroot / 'graph.json').exists():
-        graph = read_json(graphroot / 'graph.json')
-        for node in graph.get('nodes', []):
-            successor = node.get('supersededBy', '')
-            if node.get('agent') == agent and isinstance(successor, str) and successor.startswith(agent + ':') and UUID.fullmatch(successor.split(':', 1)[1]):
-                successors.setdefault(node.get('runtimeUuid'), set()).add(successor.split(':', 1)[1])
-        for node in graph.get('nodes', []):
-            if node.get('agent') != agent:
+        graph = document(graphroot / 'graph.json', 32 * 1024 * 1024)
+        nodes = graph.get('nodes', [])
+        nodes = nodes if isinstance(nodes, list) else []
+        for node in nodes:
+            check()
+            if not isinstance(node, dict) or node.get('agent') != agent:
                 continue
-            link = node.get('sessionLink') or {}
-            if remote and link.get('link') == 'https://claude.ai/code/' + remote:
-                add(node.get('runtimeUuid'))
-    # Metadata/catalogue hits need no transcript I/O. Fallback reads at most
-    # 32 KiB at each end of a file and 1 MiB across all files per lookup.
-    if remote and not candidates:
-        remaining = 1024 * 1024
-        window = 32 * 1024
-        exhausted = False
-        def modified(path):
-            try:
-                return (path.stat().st_mtime_ns, str(path))
-            except OSError:
-                return (-1, str(path))
-        for path in sorted(files(root, '*/*.jsonl'), key=modified, reverse=True):
-            if not UUID.fullmatch(path.stem):
-                continue
-            if remaining == 0:
-                exhausted = True
-                break
-            try:
+            runtime = node.get('runtimeUuid')
+            successor = node.get('supersededBy')
+            if isinstance(runtime, str) and isinstance(successor, str) and successor.startswith(agent + ':') and UUID.fullmatch(successor.split(':', 1)[1]):
+                successors.setdefault(runtime, set()).add(successor.split(':', 1)[1])
+            link = node.get('sessionLink')
+            if remote and isinstance(link, dict) and link.get('link') == 'https://claude.ai/code/' + remote:
+                add(runtime)
+        incomplete = False
+        if remote and not candidates:
+            remaining = 1024 * 1024
+            transcripts = []
+            for path in paths(root, '*/*.jsonl'):
+                if UUID.fullmatch(path.stem):
+                    transcripts.append((path.stat().st_mtime_ns, str(path), path))
+            for _, _, path in sorted(transcripts, reverse=True):
+                check()
+                if not complete and remaining == 0:
+                    incomplete = True
+                    break
                 with path.open('rb') as stream:
-                    size = path.stat().st_size
-                    head = stream.read(min(window, remaining))
-                    remaining -= len(head)
-                    offset = max(len(head), size - window)
-                    stream.seek(offset)
-                    tail = stream.read(min(window, remaining))
-                    remaining -= len(tail)
-                # Ignore truncated JSON records at either window boundary.
-                if len(head) < size and not head.endswith(b'\n'):
-                    head = head.rsplit(b'\n', 1)[0] if b'\n' in head else b''
-                if offset > len(head):
-                    tail = tail.split(b'\n', 1)[1] if b'\n' in tail else b''
-                for line in (head + b'\n' + tail).splitlines():
-                    if b'bridgeSessionId' not in line:
-                        continue
-                    try:
-                        value = json.loads(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if value.get('type') == 'bridge-session' and bridge(value.get('bridgeSessionId')) == remote:
-                        if value.get('sessionId') == path.stem:
+                    if complete:
+                        def lines():
+                            while True:
+                                check()
+                                line = stream.readline(1024 * 1024 + 1)
+                                if not line:
+                                    break
+                                if len(line) > 1024 * 1024:
+                                    # Scan oversized non-bridge records without retaining them.
+                                    while True:
+                                        check()
+                                        if b'bridgeSessionId' in line:
+                                            raise Limit()
+                                        if line.endswith(b'\n'):
+                                            break
+                                        overlap = line[-32:]
+                                        chunk = stream.readline(1024 * 1024)
+                                        if not chunk:
+                                            break
+                                        line = overlap + chunk
+                                    continue
+                                yield line
+                        records = lines()
+                    else:
+                        size = path.stat().st_size
+                        head = stream.read(min(32 * 1024, remaining))
+                        remaining -= len(head)
+                        offset = max(len(head), size - 32 * 1024)
+                        stream.seek(offset)
+                        tail = stream.read(min(32 * 1024, remaining))
+                        remaining -= len(tail)
+                        if len(head) < size and not head.endswith(b'\n'):
+                            head = head.rsplit(b'\n', 1)[0] if b'\n' in head else b''
+                        if offset > len(head):
+                            tail = tail.split(b'\n', 1)[1] if b'\n' in tail else b''
+                        records = (head + b'\n' + tail).splitlines()
+                    for line in records:
+                        check()
+                        if b'bridgeSessionId' not in line:
+                            continue
+                        try:
+                            value = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(value, dict) and value.get('type') == 'bridge-session' and bridge(value.get('bridgeSessionId')) == remote and value.get('sessionId') == path.stem:
                             add(path.stem)
-            except OSError:
-                continue
-        if exhausted and not candidates:
-            return dict(candidates=[], incomplete=True)
-    if remote:
-        resolved = set()
-        for candidate in candidates:
-            seen = set()
-            while candidate in successors:
-                if candidate in seen or len(successors[candidate]) != 1:
-                    return dict(error_code='session_selector_unknown')
-                seen.add(candidate)
-                candidate = next(iter(successors[candidate]))
-            resolved.add(candidate)
-        candidates = resolved
-    return dict(candidates=sorted(candidates))
+        if remote:
+            resolved = set()
+            for candidate in candidates:
+                seen = set()
+                while candidate in successors:
+                    check()
+                    if candidate in seen or len(successors[candidate]) != 1:
+                        raise Limit()
+                    seen.add(candidate)
+                    candidate = next(iter(successors[candidate]))
+                resolved.add(candidate)
+            candidates = resolved
+        return dict(candidates=sorted(candidates), **({"incomplete": True} if incomplete else {}))
+    try:
+        return lookup()
+    except (Limit, OSError, ValueError, TypeError):
+        return dict(error_code='session_selector_unknown', retryable=True)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 4 and sys.argv[1] == '--resolve':
-        print(json.dumps(resolve_selector(sys.argv[2], sys.argv[3])))
+    if len(sys.argv) == 4 and sys.argv[1] in ('--resolve', '--resolve-complete'):
+        print(json.dumps(resolve_selector(sys.argv[2], sys.argv[3], sys.argv[1] == '--resolve-complete')))
     else:
         print(json.dumps(collect(json.load(sys.stdin))))

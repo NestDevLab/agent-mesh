@@ -301,6 +301,7 @@ console.error('synthetic resume diagnostic');
     assert.equal(args.includes("--resume"), resume);
     assert.equal(args.filter(arg => arg === "queue").length, 1);
     assert.equal(args[args.indexOf("--message") + 1], "Continue");
+    assert.equal(ack.schema, "agent-mesh.transport-receipt.v1");
     assert.equal(ack.status, "queued");
     assert.equal(ack.resumeRequested, resume ? true : undefined);
     assert.equal(ack.resumeVerified, resume ? false : undefined);

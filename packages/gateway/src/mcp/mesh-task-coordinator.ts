@@ -1,4 +1,4 @@
-import { sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
+import { sessionDelivery, deliveryAdvances, type SessionDelivery } from "../schema/session-delivery.js";
 import type { MeshTaskArtifact, MeshTaskRecord, MeshTaskStoreLike } from "./mesh-task-store.js";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -20,6 +20,7 @@ const EXECUTION_ERROR_CODES = new Set([
 ]);
 
 export interface MeshTaskExecutionResult {
+  sessionId?: string;
   text?: string;
   delivery?: SessionDelivery;
   artifacts?: readonly MeshTaskArtifact[];
@@ -35,12 +36,14 @@ export type MeshTaskExecutor = (task: MeshTaskRecord, hooks: MeshTaskExecutionHo
 export class MeshTaskCoordinator {
   private readonly store: MeshTaskStoreLike;
   private readonly execute: MeshTaskExecutor;
+  private readonly recover?: (task: MeshTaskRecord) => Promise<MeshTaskExecutionResult | undefined>;
   private readonly active = new Map<string, Promise<void>>();
   private readonly targetTails = new Map<string, Promise<void>>();
 
-  constructor(options: { store: MeshTaskStoreLike; execute: MeshTaskExecutor }) {
+  constructor(options: { store: MeshTaskStoreLike; execute: MeshTaskExecutor; recover?: (task: MeshTaskRecord) => Promise<MeshTaskExecutionResult | undefined> }) {
     this.store = options.store;
     this.execute = options.execute;
+    this.recover = options.recover;
   }
 
   async submit(input: Parameters<MeshTaskStoreLike["create"]>[0]): Promise<{ task: MeshTaskRecord; duplicate: boolean }> {
@@ -144,7 +147,20 @@ export class MeshTaskCoordinator {
     let task = await this.store.get(taskId);
     if (task === undefined || TERMINAL.has(task.status)) return;
     if (task.status === "working") {
-      await this.store.update(this.receiptOutcome(task, true));
+      let recovered: MeshTaskExecutionResult | undefined;
+      try { recovered = await this.recover?.(task); } catch { /* No send on a failed read-only reconciliation. */ }
+      if (typeof recovered?.text === "string" && recovered.delivery?.state !== "refused" && recovered.text.trim() && recovered.text.length <= 131_072) {
+        await this.store.update({ ...task, status: "completed",
+          ...(task.session_mode === "fresh" && recovered.sessionId !== undefined && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(recovered.sessionId)
+            ? { session_id: recovered.sessionId, ...(task.session_provenance === undefined ? {} : { session_provenance: { ...task.session_provenance, session_id: recovered.sessionId } }) } : {}),
+          delivery: sessionDelivery("read", "durable_correlated_result", true, false, "correlated_processing"),
+          result: { text: recovered.text, artifacts: recovered.artifacts ?? [] } });
+        return;
+      }
+      const recoveredDelivery = recovered?.delivery;
+      const reconciled = recoveredDelivery !== undefined && (task.delivery === undefined || deliveryAdvances(task.delivery.state, recoveredDelivery.state))
+        ? { ...task, delivery: recoveredDelivery } : task;
+      await this.store.update(this.receiptOutcome(reconciled, true));
       return;
     }
     task = await this.store.update({ ...task, status: "working" });

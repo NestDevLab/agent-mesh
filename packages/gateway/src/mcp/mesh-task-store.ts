@@ -209,6 +209,13 @@ export class MeshTaskStore implements MeshTaskStoreLike {
     });
   }
 
+  async getInitial(taskId: string): Promise<MeshTaskRecord | undefined> {
+    return this.exclusive(async () => {
+      const replay = await replayStoreEvents<MeshTaskRecord & Record<string, unknown>>(this.filePath, { quarantineCorruptFinalLine: true });
+      return replay.records.find(event => event.data.task_id === taskId)?.data;
+    });
+  }
+
   async get(taskId: string): Promise<MeshTaskRecord | undefined> {
     return this.exclusive(async () => (await this.listUnlocked()).find((task) => task.task_id === taskId));
   }

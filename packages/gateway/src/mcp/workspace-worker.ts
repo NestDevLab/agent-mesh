@@ -1,3 +1,4 @@
+import { isSessionDelivery, sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { isAbsolute, resolve } from "node:path";
 import { request } from "node:http";
 import type { MeshTaskRecord } from "./mesh-task-store.js";
@@ -58,23 +59,53 @@ export class WorkspaceWorkerRouter {
     return input.sessionMode === "fresh" ? route?.id : undefined;
   }
 
-  async execute(task: MeshTaskRecord, hooks: MeshTaskExecutionHooks) {
+  async execute(task: MeshTaskRecord, hooks: Pick<MeshTaskExecutionHooks, "bindSession"> & Partial<Pick<MeshTaskExecutionHooks, "recordDelivery">>) {
     const route = this.routes.find((r) => r.id === task.worker_id && r.principalId === task.principal_id &&
       r.agentId === task.target_agent_id && r.workspaceId === task.workspace_id && r.accessMode === task.access_mode);
     if (route === undefined) throw new WorkspaceWorkerError("workspace_write_denied", "workspace_write_denied: worker grant unavailable.");
-    const reply = await workerRequest(route.socketPath, { task });
-    if (reply.taskId !== task.task_id || reply.accessMode !== task.access_mode || reply.workerId !== route.id) throw new WorkspaceWorkerError("worker_response_uncorrelated", "Uncorrelated workspace worker response.");
+    let reply: Record<string, unknown>;
+    try { reply = await workerRequest(route.socketPath, { task }); }
+    catch (error) {
+      await hooks.recordDelivery?.(sessionDelivery("unknown", "worker_interrupted", "unknown"));
+      throw error;
+    }
+    let result: ReturnType<WorkspaceWorkerRouter["receipt"]>;
+    try { result = this.receipt(task, route, reply); }
+    catch (error) {
+      await hooks.recordDelivery?.(sessionDelivery("unknown", "worker_response_uncorrelated", "unknown"));
+      throw error;
+    }
+    await hooks.recordDelivery?.(result.delivery);
     if (typeof reply.sessionId === "string") await hooks.bindSession(reply.sessionId);
     if (typeof reply.error === "string") throw new WorkspaceWorkerError(reply.error.split(":")[0]!, reply.error);
-    if (typeof reply.text !== "string") throw new Error("Invalid workspace worker result.");
-    return { text: reply.text };
+    return result;
   }
+
+  private receipt(task: MeshTaskRecord, route: WorkspaceWorkerRoute, reply: Record<string, unknown>): { text?: string; delivery: SessionDelivery; sessionId?: string } {
+    if (reply.taskId !== task.task_id || reply.accessMode !== task.access_mode || reply.workerId !== route.id) throw new WorkspaceWorkerError("worker_response_uncorrelated", "Uncorrelated workspace worker response.");
+    const text = typeof reply.text === "string" && reply.text.trim() ? reply.text : undefined;
+    const delivery = isSessionDelivery(reply.delivery) ? reply.delivery : text !== undefined
+      ? sessionDelivery("read", "worker_correlated_result", true, false, "correlated_processing")
+      : sessionDelivery("unknown", "legacy_worker_no_evidence", "unknown");
+    return { ...(text === undefined ? {} : { text }), delivery,
+      ...(typeof reply.sessionId === "string" && /^[0-9a-f-]{36}$/.test(reply.sessionId) ? { sessionId: reply.sessionId } : {}) };
+  }
+
+  async recover(task: MeshTaskRecord): Promise<{ text?: string; delivery: SessionDelivery; sessionId?: string } | undefined> {
+    const route = this.routes.find(r => r.id === task.worker_id && r.principalId === task.principal_id && r.agentId === task.target_agent_id && r.workspaceId === task.workspace_id && r.accessMode === task.access_mode);
+    if (route === undefined) return undefined;
+    try {
+      const reply = await workerRequest(route.socketPath, { task }, "/recover");
+      return this.receipt(task, route, reply);
+    } catch { return undefined; }
+  }
+
 }
 
-function workerRequest(socketPath: string, body: unknown): Promise<Record<string, unknown>> {
+function workerRequest(socketPath: string, body: unknown, path = "/execute"): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let connected = false;
-    const req = request({ socketPath, path: "/execute", method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+    const req = request({ socketPath, path, method: "POST", headers: { "content-type": "application/json" } }, (res) => {
       const chunks: Buffer[] = []; let size = 0;
       res.on("data", (chunk: Buffer) => { size += chunk.length; if (size > 1_048_576) req.destroy(new Error("Worker response too large.")); else chunks.push(chunk); });
       res.on("end", () => { try {
@@ -86,7 +117,7 @@ function workerRequest(socketPath: string, body: unknown): Promise<Record<string
     req.on("socket", (socket) => socket.once("connect", () => { connected = true; }));
     req.on("error", () => reject(new WorkspaceWorkerError(connected ? "delivery_uncertain" : "workspace_worker_unavailable",
       connected ? "delivery_uncertain: worker connection interrupted; do not resubmit with a new key." : "workspace_worker_unavailable: isolated worker did not respond; no fallback.")));
-    req.setTimeout(300_000, () => req.destroy(new Error("Worker timeout; delivery may be uncertain.")));
+    req.setTimeout(path === "/recover" ? 5_000 : 300_000, () => req.destroy(new Error("Worker timeout; delivery may be uncertain.")));
     req.end(JSON.stringify(body));
   });
 }

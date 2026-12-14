@@ -138,8 +138,9 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     // 3. Idempotency dedup.
     const prior = (
       await this.store.listByIdempotencyKey(envelope.idempotency_key)
-    ).find((candidate) => candidate.status !== "failed" && candidate.status !== "waiting_capacity");
+    ).reverse().find((candidate) => candidate.status !== "failed" && candidate.status !== "waiting_capacity");
     if (prior !== undefined) {
+      await this.finishQueued(delivery, envelope, route.capacity, prior.delivery?.state ?? prior.status, "deduplicated_receipt");
       return {
         status: prior.delivery?.state ?? prior.status,
         external_id: prior.id,
@@ -189,6 +190,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
     // closes the check-then-send window for in-flight concurrency.
     const claimed = await this.store.claim(envelope.idempotency_key);
     if (!claimed) {
+      await this.finishQueued(delivery, envelope, route.capacity, "unknown", "concurrent_dispatch_in_flight");
       return {
         status: "unknown",
         details: {
@@ -215,7 +217,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
         idempotency_key: envelope.idempotency_key
       });
     } catch (error) {
-      // Release the claim so a retry of this failed send is allowed.
+      // Retain the claim: an uncertain attempt cannot be resent.
       const reason = "transport_uncertain";
       const record = await this.record(
         delivery,
@@ -226,6 +228,7 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
         reason,
         sessionDelivery("unknown", reason, "unknown")
       );
+      await this.finishQueued(delivery, envelope, route.capacity, "unknown", reason);
       return {
         status: "unknown",
         external_id: record.id,
@@ -302,8 +305,8 @@ export class TmuxTransportAdapter implements MeshTransportAdapter {
   private async finishQueued(delivery: DeliveryRecord, envelope: AgentMessageEnvelopeV1, route: CapacityRoutePolicy | undefined, status: TmuxDispatchRecord["status"], reason: string): Promise<void> {
     if (!route) return;
     const previous = (await this.capacityQueue.latest()).find(item => item.idempotency_key === envelope.idempotency_key);
-    if (!previous) return;
-    await this.capacityQueue.append({ ...previous, status: status === "failed" || status === "refused" ? "failed" : "dispatched", retry_at: this.nowMs(), attempts: previous.attempts + 1, delivery, envelope, route, reason, updated_at: new Date(this.nowMs()).toISOString() });
+    if (!previous || previous.status !== "waiting_capacity") return;
+    await this.capacityQueue.append({ ...previous, status: status === "failed" || status === "refused" || status === "unknown" ? "failed" : "dispatched", retry_at: this.nowMs(), attempts: previous.attempts + 1, delivery, envelope, route, reason, updated_at: new Date(this.nowMs()).toISOString() });
   }
 
   private nowMs(): number { return this.clock?.now().getTime() ?? Date.now(); }

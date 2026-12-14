@@ -10,11 +10,15 @@ import { catalogMatches } from "../../../tmux-bridge/bin/session-catalog.mjs";
 import { ShellTmuxSender, type ShellRun } from "./shell-tmux-sender.js";
 import type { TmuxSendResult } from "./tmux-transport-adapter.js";
 
+const COMPLETE_LOCAL_CHECKS = new WeakMap<ShellRun, Map<string, Promise<{ candidates: string[] }>>>();
+
 export class SessionSelectorError extends Error {
   readonly code: "session_selector_unknown" | "session_selector_ambiguous" | "session_selector_unsupported";
-  constructor(code: SessionSelectorError["code"]) {
+  readonly retryable: boolean;
+  constructor(code: SessionSelectorError["code"], retryable = false) {
     super(code);
     this.code = code;
+    this.retryable = retryable;
   }
 }
 
@@ -292,6 +296,7 @@ export interface ProviderDiagnostic {
 }
 
 export interface ShellAgentSessionProviderOptions {
+  resolutionTimeoutMs?: number;
   agentId: string;
   agentType: "codex" | "claude";
   agentSessionPath: string;
@@ -359,6 +364,8 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private readonly run: ShellRun;
   private readonly onDiagnostic?: (event: ProviderDiagnostic) => void;
   private readonly sender: ShellTmuxSender;
+  private readonly completeLookups: Map<string, Promise<{ candidates: string[] }>>;
+  private readonly resolutionTimeoutMs?: number;
   private readonly sendQueues = new Map<string, Promise<void>>();
   // Process-local capabilities; never reconstruct ownership from a guessed thread ID.
   private readonly ownedCodexTargets = new Map<string, {
@@ -418,10 +425,13 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     this.now = options.now ?? Date.now;
     this.maxQueuedSearches = options.maxQueuedSearches ?? 2;
     this.meshSocket = options.meshSocket;
+    this.resolutionTimeoutMs = options.resolutionTimeoutMs;
     this.agentNativeCallPath = options.agentNativeCallPath;
     this.agentManagedInboxRoot = options.agentManagedInboxRoot;
     this.timeoutSeconds = options.timeoutSeconds ?? 120;
     this.run = options.run ?? defaultRun;
+    this.completeLookups = COMPLETE_LOCAL_CHECKS.get(this.run) ?? new Map();
+    COMPLETE_LOCAL_CHECKS.set(this.run, this.completeLookups);
     this.onDiagnostic = options.onDiagnostic;
     this.sender = new ShellTmuxSender({
       agentSendPath: options.agentSendPath,
@@ -435,29 +445,54 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   async resolve(input: SessionResolutionInput): Promise<string> {
     this.roots(input.workspaceId);
     if (SESSION_UUID.test(input.sessionId.toLowerCase())) return input.sessionId.toLowerCase();
-    const response = await this.run("python3", [join(dirname(this.agentSessionPath), "session-link-sources.py"),
-      "--resolve", this.provider, input.sessionId], { env: { ...processEnv }, timeoutMs: 45_000 });
-    if (response.code !== 0) throw new SessionSelectorError("session_selector_unknown");
-    let evidence: { candidates?: unknown; error_code?: unknown };
-    try { evidence = JSON.parse(response.stdout); } catch { throw new SessionSelectorError("session_selector_unknown"); }
-    if (evidence.error_code === "session_selector_unsupported") throw new SessionSelectorError("session_selector_unsupported");
-    if (!Array.isArray(evidence.candidates) || evidence.candidates.some(id => typeof id !== "string" || !SESSION_UUID.test(id))) {
-      throw new SessionSelectorError("session_selector_unknown");
+    let selector = input.sessionId;
+    if (selector.startsWith("https://claude.ai/code/")) selector = selector.slice("https://claude.ai/code/".length);
+    const configured = CLOUD_SESSION_ID.test(selector) ? this.cloudSessionId({ ...input, sessionId: selector }) : undefined;
+    const deadline = Date.now() + (this.resolutionTimeoutMs ?? (configured === undefined ? 10_000 : 65_000));
+    const within = <T>(work: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new SessionSelectorError("session_selector_unknown", true)), Math.max(1, deadline - Date.now()));
+      work.then(resolve, reject).finally(() => clearTimeout(timer)).catch(() => undefined);
+    });
+    const lookup = async (): Promise<{ candidates: string[] }> => {
+      const script = join(dirname(this.agentSessionPath), "session-link-sources.py");
+      const args = configured === undefined ? [script, "--resolve", this.provider, selector]
+        : ["-c", "3", "nice", "-n", "19", "python3", script, "--resolve-complete", this.provider, configured];
+      const response = await this.run(configured === undefined ? "python3" : "ionice", args,
+        { env: { ...processEnv }, timeoutMs: Math.max(1, deadline - Date.now()) });
+      if (response.code !== 0) throw new SessionSelectorError("session_selector_unknown", true);
+      let evidence: { candidates?: unknown; error_code?: unknown; incomplete?: unknown };
+      try { evidence = JSON.parse(response.stdout); } catch { throw new SessionSelectorError("session_selector_unknown", true); }
+      if (evidence?.error_code === "session_selector_unsupported") throw new SessionSelectorError("session_selector_unsupported");
+      if (!evidence || evidence.error_code !== undefined || !Array.isArray(evidence.candidates) || evidence.candidates.length > 32 ||
+          evidence.candidates.some(id => typeof id !== "string" || !SESSION_UUID.test(id)) || configured !== undefined && evidence.incomplete === true) {
+        throw new SessionSelectorError("session_selector_unknown", true);
+      }
+      return { candidates: evidence.candidates as string[] };
+    };
+    const cacheKey = JSON.stringify([this.provider, this.agentSessionPath, configured]);
+    let pending = configured === undefined ? undefined : this.completeLookups.get(cacheKey);
+    if (pending === undefined) {
+      pending = within(lookup());
+      if (configured !== undefined) {
+        this.completeLookups.set(cacheKey, pending);
+        void pending.catch(() => { if (this.completeLookups.get(cacheKey) === pending) this.completeLookups.delete(cacheKey); });
+      }
     }
+    const evidence = await within(pending);
     const visible: string[] = [];
     for (const id of new Set(evidence.candidates as string[])) {
-      try { if (await this.get({ ...input, sessionId: id }) && (!input.authorize || await input.authorize(id))) visible.push(id); }
-      catch { /* Unavailable and unauthorized candidates have the same public outcome. */ }
+      try { if (await within(this.get({ ...input, sessionId: id, lookupTimeoutMs: Math.max(1, deadline - Date.now()) })) && (!input.authorize || await within(input.authorize(id)))) visible.push(id); }
+      catch { if (Date.now() >= deadline) throw new SessionSelectorError("session_selector_unknown", true); /* Hide unavailable and unauthorized candidates. */ }
     }
     if (visible.length > 1) throw new SessionSelectorError("session_selector_ambiguous");
     if (visible.length === 1) return visible[0]!;
-    // An incomplete bounded scan still permits only explicit owner-configured cloud IDs.
+    // Configured IDs reached this point only after a complete cached local check.
     if (evidence.candidates.length === 0) {
       let id = input.sessionId;
       if (id.startsWith("https://claude.ai/code/")) id = id.slice("https://claude.ai/code/".length);
       if (CLOUD_SESSION_ID.test(id)) {
         const cloud = this.cloudSessionId({ ...input, sessionId: id });
-        if (cloud !== undefined && (!input.authorize || await input.authorize(cloud))) return cloud;
+        if (cloud !== undefined && (!input.authorize || await within(input.authorize(cloud)))) return cloud;
       }
     }
     throw new SessionSelectorError("session_selector_unknown");
@@ -487,20 +522,27 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     };
   }
 
-  async get(input: { workspaceId: string; sessionId: string }): Promise<AgentSessionSummary | undefined> {
+  async get(input: { workspaceId: string; sessionId: string; lookupTimeoutMs?: number }): Promise<AgentSessionSummary | undefined> {
     const roots = this.roots(input.workspaceId);
+    const deadline = input.lookupTimeoutMs === undefined ? undefined : Date.now() + input.lookupTimeoutMs;
+    const remaining = () => {
+      if (deadline !== undefined && Date.now() >= deadline) throw new SessionSelectorError("session_selector_unknown", true);
+      return deadline === undefined ? 45_000 : Math.max(1, deadline - Date.now());
+    };
     if (this.cloudSessionId(input) !== undefined) {
+      const resolved = await this.resolve(input);
+      if (SESSION_UUID.test(resolved)) return this.get({ ...input, sessionId: resolved });
       return this.summary({ session_id: input.sessionId, agent_type: this.provider, cwd: "", updated_at: new Date().toISOString() }, input.workspaceId);
     }
     if (this.revokedCodexSessions.has(input.sessionId)) throw new Error("Owned Codex ownership was lost; this gateway will not resume or send to that session.");
     const owned = this.ownedCodexTargets.get(input.sessionId);
     if (owned !== undefined) {
       if (owned.workspaceId !== input.workspaceId) return undefined;
-      await this.proveOwnedCodex(input.sessionId, owned);
+      await this.proveOwnedCodex(input.sessionId, owned, deadline);
     }
     const response = await this.command([
       "--agent", this.provider, "inspect", input.sessionId, "--json"
-    ], true);
+    ], true, this.meshSocket, remaining());
     if (response.code === 3) {
       if (owned !== undefined) return this.summary({ session_id: input.sessionId, agent_type: "codex", cwd: owned.cwd, updated_at: owned.updatedAt }, input.workspaceId);
       if (this.provider === "codex" && SESSION_UUID.test(input.sessionId)) {
@@ -521,7 +563,10 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async transcript(input: { workspaceId: string; sessionId: string; cursor?: string; limit: number }): Promise<AgentTranscriptPage | undefined> {
-    if (this.cloudSessionId(input) !== undefined) return undefined;
+    if (this.cloudSessionId(input) !== undefined) {
+      const resolved = await this.resolve(input);
+      return SESSION_UUID.test(resolved) ? this.transcript({ ...input, sessionId: resolved }) : undefined;
+    }
     const session = await this.get({ workspaceId: input.workspaceId, sessionId: input.sessionId });
     if (session === undefined) return undefined;
     const offset = decodeCursor(input.cursor);
@@ -702,11 +747,15 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
 
   private async proveOwnedCodex(sessionId: string, owned: {
     target: string; cwd: string; socket?: string; writerPid: number; panePid: number;
-  }): Promise<void> {
+  }, deadline?: number): Promise<void> {
+    const remaining = () => {
+      if (deadline !== undefined && Date.now() >= deadline) throw new Error("Writer lookup deadline exceeded.");
+      return deadline === undefined ? 45_000 : Math.max(1, deadline - Date.now());
+    };
     try {
       // Discovery is only for creation. A bound writer can have child threads,
       // and observing a session must also work while a person is attached.
-      const status = await this.command(["--agent", "codex", "writer-status", sessionId, "--json"], true, owned.socket);
+      const status = await this.command(["--agent", "codex", "writer-status", sessionId, "--json"], true, owned.socket, remaining());
       if (status.code !== 0) throw new Error("writer inspection did not complete");
       const identity = JSON.parse(status.stdout) as { sessionId?: string };
       if (!identity.sessionId || !SESSION_UUID.test(identity.sessionId)) throw new Error("invalid writer identity");
@@ -715,7 +764,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       if (writers.length !== 1 || writers[0]?.kind !== "codex") throw new Error("no unique bound writer proof");
       if (writers[0].pid !== owned.writerPid) this.revokeOwnedCodex(sessionId, "Writer PID changed.");
       const target = await this.command(["--agent", "codex", "target-status", owned.target,
-        "--writer-pid", String(owned.writerPid), "--json", "--allow-attached", "--owned-cwd", owned.cwd, "--pane-pid", String(owned.panePid)], true, owned.socket);
+        "--writer-pid", String(owned.writerPid), "--json", "--allow-attached", "--owned-cwd", owned.cwd, "--pane-pid", String(owned.panePid)], true, owned.socket, remaining());
       if (target.code === 5) this.revokeOwnedCodex(sessionId, "Bound pane, writer ancestry or cwd changed.");
       if (target.code !== 0) throw new Error("pane inspection did not complete");
       const metadata = JSON.parse(target.stdout) as { target: string; writer_pid: number };
@@ -742,7 +791,10 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private async sendUnlocked(input: AgentSessionSendInput): Promise<TmuxSendResult> {
     if (input.sessionMode === "fresh") return this.sendFresh(input);
     const cloudSessionId = this.cloudSessionId(input);
-    if (cloudSessionId !== undefined) return this.sendToCloudSession(input, cloudSessionId);
+    if (cloudSessionId !== undefined) {
+      const resolved = await this.resolve({ workspaceId: input.workspaceId, sessionId: cloudSessionId });
+      return resolved === cloudSessionId ? this.sendToCloudSession(input, cloudSessionId) : this.sendUnlocked({ ...input, sessionId: resolved });
+    }
     const queueKey = `${input.workspaceId}:${input.sessionId}`;
     const session = await this.get({ workspaceId: input.workspaceId, sessionId: input.sessionId });
     if (session === undefined) {
@@ -870,7 +922,11 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async status(input: { workspaceId: string; sessionId: string }): Promise<AgentSessionLiveStatus> {
-    if (this.cloudSessionId(input) !== undefined || this.agentNativeCallPath === undefined) return UNKNOWN_SESSION_STATUS;
+    if (this.cloudSessionId(input) !== undefined) {
+      const resolved = await this.resolve(input);
+      return SESSION_UUID.test(resolved) ? this.status({ ...input, sessionId: resolved }) : UNKNOWN_SESSION_STATUS;
+    }
+    if (this.agentNativeCallPath === undefined) return UNKNOWN_SESSION_STATUS;
     const result = await this.run(process.execPath, [
       join(dirname(this.agentNativeCallPath), "agent-session-status.mjs"),
       "--agent", this.provider,
@@ -1066,6 +1122,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
 
   private async command(args: readonly string[], allowFailure = false, socket = this.meshSocket, timeoutMs = 45_000,
     extraEnv: Record<string, string> = {}) {
+    const commandDeadline = Date.now() + timeoutMs;
     const env = { ...processEnv, ...extraEnv };
     if (socket !== undefined) env.MESH_TMUX_SOCKET = socket;
     if (args[2] === "new") env.MESH_STRICT_READY = "1";
@@ -1080,10 +1137,10 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       // ready; keep the host ceiling above that bridge-owned bound.
       timeoutMs
     });
-    if (args[2] === "writer-status" && response.code !== 0 && ![2, 4, 5, 6, 78].includes(response.code) &&
+    if (Date.now() < commandDeadline && args[2] === "writer-status" && response.code !== 0 && ![2, 4, 5, 6, 78].includes(response.code) &&
         !/\[stage=|ownership|active writer|already.*writer|refus|denied/i.test(response.stderr) && processErrorClass(response.stderr) !== "ProcessError") {
       this.onDiagnostic?.({ stage: "writer-status", exitCode: response.code, errorClass: processErrorClass(response.stderr), diagnostic: processDiagnostic(response) });
-      response = await this.run(this.agentSessionPath, args, { env, timeoutMs });
+      response = await this.run(this.agentSessionPath, args, { env, timeoutMs: Math.max(1, commandDeadline - Date.now()) });
     }
     if (response.code !== 0 && this.onDiagnostic !== undefined) {
       const stage = ["new", "target-session", "writer-status", "target-status", "inspect", "resume", "kill"].includes(args[2] ?? "") ? args[2]! : "session-command";
@@ -1197,10 +1254,9 @@ export function canonicalCloudSessionId(id: string): string {
 }
 
 function nativeCallResult(result: { code: number; stdout: string; stderr: string }, input: AgentSessionSendInput, provider: string, receiptOnly = false): TmuxSendResult {
-  let receipt: { status?: string; held?: boolean; agent?: string; sessionId?: string; correlationId?: string; delivery?: { attempted?: boolean } } | undefined;
+  let receipt: { schema?: string; status?: string; held?: boolean; agent?: string; sessionId?: string; correlationId?: string; delivery?: { attempted?: boolean } } | undefined;
   try { receipt = JSON.parse(result.stdout); } catch { /* Correlated textual results are not receipts. */ }
-  if (receipt && typeof receipt === "object" && typeof receipt.status === "string" &&
-      (receiptOnly || receipt.agent !== undefined || receipt.sessionId !== undefined || receipt.correlationId !== undefined || receipt.held !== undefined || receipt.delivery !== undefined)) {
+  if (receipt && typeof receipt === "object" && receipt.schema === "agent-mesh.transport-receipt.v1" && typeof receipt.status === "string") {
     if (receipt.agent !== provider || receipt.sessionId !== input.sessionId || receipt.correlationId !== input.correlationId) {
       return { ok: false, delivery: sessionDelivery("unknown", "receipt_uncorrelated", "unknown") };
     }
@@ -1223,6 +1279,9 @@ function nativeCallResult(result: { code: number; stdout: string; stderr: string
   if (result.code === 0) return { ok: true, reply: result.stdout.trim() };
   const detail = result.stderr.trim().split(/\r?\n/).at(-1);
   const suffix = detail ? `: ${detail}` : "";
+  if (result.code === 82 || result.code === 66 && /current correlation already exists before send; prompt was not pasted/.test(result.stderr)) {
+    return { ok: false, error: "Correlation rejected before paste.", delivery: sessionDelivery("refused", "correlation_conflict", false) };
+  }
   if (result.code === 65) return { ok: true, result_error_code: "result_no_output", error: `Agent produced no textual result${suffix}` };
   if (result.code === 66) return { ok: true, result_error_code: "result_uncorrelated", error: `Agent output was not correlated${suffix}` };
   if (result.code === 67) return { ok: true, result_error_code: "result_parsing_failure", error: `Agent result parsing failed${suffix}` };

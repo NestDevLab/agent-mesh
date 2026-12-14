@@ -1123,6 +1123,20 @@ export async function executeMeshTask(
   throw new MeshTaskExecutionError("result_timeout", "The result collector did not persist a correlated result before the grace period expired. Do not resend; delivery evidence is retained.");
 }
 
+/** Read durable evidence only. Never submits or redispatches an envelope. */
+export async function recoverMeshTask(gateway: MeshMcpGateway, task: MeshTaskRecord) {
+  const adapterId = task.session_id === undefined ? "tmux-transport" : "agent-session-transport";
+  for (const event of [...await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id })].reverse()) {
+    const details = event.details.adapter_details as Record<string, unknown> | undefined;
+    if (event.details.adapter_id === adapterId && details?.correlation_id === task.task_id &&
+        typeof details.reply === "string" && details.reply.trim() && details.reply.length <= 131_072) {
+      return { text: details.reply, delivery: sessionDelivery("read", "durable_correlated_result", true, false, "correlated_processing"),
+        ...(typeof details.resolved_session_id === "string" ? { sessionId: details.resolved_session_id } : {}) };
+    }
+  }
+  return undefined;
+}
+
 type ResultErrorCode = "result_no_output" | "result_uncorrelated" | "result_parsing_failure" | "result_timeout";
 type FreshSessionFailureCode =
   | "fresh_session_unsupported"
@@ -1289,7 +1303,7 @@ function errorResult(error: unknown) {
   const message = error instanceof Error ? error.message : "Unknown Agent Mesh MCP error";
   return {
     content: [{ type: "text" as const, text: message }],
-    ...(/^session_selector_(unknown|ambiguous|unsupported)$/.test(message) ? { structuredContent: { error_code: message } } : {}),
+    ...(/^session_selector_(unknown|ambiguous|unsupported)$/.test(message) ? { structuredContent: { error_code: message, ...(typeof error === "object" && error !== null && "retryable" in error ? { retryable: error.retryable === true } : {}) } } : {}),
     isError: true
   };
 }

@@ -356,7 +356,7 @@ correlated result-marker path as other session turns.
 | Launch, readiness, or writer ownership fails | Task `failed`: `fresh_session_create_failed`; no other session is used |
 | Prompt not delivered | Task `failed`: `transport_failure` |
 | Result missing, uncorrelated, or late | Task `failed` with the usual `result_*` code |
-| Gateway restarts while the task is `working` | Close from retained receipt: queued/steered completed, uncertain failed, delivered without result timed out; never re-run |
+| Gateway restarts while the task is `working` | Recover a durable correlated reply first; otherwise close from retained delivery evidence without re-running |
 
 The session UUID is minted once, when the task is created. A replay with the
 same `idempotency_key` and input returns that task and session and starts
@@ -576,15 +576,29 @@ Accepted selectors are native UUIDs, `local_<uuid>`, `session_…`, `cse_…`, a
 `https://claude.ai/code/session_…` (or its `cse_…` form). The native metadata and
 Plexus catalogue used by `session-link-sources.py` supply the aliases; no alias
 store is created. PID/Desktop metadata and the graph are checked first; a hit
-opens no transcript. Otherwise fallback reads transcripts newest first by mtime,
-at most 32 KiB at each end of each transcript and 1 MiB total. Exhaustion without
-local evidence returns `{ "candidates": [], "incomplete": true }`. With no local
-candidate, the provider permits a cloud route only for an ID in the explicit
-owner-configured cloud list and subject to principal authorization. Other IDs
-remain `session_selector_unknown`. A local match outside the bounded windows can
-remain undiscovered. Any local evidence found, including denied local evidence,
-takes precedence over the list.
-An alias does not identify a cloud runtime merely because it has a web address.
+opens no transcript when it supplies local evidence. Unconfigured IDs use a
+bounded fallback: newest transcripts first, 32 KiB head plus 32 KiB tail per
+file, 1 MiB total. Missing evidence stays `session_selector_unknown`.
+
+An explicitly configured cloud ID first requires a complete negative local
+check. That check streams transcripts once on first use, at nice level 19 and
+idle I/O priority, with a 60-second helper deadline and 65-second gateway bound.
+Concurrent first uses share the check; successful results are cached in process
+memory only. Later requests reuse that result and still perform normal principal
+and workspace checks. A local collision makes the cloud entry a misconfiguration:
+use the local session, or deny it under its normal checks; never switch to cloud.
+Failure, a limit or a timeout is retryable `session_selector_unknown`, never a
+negative proof. Failed checks are not cached. A gateway restart refreshes the
+cache; this is not a background observer.
+
+Both modes validate metadata/graph shapes and skip malformed records. Limits are
+256 KiB per metadata file, 8 MiB metadata total, 32 MiB for the graph, 20,000
+paths per source and 32 candidates. The graph cap accommodates the measured
+approximately 14.5 MiB catalogue. Bounded helper work has a four-second deadline;
+its gateway lookup, candidate inspection and authorization share ten seconds.
+A complete check scans oversized non-bridge transcript lines without retaining
+them; an oversized record containing bridge evidence fails safely. There is no
+new alias store. Any found local evidence, including denied evidence, wins.
 Graph selections use the same provider resolver and exact graph grants, retaining
 qualified graph identities. Unknown or unauthorized selectors return
 `session_selector_unknown`; unsupported syntax (including `cshk_`) returns
@@ -615,6 +629,32 @@ A refusal fails with `transport_failure`. Receipt-only working records reach the
 same terminal outcomes on restart without executing again. An interrupted gateway
 admission alone proves no send and becomes uncertain. Task and maintenance drain
 counts therefore return to zero when receipt processing finishes.
+
+Before closing a working task after restart, the coordinator reads durable,
+exactly correlated delivery audits or the broker journal through `/recover`.
+A saved reply, delivery `read`, native fresh-session binding and task completion
+are persisted together in one task update. Recovery never invokes execution.
+Without a durable reply it retains the no-resend terminal outcome. Stale broker
+evidence cannot downgrade stronger delivery proof. Recovery of a broker journal
+retains the original request session identity across later native-ID binding.
+The gateway reads the initial durable task event when requesting broker recovery,
+so journals written by earlier brokers also match the original request hash.
+
+The workspace broker protocol and journal carry the optional `delivery` object;
+the gateway records it before interpreting results/errors. Older peers keep
+correlated text replies; without evidence their outcome is `unknown`, including
+old queued/refused/error responses. The read-only recovery RPC is scoped by the
+same worker grant and request identity, has a five-second timeout and does not
+write a new journal entry. An uncertain capacity dispatch also closes its queue
+item and retains the claim, so draining it cannot send again.
+
+Transport stdout receipts use `schema: "agent-mesh.transport-receipt.v1"`, checked
+before receipt interpretation. Other JSON remains the exact agent result text,
+even when it contains status, sessionId or delivery fields. A receipt with the
+schema but mismatched routing/correlation is unknown. The tmux bridge uses exit
+82 for pre-paste correlation rejection: refused, attempted false. Exit 66 keeps
+its post-submit collector-error meaning; the known old pre-paste error text is
+also treated as a no-send refusal for compatibility with older bridges.
 
 The external queue owns deferred delivery. This change adds no background observer
 or return route. Result timeouts/parsing failures preserve delivery evidence.

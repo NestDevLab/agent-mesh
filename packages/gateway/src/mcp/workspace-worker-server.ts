@@ -1,3 +1,4 @@
+import { isSessionDelivery, sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { createServer } from "node:http";
 import { appendFile, readFile, chmod } from "node:fs/promises";
 import { appendFileSync, createReadStream, readFileSync, openSync, closeSync, constants, statSync, realpathSync } from "node:fs";
@@ -15,8 +16,8 @@ export interface IsolatedWorkerConfig extends WorkspaceWorkerRoute, WorkspaceSan
   /** Dedicated private control directory, outside repository, home and source tree. */
   control: string;
 }
-interface Receipt { taskId: string; workerId: string; accessMode: string; sessionId?: string; text?: string; error?: string }
-interface Entry { taskId: string; input: string; sessionId: string; status: "started" | "finished"; receipt?: Receipt }
+interface Receipt { delivery?: SessionDelivery; taskId: string; workerId: string; accessMode: string; sessionId?: string; text?: string; error?: string }
+interface Entry { delivery?: SessionDelivery; requestSessionId?: string; taskId: string; input: string; sessionId: string; status: "started" | "finished"; receipt?: Receipt }
 
 /** Kept alive inside one OS mount namespace; all bridge commands and tmux descendants inherit it. */
 export async function startIsolatedWorker(config: IsolatedWorkerConfig, provider: AgentSessionProvider) {
@@ -34,42 +35,47 @@ export async function startIsolatedWorker(config: IsolatedWorkerConfig, provider
     await appendFile(journal, `${JSON.stringify({ ...entry, principalId: config.principalId, workspaceId: config.workspaceId, accessMode: config.accessMode, at: new Date().toISOString() })}\n`, { mode: 0o600, flush: true });
     entries.set(entry.taskId, entry);
   };
-  const execute = async (task: MeshTaskRecord): Promise<Receipt> => {
+  const execute = async (task: MeshTaskRecord, recoverOnly = false): Promise<Receipt> => {
     const base = { taskId: task.task_id, workerId: config.id, accessMode: config.accessMode };
     if (task.schema !== "agent-mesh.mcp-task.v1" || task.principal_id !== config.principalId || task.target_agent_id !== config.agentId ||
         (task.workspace_path !== undefined && task.workspace_path !== config.repository) || task.workspace_id !== config.workspaceId || task.access_mode !== config.accessMode || task.worker_id !== config.id ||
         typeof task.message !== "string" || task.message.length > 100_000 || typeof task.task_id !== "string" ||
         typeof task.session_id !== "string" || !/^[0-9a-f-]{36}$/.test(task.session_id)) return { ...base, error: "workspace_write_denied: worker policy mismatch." };
-    const input = createHash("sha256").update(JSON.stringify([task.task_id, task.principal_id, task.target_agent_id, task.workspace_id, task.workspace_path, task.worker_id, task.access_mode, task.session_id, task.session_mode, task.message_id, task.context_id, task.message, task.idempotency_key])).digest("hex");
     const prior = entries.get(task.task_id);
+    const requestSessionId = recoverOnly && task.session_id === prior?.sessionId ? prior.requestSessionId ?? task.session_id : task.session_id;
+    const input = createHash("sha256").update(JSON.stringify([task.task_id, task.principal_id, task.target_agent_id, task.workspace_id, task.workspace_path, task.worker_id, task.access_mode, requestSessionId, task.session_mode, task.message_id, task.context_id, task.message, task.idempotency_key])).digest("hex");
     if (prior !== undefined) {
       if (prior.input !== input) return { ...base, error: "Worker task idempotency conflict." };
-      return prior.receipt ?? { ...base, sessionId: prior.sessionId, error: "delivery_uncertain: interrupted task is not replayed." };
+      return prior.receipt ?? { ...base, sessionId: prior.sessionId, delivery: sessionDelivery("unknown", "worker_interrupted", "unknown"), error: "delivery_uncertain: interrupted task is not replayed." };
     }
+    if (recoverOnly) return { ...base, delivery: sessionDelivery("unknown", "worker_no_record", "unknown"), error: "delivery_uncertain: no durable worker result." };
     if (task.session_mode !== "fresh" && ![...entries.values()].some((e) => e.sessionId === task.session_id)) return { ...base, error: "Session is not owned by this isolated worker." };
     if (task.session_mode === "fresh" && [...entries.values()].some((e) => e.sessionId === task.session_id)) return { ...base, error: "Fresh session already exists." };
-    await save({ taskId: task.task_id, input, sessionId: task.session_id, status: "started" });
+    await save({ taskId: task.task_id, input, requestSessionId, sessionId: task.session_id, delivery: sessionDelivery("accepted", "worker_admitted", false, false, "worker_admission"), status: "started" });
     let receipt: Receipt;
     try {
       const result = await provider.send({ sessionId: task.session_id, workspaceId: task.workspace_id,
         message: config.mountPath === undefined ? task.message : `The owner-selected destination is mounted at /workspace. Use /workspace as the working directory; host paths are not available.\n\n${task.message}`, messageId: task.message_id, contextId: task.context_id, taskId: task.task_id,
         correlationId: task.task_id, idempotencyKey: task.idempotency_key,
         ...(task.session_mode === "fresh" ? { sessionMode: "fresh" as const } : {}) });
-      receipt = { ...base, sessionId: result.session_id ?? task.session_id,
-        ...(!result.ok || result.result_error_code !== undefined
-          ? { error: result.error_code ?? result.result_error_code ?? "transport_failure" }
-          : result.reply === undefined ? { error: "result_no_output" } : { text: result.reply }) };
-    } catch { receipt = { ...base, sessionId: task.session_id, error: "worker_execution_failed: see private worker diagnostics." }; }
-    await save({ taskId: task.task_id, input, sessionId: receipt.sessionId!, status: "finished", receipt });
+      const delivery = isSessionDelivery(result.delivery) ? result.delivery : typeof result.reply === "string" && result.reply.trim()
+        ? sessionDelivery("read", "worker_correlated_result", true, false, "correlated_processing")
+        : sessionDelivery("unknown", "worker_no_evidence", "unknown");
+      receipt = { ...base, sessionId: result.session_id ?? task.session_id, delivery,
+        ...(result.result_error_code !== undefined ? { error: result.result_error_code }
+          : result.reply !== undefined ? { text: result.reply }
+          : result.delivery !== undefined ? {} : { error: result.error_code ?? "delivery_uncertain" }) };
+    } catch { receipt = { ...base, sessionId: task.session_id, delivery: sessionDelivery("unknown", "worker_interrupted", "unknown"), error: "delivery_uncertain: see private worker diagnostics." }; }
+    await save({ taskId: task.task_id, input, requestSessionId, sessionId: receipt.sessionId!, delivery: receipt.delivery, status: "finished", receipt });
     return receipt;
   };
   const server = createServer(async (req, res) => {
-    if (req.method !== "POST" || req.url !== "/execute") { res.writeHead(404).end(); return; }
+    if (req.method !== "POST" || !["/execute", "/recover"].includes(req.url ?? "")) { res.writeHead(404).end(); return; }
     try {
       let size = 0; const chunks: Buffer[] = [];
       for await (const chunk of req) { size += chunk.length; if (size > 1_048_576) throw new Error("Request too large."); chunks.push(chunk); }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { task: MeshTaskRecord };
-      const run = tail.then(() => execute(body.task));
+      const run = tail.then(() => execute(body.task, req.url === "/recover"));
       tail = run.then(() => undefined, () => undefined);
       const receipt = await run;
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(receipt));
