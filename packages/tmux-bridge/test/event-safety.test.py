@@ -303,6 +303,8 @@ class EventSafety(unittest.TestCase):
         ps['pending_event_facts'] = {}
         span = ps['blocked_event_items'][fixture.ITEM]['sources'][str(log)]
         span['start'] = 0
+        stat = log.stat()
+        span['proof'] = c.source_proof(0, span['through'], log.read_bytes(), [stat.st_dev, stat.st_ino])
         b.catalog['sessions'][1]['claims'][0]['order'] = 1
         scope = lambda f: fixture.ITEM
         for expected in (16, 32, 48, 64, 70):
@@ -326,6 +328,101 @@ class EventSafety(unittest.TestCase):
         self.cycle(config, 12, deliver=False)
         self.assertFalse(c.read(config['state'])['projects']['example']['blocked_event_items'])
         self.assertEqual(len(b.events()), 1)
+
+    def test_replacement_longer_than_old_cursor_preserves_unrelated_questions(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        state = c.read(config['state'])
+        ps = state['projects']['example']
+        ps['pending_event_facts'] = {}
+        other = 'codex:99999999-9999-4999-8999-999999999999'
+        b.catalog['sessions'].append({'sessionId': other, 'claims': []})
+        log.unlink()
+        log.write_text(''.join(json.dumps(b.fact('replacement-' + str(i), ref=other, kind='QUESTION')) + '\n' for i in range(200)))
+        self.assertGreater(len(log.read_bytes()), ps['cursors'][str(log)])
+        c.replay_event_spans(ps, b.sink, lambda f: fixture.ITEM, [])
+        self.assertTrue(ps['blocked_event_items'][fixture.ITEM]['source_error'])
+        c.save(config['state'], state)
+        c.accept_event_loss(config, 'example', fixture.ITEM, 'Accept replaced source')
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        self.cycle(config, 12, deliver=False)
+        ps = c.read(config['state'])['projects']['example']
+        self.assertEqual(len(ps['pending']), 200)
+        self.assertEqual(ps['accepted_event_losses'][0]['cursor_resets'][str(log)]['to'], 0)
+
+    def test_malformed_interleaved_rows_keep_independent_retries_not_item_block(self):
+        b = self.b
+        log, config = self.config()
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        facts = [(json.dumps(b.fact('mixed-' + str(i))) + '\n').encode() for i in range(70)]
+        malformed = [b'\n', b'{bad}\n', b'{"body":"\xff"}\n', b'[]\n']
+        log.write_bytes(b''.join(facts[:65] + malformed + facts[65:]))
+        self.cycle(config, 11, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        for at in range(12, 32):
+            self.cycle(config, at, deliver=False)
+        ps = c.read(config['state'])['projects']['example']
+        self.assertEqual(len(b.events()), 70)
+        self.assertNotIn(fixture.ITEM, ps['blocked_event_items'])
+        self.assertEqual(len(ps['pending_event_facts']), 4)
+        self.assertEqual({r['item_ref'] for r in ps['pending_event_facts'].values()}, {'unresolved'})
+
+    def test_replayed_schedule_observations_use_durable_receipt_retry_path(self):
+        import sqlite3
+        b = self.b
+        log, config = self.config()
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        run = b.store.run('events', 'manual', 10)
+        b.store.begin_attempt(run, 10)
+        b.store.finish_attempt(run, 'delivered', 10, evidence='proof:fake-delivery', destination=fixture.WORKER, group_id=b.group)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        log.write_text(''.join(json.dumps(b.fact('receipt-' + str(i), schedule_run_key=run,
+                           kind='ERROR' if i == 65 else 'QUESTION')) + '\n' for i in range(70)))
+        self.cycle(config, 11, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        original, failed, saw_pending = c.ScheduleStore.record_observation, [], False
+        def record(store, **receipt):
+            if receipt['event_id'] == 'receipt-64' and not failed:
+                failed.append(True)
+                raise sqlite3.OperationalError('temporary receipt storage outage')
+            return original(store, **receipt)
+        with patch.object(c.ScheduleStore, 'record_observation', new=record):
+            for at in range(12, 24):
+                self.cycle(config, at, deliver=False)
+                ps = c.read(config['state'])['projects']['example']
+                saw_pending |= bool(ps.get('pending_schedule_observations'))
+        self.assertTrue(failed)
+        self.assertTrue(saw_pending)
+        self.assertFalse(ps.get('pending_schedule_observations'))
+        self.assertFalse(ps['blocked_event_items'])
+        with b.store.transaction() as db:
+            observations = db.execute('SELECT event_id,kind FROM observations WHERE run_key=?', (run,)).fetchall()
+        self.assertEqual(len(observations), 70)
+        self.assertIn(('receipt-65', 'error'), {(r['event_id'], r['kind']) for r in observations})
+
+    def test_replay_verification_reads_only_replayed_chunks_not_large_prefix(self):
+        b = self.b
+        log, config = self.config()
+        prefix = (json.dumps({'kind': 'SELECTED', 'body': 'x' * 1024}) + '\n') * 2048
+        log.write_text(prefix)
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        with log.open('a') as out:
+            out.writelines(json.dumps(b.fact('tail-' + str(i))) + '\n' for i in range(70))
+        self.cycle(config, 11, deliver=False)
+        ps = c.read(config['state'])['projects']['example']
+        ps['pending_event_facts'] = {}
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        with patch.object(c.os, 'pread', wraps=c.os.pread) as reads:
+            c.replay_event_spans(ps, b.sink, lambda f: fixture.ITEM, [])
+        self.assertTrue(reads.call_args_list)
+        self.assertLessEqual(sum(call.args[1] for call in reads.call_args_list), 2 * c.SOURCE_CHUNK)
+        self.assertTrue(all(call.args[2] >= len(prefix.encode()) for call in reads.call_args_list))
+        self.assertEqual(len(b.events()), 6)
 
     def test_event_fault_does_not_block_same_item_timed_delivery(self):
         import mesh_schedule_dispatch as d
@@ -353,6 +450,15 @@ class EventSafety(unittest.TestCase):
         self.assertEqual(c.read(b.root / 'pr-snapshots.json'), {})
         self.context(config, 11)
         self.cycle(config, 11, deliver=False)
+
+    def test_registry_projection_failure_is_saved_and_collect_returns(self):
+        import sqlite3
+        b = self.b
+        _, config = self.config()
+        with patch.object(c.ScheduleStore, 'projection', side_effect=sqlite3.OperationalError('registry cannot be read')):
+            c.collect(config, now=10)
+        self.assertIn('registry cannot be read', c.read(b.root / 'event-snapshot.json')['error'])
+        self.assertEqual(c.read(b.root / 'pr-snapshots.json'), {})
 
     def test_event_add_without_lead_is_atomic_refusal(self):
         b = self.b

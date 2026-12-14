@@ -8,7 +8,6 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
-import io
 import json
 import os
 import signal
@@ -86,51 +85,88 @@ def stamp(value):
     return parsed.timestamp()
 
 
-def source_proof(path, through, *, with_data=False):
-    with Path(path).open('rb') as source:
-        stat = os.fstat(source.fileno())
-        data = source.read(through)
-    if len(data) != through:
-        raise ValueError('source truncated')
-    proof = {'through': through, 'sha256': hashlib.sha256(data).hexdigest(),
-             'device': stat.st_dev, 'inode': stat.st_ino}
-    return (proof, data) if with_data else proof
+SOURCE_CHUNK = 65536
 
 
-def replay_event_spans(state, event_sink, event_scope, errors, project='<project>'):
-    """Drain at most sixteen source rows per cycle after retained retries clear."""
-    remaining, bytes_left = 16, 1048576
+class EventSourceError(ValueError):
+    pass
+
+
+def source_proof(start, through, data, identity, previous=None):
+    if len(data) < through:
+        raise EventSourceError('source truncated')
+    proof = {'start': start, 'through': through, 'identity': identity, 'chunks': {}}
+    if previous and (previous.get('identity') != identity or 'chunks' not in previous):
+        raise EventSourceError('source replaced or proof unsupported')
+    old = previous.get('chunks', {}) if previous else {}
+    for index in range(start // SOURCE_CHUNK, (through - 1) // SOURCE_CHUNK + 1):
+        first, end = max(start, index * SOURCE_CHUNK), min(through, (index + 1) * SOURCE_CHUNK)
+        prior = old.get(str(index))
+        if prior and prior['start'] == first and prior['end'] == end:
+            proof['chunks'][str(index)] = prior  # retain evidence; verify before replay
+            continue
+        if prior and hashlib.sha256(data[prior['start']:prior['end']]).hexdigest() != prior['sha256']:
+            raise EventSourceError('source changed')
+        proof['chunks'][str(index)] = {'start': first, 'end': end, 'sha256': hashlib.sha256(data[first:end]).hexdigest()}
+    return proof
+
+
+def replay_event_spans(state, event_sink, event_scope, errors, project='<project>', receipt_sink=None):
+    """Sixteen rows / soft 1 MiB per cycle; verify only chunks actually replayed."""
+    remaining, bytes_left, cache = 16, 1048576, {}
     for scope, block in list(state.get('blocked_event_items', {}).items()):
         if any(r.get('item_ref', 'unresolved') == scope for r in state['pending_event_facts'].values()):
             continue
         for filename, span in block['sources'].items():
+            if not remaining or not bytes_left:
+                return
             source_valid = False
             try:
                 proof = span.get('proof')
-                if not proof or proof['through'] != span['through']:
-                    raise ValueError('source changed or lacks a verifiable proof')
-                actual, data = source_proof(filename, proof['through'], with_data=True)
-                if actual != proof:
-                    raise ValueError('source changed')
-                source_valid = True
-                block.pop('source_error', None)
-                with io.BytesIO(data) as source:
-                    source.seek(span.get('replayed_through', span['start']))
-                    while source.tell() < span['through'] and remaining and bytes_left:
-                        offset = source.tell()
-                        raw = source.readline(min(bytes_left, span['through'] - offset))
-                        if not raw.endswith(b'\n'):
-                            raw += source.readline(span['through'] - source.tell())  # one indivisible fact
-                        if not raw.endswith(b'\n'):
-                            raise ValueError('source span ends within a fact')
+                if not proof or proof['through'] != span['through'] or 'chunks' not in proof:
+                    raise EventSourceError('source lacks a verifiable proof')
+                with Path(filename).open('rb') as source:
+                    stat = os.fstat(source.fileno())
+                    if [stat.st_dev, stat.st_ino] != proof['identity'] or stat.st_size < span['through']:
+                        raise EventSourceError('source replaced or truncated')
+                    source_valid = True
+                    block.pop('source_error', None)
+                    position = span.get('replayed_through', span['start'])
+                    while position < span['through'] and remaining and bytes_left:
+                        raw = b''
+                        while not raw.endswith(b'\n'):
+                            chunk = proof['chunks'][str(position // SOURCE_CHUNK)]
+                            cache_key = (filename, chunk['start'], chunk['end'], chunk['sha256'])
+                            if cache_key not in cache:
+                                data = os.pread(source.fileno(), chunk['end'] - chunk['start'], chunk['start'])
+                                if hashlib.sha256(data).hexdigest() != chunk['sha256']:
+                                    raise EventSourceError('source changed')
+                                cache[cache_key] = data
+                            piece = cache[cache_key][position - chunk['start']:]
+                            stop = piece.find(b'\n')
+                            piece = piece if stop < 0 else piece[:stop + 1]
+                            raw += piece
+                            position += len(piece)
+                            if not piece or (position == span['through'] and not raw.endswith(b'\n')):
+                                raise EventSourceError('source span ends within a fact')
                         remaining -= 1
                         bytes_left = max(0, bytes_left - len(raw))
-                        fact = json.loads(raw)
-                        if event_scope(fact) == scope and not event_sink(fact):
-                            raise ValueError('item event no longer recordable')
-                        span['replayed_through'] = source.tell()
+                        try:
+                            fact = json.loads(raw)
+                            if not isinstance(fact, dict):
+                                raise ValueError('not an object')
+                        except ValueError:
+                            if scope == 'unresolved':
+                                raise
+                            fact = None  # original ingestion owns this independent unresolved row
+                        if fact is not None and event_scope(fact) == scope:
+                            if not event_sink(fact):
+                                raise ValueError('item event no longer recordable')
+                            if receipt_sink is not None:
+                                receipt_sink(fact)
+                        span['replayed_through'] = position
             except Exception as error:
-                if not source_valid:
+                if not source_valid or isinstance(error, EventSourceError):
                     block['source_error'] = str(error)
                 block['reason'] = str(error)[:512]
                 if errors is not None:
@@ -187,6 +223,18 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         else:
             pending.pop(identity, None)
 
+    def turn_receipt(item):
+        # Schedule-caused questions/errors are data receipts even when
+        # their responsible also holds an excluded Director role.
+        if item.get('schedule_run_key') and item.get('kind') in {'QUESTION', 'ERROR'} and schedule_store is not None:
+            try:
+                observed_at = stamp(item['timestamp']) if item.get('timestamp') is not None else None
+                receipt = ScheduleStore.prepare_observation(item['schedule_run_key'], item.get('event_id'),
+                    item.get('ref'), item['kind'].lower(), observed_at, item.get('body', ''), now=now)
+            except (ValueError, KeyError, TypeError) as error:
+                receipt_error({'key': item.get('schedule_run_key'), 'event_id': item.get('event_id')}, error, False)
+            else:
+                persist_receipt(receipt)
     if schedule_store is not None:
         for receipt in list(state.get('pending_schedule_observations', {}).values()):
             persist_receipt(receipt)
@@ -217,20 +265,28 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 transition('ledger', filename, {'path': filename, 'sha256': hashes.get(filename)})
     state['ledger'] = hashes
 
+    source_cache, dirty_spans, fresh_spans, invalid_spans = {}, set(), set(), set()
+    def source_data(filename):
+        if filename not in source_cache:
+            with Path(filename).open('rb') as source:
+                stat = os.fstat(source.fileno())
+                source_cache[filename] = (source.read(), [stat.st_dev, stat.st_ino])
+        return source_cache[filename]
+
     retries = state.setdefault('pending_event_facts', {})
     blocked = state.setdefault('blocked_event_items', {})
     def overflow(raw, source, offset, scope, reason):
         item = blocked.setdefault(scope, {'reason': reason, 'sources': {}})
         span = item['sources'].setdefault(source, {'start': offset, 'through': offset, 'count': 0, 'recent_ids': []})
-        try:
-            proof = span.get('proof')
-            if proof and source_proof(source, proof['through']) != proof:
-                raise ValueError('source changed')
-            if not proof and span['count']:
-                raise ValueError('source lacks a verifiable proof')
-            span['proof'] = source_proof(source, max(span['through'], offset + len(raw.encode('utf-8', 'surrogateescape'))))
-        except (OSError, ValueError) as error:
-            item['source_error'] = str(error)
+        if not span['count']:
+            fresh_spans.add((scope, source))
+        data, _ = source_data(source)
+        encoded = raw.encode('utf-8', 'surrogateescape')
+        if data[offset:offset + len(encoded)] != encoded:
+            item['source_error'] = 'source changed before overflow checkpoint'
+            invalid_spans.add((scope, source))
+        else:
+            dirty_spans.add((scope, source))
         if span.get('replayed_through', offset) > offset:
             span['replayed_through'] = offset
         span['start'] = min(span['start'], offset)
@@ -294,7 +350,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         retry = pattern_state.get('retry')
         if retry:
             retries.pop(retry)
-        data = pattern_state['raw'].encode('utf-8', 'surrogateescape') if retry else path.read_bytes()
+        data = pattern_state['raw'].encode('utf-8', 'surrogateescape') if retry else source_data(filename)[0]
         end = data.rfind(b'\n') + 1
         cursor = 0 if retry else state.setdefault('cursors', {}).get(str(path), 0 if pattern_state['known'] else None)
         if cursor is not None:
@@ -340,17 +396,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 except Exception as error:
                     retry_fact(line.decode('utf-8', 'surrogateescape'), str(path), pattern_state['shared'], offset, scope, error)
                     continue
-                # Schedule-caused questions/errors are data receipts even when
-                # their responsible also holds an excluded Director role.
-                if item.get('schedule_run_key') and item.get('kind') in {'QUESTION', 'ERROR'} and schedule_store is not None:
-                    try:
-                        observed_at = stamp(item['timestamp']) if item.get('timestamp') is not None else None
-                        receipt = ScheduleStore.prepare_observation(item['schedule_run_key'], item.get('event_id'),
-                            item.get('ref'), item['kind'].lower(), observed_at, item.get('body', ''), now=now)
-                    except (ValueError, KeyError, TypeError) as error:
-                        receipt_error({'key': item.get('schedule_run_key'), 'event_id': item.get('event_id')}, error, False)
-                    else:
-                        persist_receipt(receipt)
+                turn_receipt(item)
                 if consumed:
                     continue
                 excluded = {r['sessionId'] for r in (catalog or {}).get('sessions', [])
@@ -373,8 +419,20 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         if cursor is None and not retry:
             state['cursors'][str(path)] = end
 
+    for scope, filename in dirty_spans:
+        block = blocked[scope]
+        span = block['sources'][filename]
+        try:
+            if (scope, filename) in invalid_spans:
+                raise EventSourceError('source changed before overflow checkpoint')
+            if 'proof' not in span and (scope, filename) not in fresh_spans:
+                raise EventSourceError('source lacks a verifiable proof')
+            data, identity = source_data(filename)
+            span['proof'] = source_proof(span['start'], span['through'], data, identity, span.get('proof'))
+        except EventSourceError as error:
+            block['source_error'] = block['reason'] = str(error)
     if event_ready and event_sink is not None and event_scope is not None:
-        replay_event_spans(state, event_sink, event_scope, errors, project['id'])
+        replay_event_spans(state, event_sink, event_scope, errors, project['id'], turn_receipt)
     state['baseline_complete'] = True
     director = read(project['director_state'])
     for identity, thread in director.get('threads', {}).items():
@@ -626,15 +684,9 @@ def accept_event_loss(config, project, item, reason):
         raise ValueError('loss acceptance requires a missing or changed source')
     resets = {}
     for filename in block['sources']:
-        try:
-            data = Path(filename).read_bytes()
-            end = data.rfind(b'\n') + 1
-        except FileNotFoundError:
-            end = 0
         old = ps.get('cursors', {}).get(filename, 0)
-        if old > end:
-            resets[filename] = {'from': old, 'to': 0}
-            ps['cursors'][filename] = 0  # observe surviving/new rows; never discard another item's input
+        resets[filename] = {'from': old, 'to': 0}
+        ps.setdefault('cursors', {})[filename] = 0
     ps.setdefault('accepted_event_losses', []).append({'item_ref': item, 'reason': reason,
         'at': time.time(), 'session': config['session'], 'block': block, 'cursor_resets': resets})
     del ps['blocked_event_items'][item]

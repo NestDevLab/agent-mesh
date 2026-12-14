@@ -445,8 +445,8 @@ overflow metadata. Once the cause is repaired and retained retries drain, the co
 automatically replays at most sixteen source rows per cycle, stopping after 1 MiB
 (one indivisible fact may exceed that byte threshold), filters by item,
 checkpoints progress, and lifts the block when all spans drain. Typed event IDs make
-replay idempotent. Prefix hashes and file identities detect missing, truncated, replaced
-or changed sources; those items stay blocked with a visible source error. Retain source
+replay idempotent. Recorded-range chunk hashes and file identities detect missing, truncated, replaced
+or changed source ranges; those items stay blocked with a visible source error. Retain source
 files until recovery completes. Event faults block only event entries; timed entries of
 the same item keep running.
 
@@ -460,8 +460,8 @@ Only an explicit operator decision may discard unrecoverable source spans:
 This uses the existing controller lock and guarded role-run path. It requires a recorded
 source error and nonempty reason, records the item, source metadata, operator session,
 reason and time in `accepted_event_losses`, then removes that block. Retained retries
-are preserved. A cursor beyond a missing/truncated source is reset to zero and the
-reset is recorded, so surviving/new unrelated rows are observed rather than discarded.
+are preserved. Accepting source loss resets its affected file cursors to zero regardless of current length; the
+reset is recorded, so replacement files longer than the old offset also preserve new unrelated rows.
 Typed event IDs suppress duplicates; surviving legacy Director rows can be observed again.
 This command grants no authority to accept loss or activate anything.
 
@@ -474,3 +474,5 @@ and ACLs stay per group: a wake grants no membership; inaccessible source contex
 be reported as blocked, never represented as read or completed.
 
 Retry scheduling persists per-item and per-fact rotation cursors across controller saves, so repeated failures cannot monopolize the bounded retry cycle. Invalid UTF-8 source bytes use lossless JSON escapes in saved state. Overflow spans expand in both directions when an earlier retry is reattributed; diagnostic ID tails are bounded, but the original source span remains the recovery authority.
+
+Replay verifies and caches only the 64 KiB source chunks it consumes, with no reads after its shared replay budget is exhausted. Overflow proof construction reuses each observed file snapshot once per cycle and retains prior chunk evidence; it does not rehash a whole prefix for each row. Malformed interleaved rows retain their independent unresolved retries and do not block another item. Replayed QUESTION/ERROR schedule observations share normal ingestion's durable receipt/retry path.
