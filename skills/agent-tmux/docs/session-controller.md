@@ -392,47 +392,38 @@ no error is silently treated as a successful cycle.
 
 ### Item turn events
 
-An enabled managed entry with `trigger: {"kind":"event","source":"session.turn-ended"}`
-consumes follower REPLY, NOREPLY, QUESTION and ERROR facts before Director exclusions.
-The existing controller observes and reserves; its next cycle uses `deliver_one` with
-one responsible and the existing pre-enqueue fallback and unknown-outcome fence.
-No entry means no event path or group writes. Other trigger sources remain inert.
+Managed entries with `trigger: {"kind":"event","source":"session.turn-ended"}` consume
+follower REPLY/NOREPLY/QUESTION/ERROR facts only after appending a typed item-group event.
+Attribution uses active item claims, open exact item links, then one recorded parent level.
+Multiple items select exactly one active event item or remain ambiguous. Titles, folders
+and membership confer no attribution. Unattributed/ambiguous facts keep the existing
+Director path; diagnostics retain per-reason counts and sixteen recent IDs, without payload.
+Existing follower coverage is unchanged; native spawn edges can improve it in a later PR.
 
-Attribution uses an active exact item claim, otherwise an open exact item link under a
-configured ledger scheme, otherwise the recorded parent's direct evidence (one level).
-Multiple candidates select exactly one configured event item or remain ambiguous.
-Titles, directories and group membership convey no attribution. Ambiguous/unattributed
-facts remain bounded untrusted payloads in the existing controller state and are counted
-in `last_cycle.events.diagnostics`; they never wake anyone. This does not add follower
-coverage. Native Desktop children without Mesh parent evidence remain unattributed;
-the existing native spawn-edge source used by `mesh-groups.py` could supply that evidence
-in a separate change, rather than a new collector here.
+Each project retains up to 64 failed facts / 1 MiB raw UTF-8 data plus bounded error metadata,
+with sixteen retries per cycle. Cursors advance past staged failures; retry capacity causes
+backpressure before the unstored row, never discard or replay of earlier processed rows.
+Graph/adapter preparation failure defers turn facts to this queue, not the Director.
+Preparation shares two seconds; reads, ancestry and native calls share the 28-second fence.
+Native calls are admitted only when they fit the remaining budget. Full verification runs
+in CI; observation, reservation and delivery remain in the existing controller.
 
-Typed events have their own additive group tables, never parsed from chat messages.
-Their source revision is the SHA256 of the canonical follower fact; missing source time
-is represented as zero (unknown), not a newly invented timestamp on replay. The controller
-management actor attests local authority: private owned state protects against other OS
-users, but the same OS user can impersonate an actor or edit state. This is not signed
-process authorship and event payloads grant no authority.
+New entries baseline at the current group end (CLI add, or the first observation when no
+group was supplied). Old history stays readable. Only additive tables are used: group v1
+and schedule v3 readers still open/list; an installation without schedules ignores the file.
+Typed events cannot come from plain chat. Local actors attest same-user authority, not
+signed process authorship. Source revision hashes the canonical follower fact; absent time
+is zero/unknown. All payloads are untrusted and confer no permission.
 
-Per-entry batch bookmarks and reservations share the schedule transaction. Group payloads
-remain canonical. Replay after append is idempotent; reservation precedes native delivery;
-a dispatching/unknown run fences subsequent batches until reconciliation. Delivered runs
-remain open until explicit completion confirmation. Events arriving during an open run
-wait. Pause retains events and pending event runs; resume coalesces the waiting events.
-Broken ancestry retains them with a reason. Five successive event batches exhaust a
-persistent per-entry wake limit, including chains that lose their run key; further events
-stay unread/pending. After investigating, a trusted local administrator can explicitly run
-`agent-mesh schedule reset-event-limit <entry>`; confirmations and acknowledgments do not
-reset it. Run-key turns and the responsible's own turns are non-waking receipts.
+Batch reservation and bookmarks share a transaction; payload history belongs to groups.
+Run-key and responsible turns are receipts. Pending/dispatching/unknown runs fence later
+batches; unknown never expires. Delivered runs release on confirmation, a bound correlated
+turn receipt or grace expiry; without confirmation they remain visibly unconfirmed.
+Pause retains events and pending event runs; resume coalesces them. Broken ancestry blocks.
+A rolling limit defaults to 5 batch admissions/hour; `event_wake_limit` is an integer 1..100,
+`event_window_seconds` an integer 60..86400. Events wait above it and resume automatically;
+there is no manual reset. Schedule list/show exposes pending count, last event/run and reason.
 
-Read with `agent-mesh group unread-events <group> --as-session <recipient>`; after processing,
-use `agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
-recipient-bound, restart-safe, and separate from schedule confirmation. Delivery is not
-read; read is not completion. The local CLI attestation has the same same-user limitation.
-Schedule list/show includes event source, pending count, last event, last run and block reason
-(the event view reflects the last controller scan).
-
-Rollback keeps group user_version 1 and schedule user_version 3, using only additive tables.
-The previous schedule reader can still open/list. A runtime without schedule support leaves
-the schedule file unused; rollback does not erase pending events or acknowledgments.
+Use `agent-mesh group unread-events <group> --as-session <recipient>` and, after processing,
+`agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
+recipient-bound and restart-safe. Delivery is not read; read is not run completion.

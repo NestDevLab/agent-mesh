@@ -63,7 +63,7 @@ def next_local(trigger, after):
 def definition(raw, now):
     allowed = {'id', 'name', 'purpose', 'item_ref', 'trigger', 'harness', 'model_hint',
                'enabled', 'paused', 'owner', 'kind', 'reason', 'catchup_window',
-               'max_attempts', 'backoff_seconds', 'grace_seconds'}
+               'max_attempts', 'backoff_seconds', 'grace_seconds', 'event_wake_limit', 'event_window_seconds'}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise ValueError('unknown schedule field')
     value = dict(raw)
@@ -115,6 +115,9 @@ def definition(raw, now):
         finite(trigger['anchor'], 'anchor')
     else:
         text(trigger['source'], 'event source')
+        for field, default, low, high in [('event_wake_limit', 5, 1, 100), ('event_window_seconds', 3600, 60, 86400)]:
+            if type(value.get(field, default)) is not int or not low <= value.get(field, default) <= high:
+                raise ValueError('invalid ' + field)
     return value
 
 
@@ -210,12 +213,21 @@ class ScheduleStore:
         finally:
             db.close()
 
-    def add(self, raw, now=None):
+    def add(self, raw, now=None, *, groups=None):
         now = time.time() if now is None else finite(now, 'clock')
         value = definition(raw, now)
+        baseline = None
+        if value['trigger']['kind'] == 'event' and groups is not None:
+            from mesh_group_store import GroupActor
+            for group in groups.list_groups(GroupActor(manage=True), ledger_ref=value['item_ref']):
+                if any(link['ref'] == value['item_ref'] and link['lead'] for link in group['ledger_links']):
+                    baseline = (group['group_id'], groups.event_tail(GroupActor(manage=True), group['group_id']))
         with self.transaction(True) as db:
             db.execute('INSERT INTO entries VALUES (?, ?, 0)', (value['id'], json.dumps(value, sort_keys=True)))
             db.execute('INSERT INTO cursors VALUES (?, ?)', (value['id'], first_due(value, now)))
+            if baseline:
+                self._event_tables(db)
+                db.execute('INSERT INTO event_batches VALUES (?,?,?,0,0,NULL,NULL)', (value['id'], *baseline))
         return self.show(value['id'])
 
     @staticmethod
@@ -589,28 +601,50 @@ class ScheduleStore:
                 raise ValueError('schedule not found')
             return self._project_entry(db, row, limit)
 
+    @staticmethod
+    def _event_tables(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS event_batches (
+            entry_id TEXT PRIMARY KEY REFERENCES entries(id), group_id TEXT NOT NULL,
+            cursor INTEGER NOT NULL, wakes INTEGER NOT NULL, pending INTEGER NOT NULL,
+            last_event TEXT, reason TEXT)""")
+        db.execute("CREATE TABLE IF NOT EXISTS event_turn_ends (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), event_id TEXT NOT NULL, observed_at REAL NOT NULL)")
+
+    def baseline_events(self, identity, group_id, tail):
+        with self.transaction(True) as db:
+            self._event_tables(db)
+            db.execute('INSERT INTO event_batches VALUES (?,?,?,0,0,NULL,NULL) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor WHERE event_batches.group_id!=excluded.group_id', (identity, group_id, tail))
+
+    def record_event_end(self, key, session, event_id, now):
+        with self.transaction(True) as db:
+            self._event_tables(db)
+            run = db.execute("SELECT * FROM runs WHERE run_key=? AND origin='event'", (key,)).fetchone()
+            if run and run['state'] == 'delivered' and run['destination'] == session:
+                db.execute('INSERT OR IGNORE INTO event_turn_ends VALUES (?,?,?)', (key, event_id, now))
+
     def reserve_events(self, identity, group_id, events, now, reason=None, *, pending_count=None, last_event=None):
         """Only bookmarks live here; typed payload history belongs to the group."""
         with self.transaction(True) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS event_batches (
-                entry_id TEXT PRIMARY KEY REFERENCES entries(id), group_id TEXT NOT NULL,
-                cursor INTEGER NOT NULL, wakes INTEGER NOT NULL, pending INTEGER NOT NULL,
-                last_event TEXT, reason TEXT)""")
+            self._event_tables(db)
             row, value = self._entry(db, identity)
             old = db.execute('SELECT * FROM event_batches WHERE entry_id=?', (identity,)).fetchone()
-            cursor, wakes = (old['cursor'], old['wakes']) if old and old['group_id'] == group_id else (0, 0)
+            cursor = old['cursor'] if old and old['group_id'] == group_id else 0
+            window = value.get('event_window_seconds', 3600)
+            wakes, first = db.execute("SELECT count(*),min(created_at) FROM runs WHERE entry_id=? AND origin='event' AND created_at>?", (identity, now - window)).fetchone()
             events = [event for event in events if event['event']['item_ref'] == value['item_ref']]
             pending = [event for event in events if event['seq'] > cursor and not event['event']['receipt']
                        and event['event']['item_ref'] == value['item_ref']]
-            opened = db.execute("SELECT 1 FROM runs WHERE entry_id=? AND origin='event' AND state IN ('pending','dispatching','unknown','delivered')", (identity,)).fetchone()
+            opened = db.execute("""SELECT 1 FROM runs r WHERE entry_id=? AND origin='event' AND
+                (state IN ('pending','dispatching','unknown') OR (state='delivered' AND last_delivery+?>?
+                AND NOT EXISTS (SELECT 1 FROM event_turn_ends t WHERE t.run_key=r.run_key)))""",
+                (identity, value.get('grace_seconds', 3600), now)).fetchone()
             if row['retired'] or not value['enabled'] or value['kind'] != 'managed':
                 reason = 'inactive entry'
             elif value['paused']:
                 reason = 'paused'
             elif opened and not reason:
                 reason = 'waiting for open run confirmation or reconciliation'
-            elif wakes >= 5 and not reason:
-                reason = 'event wake limit: explicit reset required'
+            elif wakes >= value.get('event_wake_limit', 5) and not reason:
+                reason = 'event wake window: retry at ' + str(first + window)
             key = None
             remaining = len(pending) if pending_count is None else pending_count
             if pending and not reason:
@@ -623,9 +657,3 @@ class ScheduleStore:
                        (identity, group_id, cursor, wakes, remaining, last, reason))
             return key
 
-    def reset_event_limit(self, identity):
-        with self.transaction(True) as db:
-            self._entry(db, identity)
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_batches'").fetchone():
-                db.execute('UPDATE event_batches SET wakes=0,reason=NULL WHERE entry_id=?', (identity,))
-        return self.show(identity)

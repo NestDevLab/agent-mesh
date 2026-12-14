@@ -16,7 +16,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest='command', required=True)
     commands.add_parser('list', parents=[common])
-    for name in ('show', 'pause', 'resume', 'remove', 'run', 'reset-event-limit'):
+    for name in ('show', 'pause', 'resume', 'remove', 'run'):
         sub = commands.add_parser(name, parents=[common])
         sub.add_argument('id')
         if name == 'show':
@@ -43,11 +43,13 @@ def main():
                 raw = stream.read(65537)
         if len(raw) > 65536:
             raise ValueError('definition too large')
-        result = store.add(json.loads(raw))
+        from mesh_group_store import GroupStore
+        from pathlib import Path
+        import os
+        groups = GroupStore(os.environ.get('MESH_GROUPS_STATE') or Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'agent-mesh/groups')
+        result = store.add(json.loads(raw), groups=groups)
     elif args.command == 'confirm':
         result = store.confirm(args.run_key, args.session, args.evidence)
-    elif args.command == 'reset-event-limit':
-        result = store.reset_event_limit(args.id)
     elif args.command == 'run':
         result = {'run_key': store.run(args.id, args.request_id)}
     else:

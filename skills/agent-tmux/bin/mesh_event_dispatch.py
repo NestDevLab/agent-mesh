@@ -68,7 +68,7 @@ def attribution(ref, catalog, graph, active_items, parents=None):
     return (next(iter(candidates)), evidence) if candidates else (None, 'unattributed')
 
 
-def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None):
+def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None, registry=None):
     """Return true for facts consumed by item events, before role-wide exclusions."""
     if fact.get('kind') not in KINDS:
         return False
@@ -80,6 +80,11 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     if recorded is not None:
         if recorded['source_session'] != fact.get('ref') or recorded['source_revision'] != revision:
             raise ValueError('typed event source identity conflict')
+    timestamp = fact.get('timestamp')
+    at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
+    if registry is not None and fact.get('schedule_run_key'):
+        registry.record_event_end(fact['schedule_run_key'], fact.get('ref'), event_id, now)
+    if recorded is not None:
         return True  # Preserve original attribution/classification across catalog changes.
     items = {entry['item_ref'] for entry in entries}
     ref, evidence = attribution(fact.get('ref'), catalog, graph, items, parents)
@@ -87,18 +92,23 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
         return False
     diagnostics = state.setdefault('event_diagnostics', {})
     if not ref:
-        # Durable source identity and bounded untrusted payload, never a wake.
-        diagnostics.setdefault(event_id, {'reason': evidence, 'source': fact.get('ref'),
-                                          'untrusted': True, 'payload': str(fact.get('body', ''))[:512]})
-        return True
+        if set(diagnostics) - {'ambiguous', 'unattributed'}:
+            diagnostics = state['event_diagnostics'] = {reason: {'count': sum(r.get('reason') == reason for r in diagnostics.values()), 'recent': []}
+                for reason in ('ambiguous', 'unattributed')}
+        row = diagnostics.setdefault(evidence, {'count': 0, 'recent': []})
+        row['count'] += 1
+        row['recent'] = (row['recent'] + [event_id[:256]])[-16:]
+        return False
     actor = GroupActor(manage=True)
     leads = [g for g in groups.list_groups(actor, ledger_ref=ref)
              if any(link['ref'] == ref and link['lead'] for link in g['ledger_links'])]
     if len(leads) != 1:
         raise ValueError('turn event has no unique lead group')
     responsible = {claim['session'] for claim in active_responsibles(catalog, ref, now)}
-    timestamp = fact.get('timestamp')
-    at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
+    if registry is not None:
+        for entry in entries:
+            if entry['item_ref'] == ref:
+                registry.baseline_events(entry['id'], leads[0]['group_id'], groups.event_tail(actor, leads[0]['group_id']))
     groups.append_event(actor, leads[0]['group_id'], {
         'event_id': event_id, 'type': SOURCE, 'source_session': fact.get('ref'), 'item_ref': ref,
         'source_revision': revision, 'cause_run_key': fact.get('schedule_run_key'), 'time': at,
@@ -107,8 +117,8 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     return True
 
 
-def scan_events(config, registry, entries, groups, now, errors, reader):
-    reserved, cache, deadline = [], {}, time.monotonic() + 4
+def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None):
+    reserved, cache, deadline = [], {}, min(time.monotonic() + 4, deadline if deadline is not None else float('inf'))
     def bounded_reader(ref):
         if ref not in cache:
             if time.monotonic() >= deadline:
@@ -123,7 +133,10 @@ def scan_events(config, registry, entries, groups, now, errors, reader):
                 raise ValueError('no unique lead group')
             group = matches[0]['group_id']
             bookmark = registry.show(entry['id']).get('events', {})
-            cursor = bookmark.get('cursor', 0) if bookmark.get('group_id') == group else 0
+            if bookmark.get('group_id') != group:
+                registry.baseline_events(entry['id'], group, groups.event_tail(GroupActor(manage=True), group))
+                continue
+            cursor = bookmark['cursor']
             events = groups.events(GroupActor(manage=True), group, after=cursor, limit=1000,
                                    item_ref=entry['item_ref'], waking_only=True)
             pending_count, last_event = groups.event_summary(GroupActor(manage=True), group, entry['item_ref'], cursor)

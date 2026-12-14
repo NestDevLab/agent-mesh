@@ -678,3 +678,10 @@ class GroupStore:
             last = db.execute('SELECT envelope FROM typed_events WHERE ' + condition + ' ORDER BY seq DESC LIMIT 1',
                               (group_id, item_ref)).fetchone()
             return pending, last[0] if last else None
+
+    def event_tail(self, actor, group_id):
+        with self._transaction() as db:
+            self._require_group(db, group_id, actor, conversation=not actor.manage)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return 0
+            return db.execute('SELECT COALESCE(max(seq),0) FROM typed_events WHERE group_id=?', (group_id,)).fetchone()[0]
