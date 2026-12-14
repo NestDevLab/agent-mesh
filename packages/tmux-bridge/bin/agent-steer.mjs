@@ -53,7 +53,7 @@ async function steerCodex(threadId, text, timeout) {
       try {
         const { stdout } = await promisify(execFile)(process.execPath, [
           fileURLToPath(new URL("./session-writer-status.mjs", import.meta.url)),
-          "--agent", "codex", "--session", threadId, "--json",
+          "--agent", "codex", "--session", threadId, "--json", "--require-complete",
         ], { timeout, maxBuffer: 1024 * 1024 });
         ownership = JSON.parse(stdout);
       } catch {

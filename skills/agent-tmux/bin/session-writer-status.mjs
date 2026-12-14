@@ -3,7 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { waitForOwnedCodexThread } from "./codex-owned-pane.mjs";
@@ -18,6 +18,7 @@ const { values } = parseArgs({
     "owned-pane-pid": { type: "string" },
     cwd: { type: "string" },
     json: { type: "boolean", default: false },
+    "require-complete": { type: "boolean", default: false },
     "require-single": { type: "boolean", default: false },
     "require-free": { type: "boolean", default: false },
     "require-kind": { type: "string" },
@@ -30,7 +31,7 @@ const { values } = parseArgs({
 
 if (values.help) {
   console.log(`Usage:
-  session-writer-status.mjs --agent codex|claude --session <ID> [--json]
+  session-writer-status.mjs --agent codex|claude --session <ID> [--json] [--require-complete]
   session-writer-status.mjs --agent claude --session <ID> --require-single
   session-writer-status.mjs --agent claude --session <ID> --require-free
   session-writer-status.mjs --agent claude --session <ID> --require-kind claude-desktop
@@ -62,23 +63,27 @@ const codexOwnership = agent === "codex" ? detectCodexWriters(sessionId) : undef
 const writers = codexOwnership?.writers ?? claudeOwnership.writers;
 const result = agent === "claude"
   ? { agent, sessionId, state: claudeOwnership.state, writers, discovery: claudeOwnership.discovery }
-  : { agent, sessionId, writers, discovery: { complete: codexOwnership.complete } };
+  : { agent, sessionId, writers, ...(values["require-complete"] ? { discovery: { complete: codexOwnership.complete } } : {}) };
 
 if (values.json) console.log(JSON.stringify(result));
 else for (const writer of writers) console.log(`${writer.kind}\t${writer.pid}`);
 
+if (values["require-complete"] && agent === "codex" && !codexOwnership.complete) {
+  fail(`session ${sessionId} ownership is unknown; writer inventory is incomplete`, 5);
+}
+
 if (values["require-free"] && (
-  agent === "codex" ? writers.length > 0 || !codexOwnership.complete : claudeOwnership?.state !== "free"
+  agent === "codex" ? writers.length > 0 : claudeOwnership?.state !== "free"
 )) {
   fail(
-    (claudeOwnership?.state === "unknown" || codexOwnership?.complete === false)
-      ? `session ${sessionId} ownership is unknown; refusing resume because writer inventory is incomplete`
+    claudeOwnership?.state === "unknown"
+      ? `session ${sessionId} ownership is unknown; refusing resume because Claude inventory is incomplete`
       : `session ${sessionId} already has writer(s): ${summarize(writers)}`,
-    (claudeOwnership?.state === "unknown" || codexOwnership?.complete === false) ? 5 : 4,
+    claudeOwnership?.state === "unknown" ? 5 : 4,
   );
 }
 
-if (values["require-single"] && (writers.length !== 1 || codexOwnership?.complete === false || (agent === "claude" && !claudeOwnership.discovery.complete))) {
+if (values["require-single"] && (writers.length !== 1 || (agent === "claude" && !claudeOwnership.discovery.complete))) {
   fail(`session ${sessionId} must have exactly one known writer; found ${summarize(writers)}`, 4);
 }
 
@@ -104,10 +109,6 @@ if (agent === "claude" && claudeOwnership.state === "unknown" && !values["requir
   fail(`session ${sessionId} ownership is unknown; Claude inventory is incomplete`, 5);
 }
 
-if (agent === "codex" && !codexOwnership.complete) {
-  fail(`session ${sessionId} ownership is unknown; writer inventory is incomplete`, 5);
-}
-
 if (values["require-monitor-inbox"]) {
   const inbox = resolve(values["require-monitor-inbox"]);
   const watchers = detectMonitorInboxWatchers(inbox);
@@ -124,6 +125,8 @@ function detectCodexWriters(id) {
   catch { return { writers, complete: false }; }
   const codexHome = process.env.CODEX_HOME || `${process.env.HOME || ""}/.codex`;
   const lockPath = resolve(codexHome, "thread-writer-locks", `${id}.lock`);
+  try { lstatSync(lockPath); }
+  catch (error) { return { writers, complete: error.code === "ENOENT" }; }
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
     let argv;

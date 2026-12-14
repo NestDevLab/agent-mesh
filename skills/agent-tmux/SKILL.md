@@ -632,7 +632,9 @@ listeners. Explicit `CODEX_REMOTE_SOCK` overrides retain precedence, including
 an empty value that disables attachment.
 
 For an existing session, use `agent-session.sh --agent codex writer-status
-<SESSION_ID> --json` to inspect the local owner. A CLI writer plus steer exit 80
+<SESSION_ID> --json` to inspect the local owner. For a completeness check, use
+`node "$BIN/session-writer-status.mjs" --agent codex --session <SESSION_ID>
+--json --require-complete`; incomplete discovery exits 5. A CLI writer plus steer exit 80
 identifies the standalone case; persisted `interrupted` history alone does not
 prove it is idle. `--steer-or-queue` propagates exits 80 and 81 without a queue,
 resume, second writer, or delivery receipt. Wait for the existing pane to become
