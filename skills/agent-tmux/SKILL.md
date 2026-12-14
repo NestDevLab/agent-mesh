@@ -432,9 +432,20 @@ then `kill` the target and launch again; never resend into it. A Codex session
 served by an app-server (`--remote`) holds no thread lock, so only the view is
 checked there.
 
-`REPLY-NOT-EXTRACTED` on stderr with exit `0` means the turn finished but its
-text could not be read back, usually because a long reply pushed the prompt off
-the pane. Read it with `agent-read.sh --full`; do not resend.
+For Codex, `agent-send.sh` prints the final message recorded in the thread's
+rollout, because the pane shows only the last screen of a long reply.
+`REPLY-FROM-PANE` on stderr means no recorded reply was proven to answer this
+send, so the pane text may be incomplete. The proof is the thread lock held by
+the pane, so sessions served by an app-server (`--remote`) always take this path. `REPLY-NOT-EXTRACTED` with exit `0`
+means the turn finished but no text was found. Do not resend. `agent-read.sh`
+shows only the visible screen and cannot recover the rest: take the `threadId`
+from `bridge-launch-record.py show` (above) and read the last finished turn,
+after checking that it is yours:
+
+```bash
+grep -h '"task_complete"' "${CODEX_HOME:-$HOME/.codex}"/sessions/*/*/*/rollout-*"$THREAD_ID".jsonl \
+  | tail -n 1 | jq -r .payload.last_agent_message
+```
 
 ```bash
 state=$($BIN/agent-wait.sh --agent claude "$TARGET" --timeout 300 --poll 8 --stall 180)

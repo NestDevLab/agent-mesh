@@ -1,33 +1,40 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import type { AuthInfo, McpHttpHandler } from "@modelcontextprotocol/server";
+import { createHash } from "node:crypto";
+import type { McpHttpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AgentSessionSummary } from "../adapters/agent-session-provider.js";
 import { requireCloudflareAccess, type CloudflareAccessRequestAuthenticator } from "./cloudflare-access.js";
-import { agentSessionGetSchema, agentSessionsListSchema, MeshMcpFacade, type MeshMcpHttpOptions, type MeshMcpOptions } from "./mesh-mcp.js";
+import { agentSessionGetSchema, agentSessionsListSchema, isMeshMcpPrincipal, MeshMcpFacade, type MeshMcpHttpOptions, type MeshMcpOptions } from "./mesh-mcp.js";
 import { MeshReadError } from "./mesh-read-error.js";
+import { assertPlexusAssertion, readPlexusWithAccess } from "./plexus-access.js";
+import { createPager } from "./plexus-cursor.js";
+import { graphChangesQuery, graphSnapshotQuery } from "./plexus-graph.js";
 import { plexusLedgerSessionsSchema, plexusWorkItemsSchema, readPlexusLedgerSessions, readPlexusWorkItems } from "./plexus-ledger.js";
 
 export const PLEXUS_BROWSER_PATH = "/api/plexus/v1";
+const graphPath = `${PLEXUS_BROWSER_PATH}/graph`;
+const graphChangesPath = `${graphPath}/changes`;
 const workItemsPath = `${PLEXUS_BROWSER_PATH}/work-items`;
 const ledgerSessionsPath = `${workItemsPath}/sessions`;
 const sessionsPath = `${PLEXUS_BROWSER_PATH}/sessions`;
 const sessionDetailPath = /^\/api\/plexus\/v1\/sessions\/([^/]+)$/;
 
 export function isPlexusBrowserReadPath(path: string): boolean {
-  return path === workItemsPath || path === ledgerSessionsPath || path === sessionsPath || sessionDetailPath.test(path);
+  return path === graphPath || path === graphChangesPath ||
+    path === workItemsPath || path === ledgerSessionsPath || path === sessionsPath || sessionDetailPath.test(path);
 }
 
 const cursor = z.string().min(1).max(4096).optional();
 const pageSize = (max: number, defaultSize: number) => z.string().regex(/^[1-9][0-9]{0,2}$/)
   .transform(Number).pipe(z.number().max(max)).optional().transform(value => value ?? defaultSize);
+const jsonQuery = z.string().transform((value, ctx) => {
+  try { return JSON.parse(value) as unknown; }
+  catch {
+    ctx.addIssue({ code: "custom", message: "Invalid JSON query parameter" });
+    return z.NEVER;
+  }
+});
 const workQuery = plexusWorkItemsSchema.omit({ view: true, format: true }).extend({
-  filter: z.string().transform((value, ctx) => {
-    try { return JSON.parse(value) as unknown; }
-    catch {
-      ctx.addIssue({ code: "custom", message: "Invalid JSON filter" });
-      return z.NEVER;
-    }
-  }).pipe(plexusWorkItemsSchema.shape.filter).optional(),
+  filter: jsonQuery.pipe(plexusWorkItemsSchema.shape.filter).optional(),
   sort: z.string().transform(value => value.split(",")).pipe(plexusWorkItemsSchema.shape.sort.unwrap()).optional(),
   include_closed: z.enum(["true", "false"]).transform(value => value === "true").optional(),
   limit: pageSize(200, 100), cursor
@@ -35,6 +42,16 @@ const workQuery = plexusWorkItemsSchema.omit({ view: true, format: true }).exten
 const ledgerSessionsQuery = plexusLedgerSessionsSchema.extend({ limit: pageSize(100, 25), cursor }).strict();
 const sessionListQuery = agentSessionsListSchema.extend({ limit: pageSize(100, 25), cursor }).strict();
 const sessionDetailQuery = agentSessionGetSchema.omit({ session_id: true }).partial().strict();
+
+const selection = jsonQuery.optional();
+const digit = (pattern: RegExp) => z.string().regex(pattern).transform(Number).optional();
+const snapshotQuery = z.strictObject({
+  workspace_id: z.string().optional(), refs: selection, sessions: selection,
+  limit: digit(/^[1-9][0-9]{0,2}$/), depth: digit(/^[0-2]$/)
+}).pipe(graphSnapshotQuery);
+const changesQuery = z.strictObject({
+  workspace_id: z.string().optional(), refs: selection, cursor: z.string(), limit: digit(/^[1-9][0-9]{0,2}$/)
+}).pipe(graphChangesQuery);
 
 const workItem = z.object({
   ref: z.string(), title: z.string().nullable(), status: z.string().nullable(), state: z.string().nullable(),
@@ -55,6 +72,7 @@ const errors = {
   not_found: [404, "Session or route not found."],
   method_not_allowed: [405, "This route accepts GET."],
   cursor_stale: [409, "Cursor is stale or incompatible. Restart from the first page."],
+  snapshot_too_large: [422, "Graph exceeds the snapshot limit. Narrow the selection or reduce the depth."],
   rate_limited: [429, "Read rate limit exceeded."],
   unavailable: [503, "Plexus data is unavailable."]
 } as const;
@@ -63,8 +81,10 @@ function json(body: object, status = 200, headers?: Record<string, string>): Res
   return Response.json({ version: 1, ...body }, { status, headers: { "cache-control": "no-store", ...headers } });
 }
 
-function problem(code: keyof typeof errors): Response {
-  const [status, message] = errors[code];
+function problem(code: keyof typeof errors, path?: string): Response {
+  const [status, defaultMessage] = errors[code];
+  const message = code === "cursor_stale" && path === graphChangesPath
+    ? "Cursor is stale or incompatible. Fetch a new graph snapshot." : defaultMessage;
   return json({ error: { code, message } }, status, status === 405 ? { allow: "GET" } : undefined);
 }
 
@@ -76,44 +96,6 @@ function parseQuery<S extends z.ZodType>(schema: S, url: URL): z.output<S> {
   const parsed = schema.safeParse(query);
   if (!parsed.success) throw new MeshReadError("invalid_query");
   return parsed.data;
-}
-
-const cursorPayload = z.tuple([z.string(), z.string().optional()]);
-
-/** The boot-local key also invalidates old cursors across gateway restarts. */
-function createPager() {
-  const key = randomBytes(32);
-  return (principal: MeshMcpOptions["principal"], path: string, query: object, token?: string) => {
-    const scope = createHash("sha256").update(JSON.stringify([principal, path, query])).digest();
-    let previous: z.output<typeof cursorPayload> | undefined;
-    if (token !== undefined) {
-      try {
-        const bytes = Buffer.from(token, "base64url");
-        if (bytes.length <= 28 || bytes.toString("base64url") !== token) throw new Error();
-        const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
-        cipher.setAAD(scope);
-        cipher.setAuthTag(bytes.subarray(12, 28));
-        const plain = Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]);
-        previous = cursorPayload.parse(JSON.parse(plain.toString("utf8")));
-      } catch {
-        throw new MeshReadError("cursor_stale");
-      }
-    }
-    return {
-      position: previous?.[0],
-      checkRevision(revision: string | undefined) {
-        if (previous !== undefined && previous[1] !== revision) throw new MeshReadError("cursor_stale");
-      },
-      next(position: string | null, revision?: string): string | null {
-        if (position === null) return null;
-        const nonce = randomBytes(12);
-        const cipher = createCipheriv("aes-256-gcm", key, nonce);
-        cipher.setAAD(scope);
-        const body = Buffer.concat([cipher.update(JSON.stringify(revision === undefined ? [position] : [position, revision])), cipher.final()]);
-        return Buffer.concat([nonce, cipher.getAuthTag(), body]).toString("base64url");
-      }
-    };
-  };
 }
 
 function sessionView(session: AgentSessionSummary) {
@@ -168,6 +150,13 @@ async function sessionDetail(options: MeshMcpOptions, facade: MeshMcpFacade, url
 }
 
 async function readView(options: MeshMcpOptions, pageFor: ReturnType<typeof createPager>, url: URL, path: string) {
+  if (path === graphPath || path === graphChangesPath) {
+    const reads = options.plexusGraphReads;
+    if (reads === undefined) throw new MeshReadError("unavailable");
+    return path === graphPath
+      ? reads.snapshot(options, parseQuery(snapshotQuery, url))
+      : reads.changes(options, parseQuery(changesQuery, url));
+  }
   const facade = new MeshMcpFacade(options);
   if (path === workItemsPath) {
     const { cursor, ...query } = parseQuery(workQuery, url);
@@ -216,47 +205,33 @@ async function readView(options: MeshMcpOptions, pageFor: ReturnType<typeof crea
   return sessionDetail(options, facade, url, sessionDetailPath.exec(path)![1]!);
 }
 
-function expired(auth: AuthInfo): boolean {
-  return typeof auth.expiresAt !== "number" || !Number.isFinite(auth.expiresAt) || auth.expiresAt <= Date.now() / 1000;
-}
-
 export function createPlexusBrowserHandler(
   options: MeshMcpHttpOptions,
   authenticator: CloudflareAccessRequestAuthenticator
 ): Pick<McpHttpHandler, "fetch"> {
   const pageFor = createPager();
-  const handler = requireCloudflareAccess<Pick<McpHttpHandler, "fetch">>({
+  return requireCloudflareAccess<Pick<McpHttpHandler, "fetch">>({
     async fetch(request, requestOptions) {
       const auth = requestOptions?.authInfo;
-      if (auth === undefined || expired(auth)) return problem("authentication_required");
       const url = new URL(request.url);
       const path = url.pathname;
-      if (!isPlexusBrowserReadPath(path)) return problem("not_found");
-      if (request.method !== "GET") return problem("method_not_allowed");
-      const resolve = async () => {
-        try { return await options.resolvePrincipal(auth, request); }
-        catch { throw new MeshReadError("denied"); }
-      };
       try {
-        const principal = await resolve();
-        const admitted = JSON.stringify(principal);
-        const scoped = { ...options, principal };
-        let response: Response;
-        try { response = json(await readView(scoped, pageFor, url, path)); }
-        catch (error) { response = problem(error instanceof MeshReadError ? error.code : "unavailable"); }
-        if (expired(auth)) return problem("authentication_required");
-        if (JSON.stringify(await resolve()) !== admitted) return problem("denied");
-        if (expired(auth)) return problem("authentication_required");
-        return response;
+        assertPlexusAssertion(auth);
+        if (!isPlexusBrowserReadPath(path)) return problem("not_found");
+        if (request.method !== "GET") return problem("method_not_allowed");
+        const resolvePrincipal = async () => {
+          try {
+            const principal = await options.resolvePrincipal(auth, request);
+            if (isMeshMcpPrincipal(principal)) return principal;
+          } catch { /* Do not expose binding errors. */ }
+          throw new MeshReadError("denied");
+        };
+        const principal = await resolvePrincipal();
+        return await readPlexusWithAccess({ auth, resolvePrincipal }, principal, async () =>
+          json(await readView({ ...options, principal }, pageFor, url, path)));
       } catch (error) {
-        return problem(error instanceof MeshReadError ? error.code : "unavailable");
+        return problem(error instanceof MeshReadError ? error.code : "unavailable", path);
       }
     }
-  }, authenticator);
-  const fetch = handler.fetch;
-  handler.fetch = async (request) => {
-    const response = await fetch(request);
-    return response.status === 401 ? problem("authentication_required") : response;
-  };
-  return handler;
+  }, authenticator, undefined, () => problem("authentication_required"));
 }

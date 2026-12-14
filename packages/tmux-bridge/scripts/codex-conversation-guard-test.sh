@@ -40,7 +40,7 @@ CONF
 export AGENT_MESH_AGENTS_DIR="$WORKDIR/agents"
 
 cat > "$WORKDIR/fake-codex.py" <<'PY'
-import os, select, sys, termios, textwrap, time, tty, uuid
+import datetime, json, os, re, select, sys, termios, textwrap, time, tty, uuid
 
 view, text, log = sys.argv[1], "", []
 lock = None
@@ -54,7 +54,21 @@ def hold(age_ms):
     name = "-".join([digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:]])
     if lock:
         lock.close()
+    os.makedirs(os.path.join(os.environ["CODEX_HOME"], "sessions"), exist_ok=True)
     lock = open(os.path.join(os.environ["CODEX_HOME"], "thread-writer-locks", name + ".lock"), "w")
+
+
+def record(prompt, reply):
+    thread = os.path.basename(lock.name)[:-5]
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    tail = uuid.uuid4().hex[13:]
+    turn = str(uuid.UUID(f"{time.time_ns() // 1_000_000:012x}7{tail}"))
+    events = [{"type": "item_completed", "turn_id": turn,
+               "item": {"type": "UserMessage", "content": [{"type": "text", "text": prompt}]}},
+              {"type": "task_complete", "turn_id": turn, "last_agent_message": reply}]
+    with open(os.path.join(os.environ["CODEX_HOME"], "sessions", f"rollout-{thread}.jsonl"), "a") as out:
+        for payload in events:
+            out.write(json.dumps({"timestamp": stamp.replace("+00:00", "Z"), "type": "event_msg", "payload": payload}) + "\n")
 
 
 def draw(working=False):
@@ -71,6 +85,9 @@ def draw(working=False):
     else:
         rows = log + (["• Working (1s • esc to interrupt)"] if working else [])
         rows += ["─" * 70, "› " + (text or "Ask Codex to do anything"), "─" * 70, "  gpt-test · ~/project"]
+    if len(rows) > 24:
+        # The real TUI pins the last prompt above the visible end of its reply.
+        rows = [next(row for row in reversed(log) if row.startswith("› "))] + rows[-23:]
     sys.stdout.write("\033[2J\033[H" + "\r\n".join(rows))
     sys.stdout.flush()
 
@@ -82,9 +99,23 @@ def submit():
     for number, line in enumerate(text.split("\n")):
         line = "• " + line[2:] if line.startswith("- ") else line
         log.extend(textwrap.wrap(line, 76, initial_indent="  " if number else "› ", subsequent_indent="  "))
-    text = ""
+    prompt, text = text, ""
     draw(working=True)
     time.sleep(2.5)
+    token = re.search(r"\[MESH:([0-9a-f]{16})\]", prompt)
+    if "unrecorded" in prompt:
+        if token:
+            log.extend(["", f"• [[R:{token[1]}]]pane only[[/R:{token[1]}]]", ""])
+            return
+    elif "long answer" in prompt:
+        rows = [f"answer row {n}" for n in range(40)]
+        if token:
+            rows = [f"[[R:{token[1]}]]" + rows[0], *rows[1:], f"[[/R:{token[1]}]]"]
+        log.extend(["• " + rows[0], *("  " + row for row in rows[1:])])
+        record(prompt, "\n".join(rows))
+    else:
+        record(prompt, "RECORDED REPLY\n\n    indented line")
+        record("A later turn", "LATER REPLY")
     log.extend(["", "• GUARD REPLY", ""])
 
 
@@ -135,18 +166,47 @@ grep -q 'CODEX_NO_REMOTE.*no steer, not visible in Desktop' "$WORKDIR/launch.err
 set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ ! -s "$OTHER_LOG" ]] || fail "prompt was written into another conversation"
 [[ "$status" -eq 0 ]] || fail "send after a trust dialog exited $status: $(cat "$WORKDIR/err")"
-[[ "$output" == *"GUARD REPLY"* ]] || fail "wrapped prompt lost the reply: '$output'"
+[[ "$output" == *"RECORDED REPLY"* ]] || fail "wrapped prompt lost the reply: '$output'"
 [[ "$output" != *"echo wraps"* ]] || fail "prompt echo leaked into the reply"
 set +e; output="$(send "$target" "Second prompt" 2>"$WORKDIR/err")"; status=$?; set -e
-[[ "$status" -eq 0 && "$output" == *"GUARD REPLY"* ]] || fail "second send to the same conversation exited $status: $(cat "$WORKDIR/err")"
+[[ "$status" -eq 0 && "$output" == *"RECORDED REPLY"* ]] || fail "second send to the same conversation exited $status: $(cat "$WORKDIR/err")"
 
 # A multi-line brief is one message, and its rendered list stays out of the reply.
 : > "$OWN_LOG"
 brief=$'Change one value.\n\nRules:\n- use only this folder\n- answer with one line'
 set +e; output="$(send "$target" "$brief" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$(wc -l < "$OWN_LOG")" -eq 1 ]] || fail "multi-line brief was split into several messages: $(cat "$OWN_LOG")"
-[[ "$status" -eq 0 && "$output" == *"GUARD REPLY"* && "$output" != *"this folder"* ]] \
+[[ "$status" -eq 0 && "$output" == *"RECORDED REPLY"* && "$output" != *"this folder"* ]] \
     || fail "multi-line brief exited $status with reply '$output'"
+
+# A brief taller than the pane scrolls its own echo away. The reply comes from
+# the thread's rollout.
+printf -v lines 'line %s of the brief\n' $(seq 40)
+set +e; output="$(send "$target" "Tall brief"$'\n'"$lines" 2>"$WORKDIR/err")"; status=$?; set -e
+[[ "$status" -eq 0 && "$output" == $'RECORDED REPLY\n\n    indented line' ]] \
+    || fail "tall brief exited $status with reply '$output': $(cat "$WORKDIR/err")"
+[[ "$(cat "$WORKDIR/err")" != *REPLY-* ]] || fail "a collected reply was reported as missing"
+
+# Text read from the pane is flagged, with and without result markers.
+set +e; output="$(send "$target" "Tall unrecorded brief"$'\n'"$lines" 2>"$WORKDIR/err")"; status=$?; set -e
+[[ "$status" -eq 0 && "$output" != *"RECORDED REPLY"* && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
+    || fail "pane fallback exited $status without a warning: $(cat "$WORKDIR/err")"
+set +e
+output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id pane --result-token fedcba9876543210 \
+    "$target" "A correlated unrecorded turn" 30 2>"$WORKDIR/err")"; status=$?
+set -e
+[[ "$status" -eq 0 && "$output" == "pane only" && "$(cat "$WORKDIR/err")" == *REPLY-FROM-PANE* ]] \
+    || fail "correlated pane fallback exited $status with '$output': $(cat "$WORKDIR/err")"
+
+# A reply taller than the pane is returned whole, with and without result markers.
+answer="$(seq -f 'answer row %g' 0 39)"
+set +e; output="$(send "$target" "Give a long answer" 2>"$WORKDIR/err")"; status=$?; set -e
+[[ "$status" -eq 0 && "$output" == "$answer" ]] || fail "long reply was truncated: exit $status, '$output'"
+set +e
+output="$("$BIN/agent-send.sh" --quiet --agent codex --correlation-id long --result-token 0123456789abcdef \
+    "$target" "Give a correlated long answer" 30 2>"$WORKDIR/err")"; status=$?
+set -e
+[[ "$status" -eq 0 && "$output" == "$answer" ]] || fail "correlated long reply exited $status: $(cat "$WORKDIR/err")"
 
 # Views that are not a conversation receive neither the paste nor a submit key.
 for view in trust center locked; do
@@ -170,4 +230,4 @@ set +e; output="$(send "$target" 2>&1)"; status=$?; set -e
 set +e; output="$(send guard-untr 2>&1)"; status=$?; set -e
 [[ "$status" -eq 1 && "$output" == *"not found"* ]] || fail "prefix resolved to a live target: exit $status ($output)"
 
-echo "PASS: Codex prompts reach only the conversation their launch opened"
+echo "PASS: Codex prompts reach only the conversation their launch opened, and their replies are collected"

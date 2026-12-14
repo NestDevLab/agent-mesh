@@ -386,6 +386,10 @@ test("removing one alias invalidates the identity; only the final alias emits re
     const last = await query(state, "changes", { sinceCursor: first.cursor, scope: scopeA });
     assert.deepEqual(last.events.map(item => item.type), ["session.removed"]);
     assert.notEqual(first.events[0].eventId, last.events[0].eventId);
+
+    await ok(state, ["add", "--agent", "codex", "--tmux-target", "returned-codex", "--cwd", "/work/space-a/app", "--runtime-uuid", CODEX]);
+    const returned = await query(state, "changes", { sinceCursor: last.cursor, scope: scopeA });
+    assert.deepEqual(returned.events.map(item => item.type), ["session.created"]);
   } finally { await rm(state, { recursive: true, force: true }); }
 });
 

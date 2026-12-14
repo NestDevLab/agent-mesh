@@ -36,7 +36,7 @@ function authInfo(selector) {
   const kind = selector === service ? "service" : "user";
   return {
     token: "t", clientId: selector, scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 60,
-    extra: { cloudflareAccessIdentity: { kind, selector, subject: selector } }
+    extra: { cloudflareAccessAlgorithm: "RS256", cloudflareAccessIdentity: { kind, selector, subject: selector } }
   };
 }
 

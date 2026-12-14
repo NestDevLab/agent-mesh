@@ -1,6 +1,7 @@
 import { createPlexusBrowserHandler, isPlexusBrowserReadPath } from "./plexus-browser.js";
 import { AuthorizationJournal } from "./authorization-journal.js";
-import { isPlexusServicePrincipal, ShellPlexusLedgerReader, validLedgerReadGrants, type PlexusLedgerConfig } from "./plexus-ledger.js";
+import { isPlexusReadTool, isPlexusServicePrincipal, ShellPlexusLedgerReader, validLedgerReadGrants, type PlexusLedgerConfig } from "./plexus-ledger.js";
+import { PlexusGraphReads } from "./plexus-graph.js";
 import { MaintenanceAdmission } from "./maintenance-admission.js";
 import { createOikumaPlexusHandler } from "./oikuma-plexus-profile.js";
 import { WorkspaceWorkerRouter, type WorkspaceWorkerRoute } from "./workspace-worker.js";
@@ -174,7 +175,9 @@ export async function startMeshMcpServer(env = process.env): Promise<() => Promi
     })),
     ...sendTargets,
     taskCoordinator,
-    ...(plexusLedgerReader === undefined ? {} : { plexusLedgerReader }),
+    ...(plexusLedgerReader === undefined ? {} : {
+      plexusLedgerReader, plexusGraphReads: new PlexusGraphReads(plexusLedgerReader)
+    }),
     ...(workspaceWorkers === undefined ? {} : { workspaceWorkers }),
     ...(sessionRegistry === undefined ? {} : { sessionRegistry }),
     rateLimiter: new FixedWindowMeshMcpRateLimiter(),
@@ -676,7 +679,7 @@ export function validateBinding(
       binding.kind !== "service" || !binding.ledgerReadGrants?.length || !binding.allowedTools.length)) ||
     (isPlexusServicePrincipal(binding) && (
       (binding.allowedGoogleAccounts !== undefined && binding.allowedGoogleAccounts.length > 0) ||
-      binding.allowedTools.some(tool => tool !== "mesh_plexus_work_items" && tool !== "mesh_plexus_ledger_sessions"))) ||
+      binding.allowedTools.some(tool => !isPlexusReadTool(tool)))) ||
     (binding.allowedGoogleAccounts !== undefined &&
       (!Array.isArray(binding.allowedGoogleAccounts) ||
         binding.allowedGoogleAccounts.some((value) => value !== "work" && value !== "personal")))

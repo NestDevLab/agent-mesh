@@ -9,6 +9,12 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { MeshReadError } from "./mesh-read-error.js";
 import type { MeshMcpOptions, MeshMcpPrincipal } from "./mesh-mcp.js";
+import type { ExactGraphScope, GraphOperation, PlexusGraphReader } from "./plexus-graph.js";
+
+export const PLEXUS_GRAPH_TOOLS = ["mesh_plexus_subgraph", "mesh_plexus_changes"] as const;
+export function isPlexusReadTool(tool: MeshMcpPrincipal["allowedTools"][number]): boolean {
+  return tool === "mesh_plexus_work_items" || tool === "mesh_plexus_ledger_sessions" || PLEXUS_GRAPH_TOOLS.some(value => value === tool);
+}
 
 const SESSION = /^(?:(?:codex|claude):[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|claude-cloud:[a-z][a-z0-9-]{0,63}:(?:session|cse)_[A-Za-z0-9]{1,128})$/i;
 const exec = promisify(execFile);
@@ -52,8 +58,7 @@ export interface LedgerReadGrant {
 export function isPlexusServicePrincipal(principal: Pick<MeshMcpPrincipal,
   "kind" | "allowedTools" | "ledgerReadGrants" | "plexusLedgerReadDelegate">): boolean {
   return principal.kind === "service" && (principal.plexusLedgerReadDelegate === true ||
-    principal.ledgerReadGrants !== undefined || principal.allowedTools.some(tool =>
-      tool === "mesh_plexus_work_items" || tool === "mesh_plexus_ledger_sessions"));
+    principal.ledgerReadGrants !== undefined || principal.allowedTools.some(isPlexusReadTool));
 }
 export interface PlexusLedgerConfig { bridgeRoot: string; ownerPrincipalId?: string; timeoutMs?: number; maxResultBytes?: number; viewConfig?: string }
 export interface PlexusLedgerReader {
@@ -84,7 +89,7 @@ export function validLedgerReadGrants(value: unknown, workspaces: readonly strin
     return true;
   });
 }
-export class ShellPlexusLedgerReader implements PlexusLedgerReader {
+export class ShellPlexusLedgerReader implements PlexusLedgerReader, PlexusGraphReader {
   private readonly config: PlexusLedgerConfig;
   private readonly run: (file: string, args: string[], input?: string) => Promise<string>;
   constructor(config: PlexusLedgerConfig,
@@ -103,6 +108,12 @@ export class ShellPlexusLedgerReader implements PlexusLedgerReader {
         !Number.isSafeInteger(config.maxResultBytes ?? 128 * 1024 * 1024) ||
         (config.maxResultBytes ?? 128 * 1024 * 1024) < 1024 ||
         (config.maxResultBytes ?? 128 * 1024 * 1024) > 256 * 1024 * 1024) throw new Error("Invalid Plexus reader configuration.");
+  }
+  async readGraph(operation: GraphOperation, input: object, scope: ExactGraphScope): Promise<unknown> {
+    const output = await this.run(process.execPath, [
+      join(this.config.bridgeRoot, "mesh-graph.mjs"), "query", operation, "--input", "-"
+    ], JSON.stringify({ ...input, scope }));
+    return JSON.parse(output) as unknown;
   }
   async read(operation: "items" | "ledger-sessions", input: Row, grant: LedgerReadGrant): Promise<Row> {
     const core = await import(pathToFileURL(join(this.config.bridgeRoot, "plexus.mjs")).href) as Core;

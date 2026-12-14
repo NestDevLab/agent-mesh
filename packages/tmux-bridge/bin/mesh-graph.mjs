@@ -34,6 +34,7 @@ import * as plexus from "./plexus.mjs";
 import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId, claimState } from "./session-catalog.mjs";
 
 import { linkTargets, successor, verifyLinks } from "./session-links.mjs";
+import { withReplaySnapshot } from "./replay-snapshot.mjs";
 
 const REGISTRY_SCHEMA = "agent-mesh.session-registry.v1";
 const ORIGINS = new Set(["human", "desktop-task", "bridge-worker", "subagent", "automation", "cloud"]);
@@ -1014,7 +1015,7 @@ function purgeNode(statePath, options) {
   const id = requiredSingleLine(options.id, "--id");
   return mutate(statePath, (graph) => {
     if (!graph.nodes.some((node) => node.id === id)) throw new Error(`node not found: ${id}`);
-    return { graph, event: event("node.purged", { id }), result: { node: { id }, changed: true } };
+    return { graph, event: event("node.purged", { id, purgeEventId: randomUUID() }), result: { node: { id }, changed: true } };
   });
 }
 
@@ -1158,6 +1159,13 @@ function findEventEnd(statePath, id) {
 
 function* readEvents(statePath, offset = 0) {
   for (const record of readEventRecords(statePath, offset)) yield record.event;
+}
+
+function* readNumberedChanges(statePath, watermark) {
+  for (const item of readEvents(statePath)) {
+    if (!Number.isSafeInteger(item.seq) || item.seq < 1) throw new Error("numbered graph required for replay");
+    if (item.seq > watermark) yield item;
+  }
 }
 
 function* readEventRecords(statePath, offset = 0) {
@@ -1783,7 +1791,7 @@ function runQuery(statePath, name, options, profile) {
   let input = {};
   if (options.input !== undefined) {
     try {
-      input = JSON.parse(options.input);
+      input = JSON.parse(options.input === "-" ? readFileSync(0, "utf8") : options.input);
     } catch {
       throw new Error("--input must be a JSON object");
     }
@@ -1813,9 +1821,24 @@ function runQuery(statePath, name, options, profile) {
   if (name === "changes") {
     // Quiet head uses the existing validated checkpoint, never a second cache.
     if (query.initial !== undefined) return plexus.changes(loadGraph(statePath), [], query, scope);
+    if (scope?.exact) {
+      return withReplaySnapshot(join(statePath, "snapshot.json"), GRAPH_SCHEMA, graph => {
+        if (graph?.unnumbered) throw new Error("numbered graph required for replay");
+        const events = readNumberedChanges(statePath, graph?.lastSeq || 0);
+        return plexus.changes(graph, events, query, scope);
+      });
+    }
     const snapshot = readSnapshot(statePath);
     const events = tailEvents([...readEvents(statePath)], snapshot?.lastEventId);
     return plexus.changes(snapshot?.graph || null, events, query, scope);
+  }
+  if (name === "subgraph" && query.includeCursor === true) {
+    const graph = loadGraph(statePath);
+    if (graph.unnumbered || !graph.migrated) throw new Error("numbered graph required for replay");
+    const result = plexus.subgraph(graph, query, scope);
+    if (result.tooLarge) return result;
+    const snapshot = scope?.exact ? { ...query, members: result.sessions.map(session => session.sessionId) } : undefined;
+    return { ...result, cursor: plexus.changes(graph, [], { initial: "head", snapshot }, scope).cursor };
   }
   const handler = QUERIES[name];
   if (!handler) throw new Error(`unknown query '${name}'`);

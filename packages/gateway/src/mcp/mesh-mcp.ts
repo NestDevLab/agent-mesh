@@ -1,5 +1,7 @@
 import { MeshReadError } from "./mesh-read-error.js";
-import { isPlexusServicePrincipal, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
+import { isPlexusServicePrincipal, PLEXUS_GRAPH_TOOLS, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
+import type { PlexusReadAccess } from "./plexus-access.js";
+import { registerPlexusGraphTools, type PlexusGraphReads } from "./plexus-graph.js";
 import type { WorkspaceWorkerRouter } from "./workspace-worker.js";
 import { randomUUID } from "crypto";
 import {
@@ -34,6 +36,7 @@ const MAX_LABEL_LENGTH = 64;
 export const MESH_MCP_TOOLS = [
   "mesh_plexus_work_items",
   "mesh_plexus_ledger_sessions",
+  ...PLEXUS_GRAPH_TOOLS,
   "mesh_list_agents",
   "mesh_send",
   "mesh_delivery_status",
@@ -73,6 +76,8 @@ export interface MeshMcpAgent {
 export interface MeshMcpOptions {
   gateway: MeshMcpGateway;
   plexusLedgerReader?: PlexusLedgerReader;
+  plexusGraphReads?: PlexusGraphReads;
+  plexusGraphAccess?: PlexusReadAccess;
   /** Verified, request-scoped identity. Never derive this from MCP arguments. */
   principal: MeshMcpPrincipal;
   /** Explicit allow-list supplied by the deployment, never inferred from a model name. */
@@ -100,7 +105,7 @@ export interface MeshMcpPrincipal {
   ledgerReadGrants?: readonly LedgerReadGrant[];
   /** Server-verified owner role; never accepted from tool arguments or graph links. */
   plexusLedgerOwner?: boolean;
-  /** Server-verified service binding; permits only the two scoped Plexus reads. */
+  /** Server-verified service binding; permits only explicitly granted scoped Plexus reads. */
   plexusLedgerReadDelegate?: true;
 }
 
@@ -108,7 +113,7 @@ export interface MeshMcpRateLimiter {
   consume(principalId: string, tool: MeshMcpTool): boolean;
 }
 
-export interface MeshMcpHttpOptions extends Omit<MeshMcpOptions, "principal"> {
+export interface MeshMcpHttpOptions extends Omit<MeshMcpOptions, "principal" | "plexusGraphAccess"> {
   resolvePrincipal(
     authInfo: AuthInfo,
     request: Request
@@ -126,6 +131,8 @@ export class FixedWindowMeshMcpRateLimiter implements MeshMcpRateLimiter {
       mesh_list_agents: 60,
       mesh_plexus_work_items: 30,
       mesh_plexus_ledger_sessions: 60,
+      mesh_plexus_subgraph: 30,
+      mesh_plexus_changes: 60,
       mesh_send: 10,
       mesh_delivery_status: 60,
       mesh_call: 6,
@@ -659,6 +666,7 @@ export function createMeshMcpServer(options: MeshMcpOptions): McpServer {
 /** Registers the Agent Mesh surface on a standalone or aggregated MCP server. */
 export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions): void {
   registerPlexusLedgerTools(server, options);
+  registerPlexusGraphTools(server, options);
   if (isPlexusServicePrincipal(options.principal)) return;
   const facade = new MeshMcpFacade(options);
 
@@ -1160,7 +1168,12 @@ export function createMeshMcpHandler(options: MeshMcpHttpOptions): McpHttpHandle
     if (!isMeshMcpPrincipal(principal)) {
       throw new Error("Verified MCP principal is missing.");
     }
-    return createMeshMcpServer({ ...options, principal });
+    const { authInfo, requestInfo } = context;
+    const plexusGraphAccess = authInfo && requestInfo ? {
+      auth: authInfo,
+      resolvePrincipal: () => options.resolvePrincipal(authInfo, requestInfo)
+    } : undefined;
+    return createMeshMcpServer({ ...options, principal, plexusGraphAccess });
   }, {
     legacy: "reject",
     responseMode: "json"
@@ -1195,7 +1208,7 @@ function assertScope(kind: string, value: string, allowed: readonly string[]): v
   }
 }
 
-function isMeshMcpPrincipal(value: unknown): value is MeshMcpPrincipal {
+export function isMeshMcpPrincipal(value: unknown): value is MeshMcpPrincipal {
   if (typeof value !== "object" || value === null) return false;
   const principal = value as Partial<MeshMcpPrincipal>;
   return (
