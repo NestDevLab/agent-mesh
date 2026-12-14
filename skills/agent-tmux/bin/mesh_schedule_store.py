@@ -442,7 +442,7 @@ class ScheduleStore:
         with self.transaction(True) as db:
             self._apply_item_states(db, states)
 
-    def pending_cycle(self, now):
+    def pending_cycle(self, now, *, excluded_entries=()):
         """One entry per step, round-robin by ID; never a priority decision."""
         if not self.path.exists():
             return None
@@ -455,7 +455,9 @@ class ScheduleStore:
             if not entries:
                 return None
             cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone()
-            names = [entry['id'] for entry in entries]
+            names = [entry['id'] for entry in entries if entry['id'] not in excluded_entries]
+            if not names:
+                return None
             identity = next((name for name in names if cursor and name > cursor[0]), names[0])
             db.execute('INSERT INTO dispatch_cursor VALUES (1,?) ON CONFLICT(id) DO UPDATE SET last_entry=excluded.last_entry', (identity,))
             raw = db.execute('SELECT definition FROM entries WHERE id=?', (identity,)).fetchone()[0]

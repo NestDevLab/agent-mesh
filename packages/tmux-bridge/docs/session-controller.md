@@ -438,16 +438,32 @@ runs inside the event step; collection failures still leave timed schedules usab
 
 Retries are limited to 64 facts / 1 MiB raw data **per item** (unknown attribution uses
 an explicit unresolved bucket). Sixteen retries rotate across item buckets each cycle.
-At capacity, the item is quarantined with its error and source byte spans/counts/recent
+At capacity, the item is blocked with its error and source byte spans/counts/recent
 IDs. Its source cursor advances so other items in the same file continue. Future facts
-for that blocked item remain recoverable in the append-only source, without payload
-copies in overflow metadata. The controller does not delete or silently clear overflow.
-Retain source files until an operator has reconciled/replayed the blocked item through
-the idempotent event path and recorded evidence before clearing quarantine. Source
-spans may contain unrelated interleaved rows: filter by the blocked item and verify IDs;
-never indiscriminately replay a file into the legacy Director path. Quarantine is visible
-in controller state/report and blocks that item's event reservations/delivery. It grants
-no recovery, group, claim or activation authority by itself.
+for that blocked item remain in the append-only source, without payload copies in
+overflow metadata. Once the cause is repaired and retained retries drain, the controller
+automatically replays at most sixteen source rows per cycle, stopping after 1 MiB
+(one indivisible fact may exceed that byte threshold), filters by item,
+checkpoints progress, and lifts the block when all spans drain. Typed event IDs make
+replay idempotent. Prefix hashes and file identities detect missing, truncated, replaced
+or changed sources; those items stay blocked with a visible source error. Retain source
+files until recovery completes. Event faults block only event entries; timed entries of
+the same item keep running.
+
+A global preparation failure holds turn facts unread at the file cursor, reports the
+delay, and retries with the next valid snapshot. It never uses the item retry/quarantine
+quota. Ledger, deadline and PR inputs continue. An unreadable schedule registry is
+reported in the collection snapshot instead of ending the controller loop.
+
+Only an explicit operator decision may discard unrecoverable source spans:
+`session-controller.py --config <config> --accept-event-loss <project> --item <item-ref> --reason <reason>`.
+This uses the existing controller lock and guarded role-run path. It requires a recorded
+source error and nonempty reason, records the item, source metadata, operator session,
+reason and time in `accepted_event_losses`, then removes that block. Retained retries
+are preserved. A cursor beyond a missing/truncated source is reset to zero and the
+reset is recorded, so surviving/new unrelated rows are observed rather than discarded.
+Typed event IDs suppress duplicates; surviving legacy Director rows can be observed again.
+This command grants no authority to accept loss or activate anything.
 
 Managed event creation requires exactly one existing lead group and starts at the
 global typed-event end. Its cursor follows the item across every source group; moving

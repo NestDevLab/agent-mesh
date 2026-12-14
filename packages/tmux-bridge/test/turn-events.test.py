@@ -174,9 +174,10 @@ class TurnEvents(unittest.TestCase):
         self.assertEqual(result['schedules']['delivery']['status'], 'accepted')
         self.assertTrue(any(e['component'] == 'events' for e in result['errors']))
         project_state = saved['projects']['example']
-        self.assertEqual(len(project_state['pending_event_facts']), 1)
+        self.assertEqual(len(project_state['pending_event_facts']), 0)
+        self.assertEqual(project_state['cursors'][str(log)], 0)
         self.assertEqual(project_state.get('pending', {}), {})
-        self.assertEqual(project_state['cursors'][str(log)], len(log.read_bytes()))
+        self.assertEqual(project_state['cursors'][str(log)], 0)
 
     def test_retry_capacity_backpressures_only_unstored_row_and_survives_restart(self):
         log, project = self.observation_fixture()

@@ -125,9 +125,10 @@ def scan_schedules(config, registry, now, errors, *, reader=None):
     return reserved, states
 
 
-def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None, cycle_budget=None):
+def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, transport=None, pause_states=None, cycle_budget=None, blocked_event_items=None):
     """Called only by the guarded controller step; at most two native calls."""
-    candidate = registry.pending_cycle(now)
+    excluded = {e['id'] for e in registry.projection()['entries'] if e['trigger']['kind'] == 'event' and e['item_ref'] in (blocked_event_items or {})}
+    candidate = registry.pending_cycle(now, excluded_entries=excluded)
     if candidate is None:
         return {'status': 'quiet', 'native_calls': 0}
     entry, run = candidate

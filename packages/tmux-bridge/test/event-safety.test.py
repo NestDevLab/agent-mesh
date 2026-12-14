@@ -123,6 +123,7 @@ class EventSafety(unittest.TestCase):
         c.observe(project, state, 12, b.catalog, {}, event_sink=fail, event_scope=lambda fact: 'work:a')
         span = state['blocked_event_items']['work:a']['sources'][str(log)]
         self.assertEqual(span['start'], 0)
+        self.assertEqual(span.get('replayed_through', 0), 0)
         # Rotate the diagnostic ID tail; source spans still retain the early ID.
         with log.open('a') as out:
             out.writelines(json.dumps(b.fact('later-' + str(i), item_ref='work:a')) + '\n' for i in range(20))
@@ -169,6 +170,189 @@ class EventSafety(unittest.TestCase):
                         'source_groups': ['group-' + str(i) for i in range(20)]})
         self.assertIn('Omitted source groups: 4', text)
         self.assertIn('agent-mesh schedule show events', text)
+
+    def cycle(self, config, at, **kwargs):
+        b = self.b
+        with patch.object(c, 'command', return_value=json.dumps(b.catalog)), patch(
+                'mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]):
+            return c.step(config, now=at, **kwargs)
+
+    def test_snapshot_outage_holds_100_questions_without_quarantine(self):
+        b = self.b
+        log, config = self.config()
+        other = 'codex:99999999-9999-4999-8999-999999999999'
+        b.catalog['sessions'].append({'sessionId': other, 'claims': []})
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        log.write_text(''.join(json.dumps(b.fact('q' + str(i), ref=other, kind='QUESTION')) + '\n' for i in range(100)))
+        c.save(b.root / 'event-snapshot.json', {'schema': 'agent-mesh.event-context.v1', 'created_at': 11, 'error': 'outage'})
+        (b.root / 'director.json').write_text(json.dumps({'threads': {'due': {'wait': {'until': 1}}}}))
+        report = self.cycle(config, 11, deliver=False)
+        state = c.read(config['state'])['projects']['example']
+        self.assertEqual(state['cursors'][str(log)], 0)
+        self.assertFalse(state['pending_event_facts'])
+        self.assertFalse(state['blocked_event_items'])
+        self.assertEqual(len(state['pending']), 1)  # unrelated deadline still observed
+        self.assertIn('event preparation unavailable', str(report['errors']))
+        self.context(config, 12)
+        self.cycle(config, 12, deliver=False)
+        state = c.read(config['state'])['projects']['example']
+        self.assertEqual(len(state['pending']), 101)
+        self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
+        self.assertFalse(state['blocked_event_items'])
+
+    def blocked_fixture(self):
+        b = self.b
+        log, config = self.config()
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        log.write_text(''.join(json.dumps(b.fact('w' + str(i))) + '\n' for i in range(70)))
+        self.cycle(config, 11, deliver=False)
+        return log, config
+
+    def test_repaired_item_automatically_replays_overflow_and_new_fact(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        # Put a duplicate typed event into the overflow span: replay remains idempotent.
+        with log.open('a') as out:
+            out.write(json.dumps(b.fact('w64')) + '\n')
+            out.write(json.dumps(b.fact('after-repair')) + '\n')
+        counts = []
+        for at in range(12, 24):
+            self.context(config, at)
+            self.cycle(config, at, deliver=False)
+            counts.append(len(b.events()))
+        self.assertEqual(len(b.events()), 71)
+        self.assertTrue(all(b - a <= 32 for a, b in zip([0] + counts, counts)))
+        state = c.read(config['state'])['projects']['example']
+        self.assertFalse(state['pending_event_facts'])
+        self.assertFalse(state['blocked_event_items'])
+        self.assertIsNotNone(b.store.show('events')['latest_run'])
+        with log.open('a') as out:
+            out.write(json.dumps(b.fact('fresh')) + '\n')
+        self.cycle(config, 24, deliver=False)
+        self.assertEqual(len(b.events()), 72)
+
+    def test_missing_or_changed_source_requires_recorded_loss_acceptance(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        state = c.read(config['state'])
+        ps = state['projects']['example']
+        ps['pending_event_facts'] = {}  # isolate recovery after retained retries drain
+        c.save(config['state'], state)
+        original = log.read_bytes()
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                if changed:
+                    log.write_bytes(original.replace(b'w64', b'x64'))
+                else:
+                    log.unlink()
+                # No new-source observation is needed to validate a saved recovery span.
+                errors = []
+                c.replay_event_spans(ps, b.sink, lambda f: fixture.ITEM, errors)
+                self.assertTrue(ps['blocked_event_items'][fixture.ITEM]['source_error'])
+                self.assertIn('blocked', str(errors))
+                self.assertFalse(b.events())
+                log.write_bytes(original)
+        c.save(config['state'], state)
+        with self.assertRaises(ValueError):
+            c.accept_event_loss(config, 'example', fixture.ITEM, '')
+        c.accept_event_loss(config, 'example', fixture.ITEM, 'Operator accepts unavailable source')
+        ps = c.read(config['state'])['projects']['example']
+        self.assertFalse(ps['blocked_event_items'])
+        receipt = ps['accepted_event_losses'][0]
+        self.assertEqual(receipt['session'], config['session'])
+        self.assertEqual(receipt['item_ref'], fixture.ITEM)
+        self.assertIn('sources', receipt['block'])
+
+    def test_truncated_source_stays_blocked_in_real_step_with_loss_command(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        state = c.read(config['state'])
+        state['projects']['example']['pending_event_facts'] = {}
+        c.save(config['state'], state)
+        log.write_text('')
+        report = self.cycle(config, 12, deliver=False)
+        state = c.read(config['state'])['projects']['example']
+        self.assertIn('source', state['blocked_event_items'][fixture.ITEM]['source_error'])
+        self.assertIn('--accept-event-loss example', str(report['errors']))
+
+    def test_accepting_truncation_allows_future_facts_without_discarding_others(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        state = c.read(config['state'])
+        state['projects']['example']['pending_event_facts'] = {}
+        c.save(config['state'], state)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        log.write_text('')
+        self.cycle(config, 12, deliver=False)
+        c.accept_event_loss(config, 'example', fixture.ITEM, 'Accept truncated item source')
+        log.write_text(json.dumps(b.fact('fresh-after-loss')) + '\n')
+        self.cycle(config, 13, deliver=False)
+        self.assertEqual([e['event_id'] for e in b.events()], ['fresh-after-loss'])
+        receipt = c.read(config['state'])['projects']['example']['accepted_event_losses'][0]
+        self.assertEqual(receipt['cursor_resets'][str(log)]['to'], 0)
+
+    def test_overflow_replay_is_bounded_and_checkpointed_across_saves(self):
+        b = self.b
+        log, config = self.blocked_fixture()
+        state = c.read(config['state'])
+        ps = state['projects']['example']
+        ps['pending_event_facts'] = {}
+        span = ps['blocked_event_items'][fixture.ITEM]['sources'][str(log)]
+        span['start'] = 0
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        scope = lambda f: fixture.ITEM
+        for expected in (16, 32, 48, 64, 70):
+            c.replay_event_spans(ps, b.sink, scope, [])
+            c.save(config['state'], state)
+            state = c.read(config['state'])
+            ps = state['projects']['example']
+            self.assertEqual(len(b.events()), expected)
+        self.assertFalse(ps['blocked_event_items'])
+
+    def test_single_fact_over_byte_quota_is_recoverable_after_repair(self):
+        b = self.b
+        log, config = self.config()
+        self.context(config)
+        self.cycle(config, 10, deliver=False)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        log.write_text(json.dumps(b.fact('large', body='x' * 1048576)) + '\n')
+        self.cycle(config, 11, deliver=False)
+        self.assertIn(fixture.ITEM, c.read(config['state'])['projects']['example']['blocked_event_items'])
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        self.cycle(config, 12, deliver=False)
+        self.assertFalse(c.read(config['state'])['projects']['example']['blocked_event_items'])
+        self.assertEqual(len(b.events()), 1)
+
+    def test_event_fault_does_not_block_same_item_timed_delivery(self):
+        import mesh_schedule_dispatch as d
+        b = self.b
+        _, config = self.blocked_fixture()
+        b.catalog['sessions'][1]['claims'][0]['order'] = 1
+        b.store.add({'id': 'timed', 'name': 'Timed', 'purpose': 'Read item', 'item_ref': fixture.ITEM,
+                     'owner': 'operator', 'trigger': {'kind': 'interval', 'seconds': 60, 'anchor': 0}}, now=1)
+        # Also leave a pending event run; exclusion must choose the timed entry.
+        b.observe(b.fact('already-recorded'))
+        b.reserve(12)
+        with patch.object(d, 'native_transport', side_effect=lambda *args, **kwargs: b.transport(*args)):
+            report = self.cycle(config, 60)
+        self.assertEqual(report['schedules']['delivery']['status'], 'accepted')
+        self.assertIn('Entry: Timed', b.calls[0][2])
+        self.assertIn(fixture.ITEM, c.read(config['state'])['projects']['example']['blocked_event_items'])
+        self.assertEqual(b.store.show('events')['latest_run']['state'], 'pending')
+
+    def test_unreadable_registry_is_a_collect_error_not_loop_failure(self):
+        b = self.b
+        _, config = self.config()
+        with patch.object(c, 'ScheduleStore', side_effect=OSError('registry unreadable')):
+            c.collect(config, now=10)
+        self.assertEqual(c.read(b.root / 'event-snapshot.json')['error'], 'registry unreadable')
+        self.assertEqual(c.read(b.root / 'pr-snapshots.json'), {})
+        self.context(config, 11)
+        self.cycle(config, 11, deliver=False)
 
     def test_event_add_without_lead_is_atomic_refusal(self):
         b = self.b
@@ -227,7 +411,8 @@ class EventSafety(unittest.TestCase):
                     log.write_text(json.dumps(b.fact('deferred')) + '\n')
                     report = c.step(config, deliver=False, now=201)
                 state = json.loads((b.root / 'controller.json').read_text())['projects']['example']
-                self.assertEqual(len(state['pending_event_facts']), 1)
+                self.assertEqual(len(state['pending_event_facts']), 0)
+                self.assertEqual(state['cursors'][str(log)], 0)
                 self.assertEqual(state.get('pending', {}), {})
                 self.assertTrue(any(e['component'] == 'events' for e in report['errors']))
 

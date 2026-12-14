@@ -8,6 +8,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import os
 import signal
@@ -85,7 +86,63 @@ def stamp(value):
     return parsed.timestamp()
 
 
-def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store=None, errors=None, event_sink=None, event_scope=None):
+def source_proof(path, through, *, with_data=False):
+    with Path(path).open('rb') as source:
+        stat = os.fstat(source.fileno())
+        data = source.read(through)
+    if len(data) != through:
+        raise ValueError('source truncated')
+    proof = {'through': through, 'sha256': hashlib.sha256(data).hexdigest(),
+             'device': stat.st_dev, 'inode': stat.st_ino}
+    return (proof, data) if with_data else proof
+
+
+def replay_event_spans(state, event_sink, event_scope, errors, project='<project>'):
+    """Drain at most sixteen source rows per cycle after retained retries clear."""
+    remaining, bytes_left = 16, 1048576
+    for scope, block in list(state.get('blocked_event_items', {}).items()):
+        if any(r.get('item_ref', 'unresolved') == scope for r in state['pending_event_facts'].values()):
+            continue
+        for filename, span in block['sources'].items():
+            source_valid = False
+            try:
+                proof = span.get('proof')
+                if not proof or proof['through'] != span['through']:
+                    raise ValueError('source changed or lacks a verifiable proof')
+                actual, data = source_proof(filename, proof['through'], with_data=True)
+                if actual != proof:
+                    raise ValueError('source changed')
+                source_valid = True
+                block.pop('source_error', None)
+                with io.BytesIO(data) as source:
+                    source.seek(span.get('replayed_through', span['start']))
+                    while source.tell() < span['through'] and remaining and bytes_left:
+                        offset = source.tell()
+                        raw = source.readline(min(bytes_left, span['through'] - offset))
+                        if not raw.endswith(b'\n'):
+                            raw += source.readline(span['through'] - source.tell())  # one indivisible fact
+                        if not raw.endswith(b'\n'):
+                            raise ValueError('source span ends within a fact')
+                        remaining -= 1
+                        bytes_left = max(0, bytes_left - len(raw))
+                        fact = json.loads(raw)
+                        if event_scope(fact) == scope and not event_sink(fact):
+                            raise ValueError('item event no longer recordable')
+                        span['replayed_through'] = source.tell()
+            except Exception as error:
+                if not source_valid:
+                    block['source_error'] = str(error)
+                block['reason'] = str(error)[:512]
+                if errors is not None:
+                    errors.append({'component': 'events', 'item_ref': scope, 'error': block['reason'], 'recovery': 'blocked',
+                                   'accept_loss_command': f'session-controller.py --config <config> --accept-event-loss {project} --item {scope} --reason <reason>' if block.get('source_error') else None})
+                break
+        else:
+            if all(span.get('replayed_through', span['start']) == span['through'] for span in block['sources'].values()):
+                del state['blocked_event_items'][scope]
+
+
+def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store=None, errors=None, event_sink=None, event_scope=None, event_ready=True):
     """Advance cursors only in the returned state; caller persists before delivery."""
     # Retain obsolete observations as receipts, including their full payloads.
     # Never alter a batch whose enqueue outcome still needs reconciliation.
@@ -165,6 +222,17 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
     def overflow(raw, source, offset, scope, reason):
         item = blocked.setdefault(scope, {'reason': reason, 'sources': {}})
         span = item['sources'].setdefault(source, {'start': offset, 'through': offset, 'count': 0, 'recent_ids': []})
+        try:
+            proof = span.get('proof')
+            if proof and source_proof(source, proof['through']) != proof:
+                raise ValueError('source changed')
+            if not proof and span['count']:
+                raise ValueError('source lacks a verifiable proof')
+            span['proof'] = source_proof(source, max(span['through'], offset + len(raw.encode('utf-8', 'surrogateescape'))))
+        except (OSError, ValueError) as error:
+            item['source_error'] = str(error)
+        if span.get('replayed_through', offset) > offset:
+            span['replayed_through'] = offset
         span['start'] = min(span['start'], offset)
         span['through'] = max(span['through'], offset + len(raw.encode('utf-8', 'surrogateescape')))
         span['count'] += 1
@@ -209,7 +277,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
     cursors = state.setdefault('event_retry_cursors', {})
     state['event_retry_cursors'] = cursors = {k: v for k, v in cursors.items() if k in buckets}
     cursor, selected = state.get('event_retry_item', ''), []
-    while buckets and len(selected) < 16:
+    while event_ready and buckets and len(selected) < 16:
         names = sorted(buckets)
         scope = next((name for name in names if name > cursor), names[0])
         rows = buckets[scope]
@@ -231,8 +299,22 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         cursor = 0 if retry else state.setdefault('cursors', {}).get(str(path), 0 if pattern_state['known'] else None)
         if cursor is not None:
             if cursor > end:
-                raise RuntimeError(f'event log truncated: {path}')
+                affected = [block for block in blocked.values() if str(path) in block['sources']]
+                if not affected:
+                    raise RuntimeError(f'event log truncated: {path}')
+                for block in affected:
+                    block['source_error'] = block['reason'] = 'source truncated: ' + str(path)
+                continue
             for line in data[cursor:end].splitlines(keepends=True):
+                if not event_ready:
+                    try:
+                        turn = json.loads(line).get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}
+                    except (ValueError, AttributeError):
+                        turn = True
+                    if turn:
+                        if errors is not None:
+                            errors.append({'component': 'events', 'source': filename, 'delay': 'event preparation unavailable', 'offset': cursor})
+                        break
                 cursor += len(line)
                 if not retry:
                     state['cursors'][str(path)] = cursor
@@ -247,6 +329,14 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                         overflow(line.decode('utf-8', 'surrogateescape'), str(path), offset, scope, blocked[scope]['reason'])
                         continue
                     consumed = event_sink is not None and event_sink(item)
+                except TimeoutError as error:
+                    if retry:
+                        retries[retry] = {k: v for k, v in pattern_state.items() if k != 'retry'}
+                    else:
+                        state['cursors'][str(path)] = offset
+                    if errors is not None:
+                        errors.append({'component': 'events', 'delay': str(error), 'source': filename, 'offset': offset})
+                    break
                 except Exception as error:
                     retry_fact(line.decode('utf-8', 'surrogateescape'), str(path), pattern_state['shared'], offset, scope, error)
                     continue
@@ -283,6 +373,8 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         if cursor is None and not retry:
             state['cursors'][str(path)] = end
 
+    if event_ready and event_sink is not None and event_scope is not None:
+        replay_event_spans(state, event_sink, event_scope, errors, project['id'])
     state['baseline_complete'] = True
     director = read(project['director_state'])
     for identity, thread in director.get('threads', {}).items():
@@ -308,16 +400,16 @@ def collect(config, now=None):
         command([sys.executable, str(mesh / 'agent-follow.py'), 'run', '--name', 'global-controller',
                  '--self', config['session'], '--config', config['follower_config'],
                  '--max-runtime', '0.1'], timeout=60)
-    if event_entries(ScheduleStore(config.get('schedule_state'))):
-        snapshot = {'schema': 'agent-mesh.event-context.v1', 'created_at': time.time() if now is None else now}
-        try:
+    snapshot = {'schema': 'agent-mesh.event-context.v1', 'created_at': time.time() if now is None else now}
+    try:
+        if event_entries(ScheduleStore(config.get('schedule_state'))):
             graph = json.loads(command(['node', str(mesh / 'mesh-graph.mjs'), 'show', '--json'], timeout=12))
             adapters = json.loads(command([sys.executable, str(mesh / 'mesh-ledger.py'), 'adapters', '--json'], timeout=4))
             snapshot['item_schemes'] = [a['scheme'] for a in adapters['adapters']]
             snapshot['graph'] = reduced_graph(graph, snapshot['item_schemes'])
-        except Exception as error:
-            snapshot['error'] = str(error)[:512]
-        save(Path(config['state']).expanduser().parent / 'event-snapshot.json', snapshot)
+    except Exception as error:
+        snapshot['error'] = str(error)[:512]
+    save(Path(config['state']).expanduser().parent / 'event-snapshot.json', snapshot)
     snapshots = {}
     for project in config['projects']:
         for repo in project.get('repositories', []):
@@ -402,6 +494,7 @@ def step(config, deliver=True, now=None):
     except Exception as error:
         report['errors'].append({'component': 'schedules', 'error': str(error)})
     entries, event_sink, event_scope, groups = [], None, None, None
+    event_ready = registry is not None
     try:
         entries = event_entries(registry) if registry is not None else []
         if entries:
@@ -428,23 +521,23 @@ def step(config, deliver=True, now=None):
     except Exception as error:
         report['errors'].append({'component': 'events', 'error': str(error)})
         groups = None
+        event_ready = False
         def event_sink(fact):
             if fact.get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}:
                 raise ValueError('event preparation unavailable; retry next cycle')
             return False
     blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                      for ref, info in ps.get('blocked_event_items', {}).items()}
-    pause_states.update(blocked_items)
     if deliver and registry is not None:
         try:
-            report['schedules']['delivery'] = deliver_one(config, registry, catalog, now, pause_states=pause_states, cycle_budget=cycle_budget)
+            report['schedules']['delivery'] = deliver_one(config, registry, catalog, now, pause_states=pause_states, cycle_budget=cycle_budget, blocked_event_items=blocked_items)
         except Exception as error:
             report['errors'].append({'component': 'schedules', 'error': str(error)})
     dispatched = cycle_budget['native_calls'] > 0
     for project in config['projects']:
         ps = state['projects'].setdefault(project['id'], {})
         try:
-            observe(project, ps, now, catalog, snapshots, schedule_store=registry, errors=report['errors'], event_sink=event_sink, event_scope=event_scope)
+            observe(project, ps, now, catalog, snapshots, schedule_store=registry, errors=report['errors'], event_sink=event_sink, event_scope=event_scope, event_ready=event_ready)
             save(path, state)  # durable observations before any enqueue attempt
             pending = ps.get('pending', {})
             if not pending:
@@ -522,6 +615,32 @@ def step(config, deliver=True, now=None):
     return report
 
 
+def accept_event_loss(config, project, item, reason):
+    """Explicit guarded operator decision, never an automatic recovery step."""
+    if not reason or not reason.strip():
+        raise ValueError('accepting event loss requires a reason')
+    state = read(config['state'])
+    ps = state['projects'][project]
+    block = ps['blocked_event_items'][item]
+    if not block.get('source_error'):
+        raise ValueError('loss acceptance requires a missing or changed source')
+    resets = {}
+    for filename in block['sources']:
+        try:
+            data = Path(filename).read_bytes()
+            end = data.rfind(b'\n') + 1
+        except FileNotFoundError:
+            end = 0
+        old = ps.get('cursors', {}).get(filename, 0)
+        if old > end:
+            resets[filename] = {'from': old, 'to': 0}
+            ps['cursors'][filename] = 0  # observe surviving/new rows; never discard another item's input
+    ps.setdefault('accepted_event_losses', []).append({'item_ref': item, 'reason': reason,
+        'at': time.time(), 'session': config['session'], 'block': block, 'cursor_resets': resets})
+    del ps['blocked_event_items'][item]
+    save(config['state'], state)
+
+
 def reconcile(config, project, correlation, outcome):
     """Explicit operator reconciliation after checking the native receipt/transcript."""
     state = read(config['state'])
@@ -545,6 +664,9 @@ def main():
     cli.add_argument('--once', action='store_true')
     cli.add_argument('--observe-only', action='store_true')
     cli.add_argument('--guarded-step', action='store_true', help=argparse.SUPPRESS)
+    cli.add_argument('--accept-event-loss', metavar='PROJECT')
+    cli.add_argument('--item')
+    cli.add_argument('--reason')
     cli.add_argument('--reconcile', metavar='PROJECT')
     cli.add_argument('--correlation-id')
     cli.add_argument('--confirmed-outcome', choices=['queued', 'refused'])
@@ -554,7 +676,10 @@ def main():
         if (os.environ.get('PROJECT_DIRECTOR_GUARD_CLAIM') != config.get('claim_id') or
                 os.environ.get('PROJECT_DIRECTOR_GUARD_PID') != str(os.getppid())):
             raise RuntimeError('guarded step requires native Plexus role run')
-        if args.reconcile:
+        if args.accept_event_loss:
+            accept_event_loss(config, args.accept_event_loss, args.item, args.reason)
+            print(json.dumps({'accepted_event_loss': args.item}))
+        elif args.reconcile:
             if not args.correlation_id or not args.confirmed_outcome:
                 raise ValueError('reconciliation requires correlation and confirmed outcome')
             reconcile(config, args.reconcile, args.correlation_id, args.confirmed_outcome)
@@ -569,6 +694,12 @@ def main():
         base = ['node', str(mesh / 'mesh-graph.mjs'), 'role']
         role = ['--session', config['session'], '--role', 'global-controller', '--project', config['owner_project'],
                 '--claim-id', config['claim_id']]
+        if args.accept_event_loss:
+            argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
+                    '--accept-event-loss', args.accept_event_loss, '--item', args.item or '', '--reason', args.reason or '']
+            with mode_guard(config):
+                print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35))
+            return
         if args.reconcile:
             argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
                     '--reconcile', args.reconcile, '--correlation-id', args.correlation_id or '',
