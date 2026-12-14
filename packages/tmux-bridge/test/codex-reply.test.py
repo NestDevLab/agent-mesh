@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A collected Codex reply belongs to the thread and turn of its own send."""
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -12,10 +15,14 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 GUARD = Path(os.environ.get("MESH_TEST_BIN") or Path(__file__).resolve().parents[1] / "bin") / "codex-thread-guard.py"
 PROMPT = "Do the work\n- and report"
 PANE_PID = 100
+PANE = ["--pane-pid", str(PANE_PID), "--socket", "unused", "--target", "unused"]
+OWN = "01900000-0000-7000-8000-00000000000a"
+OTHER = "01900000-0000-7000-9000-00000000000b"
 SKILL = Path(__file__).resolve().parents[3] / "skills/agent-tmux/SKILL.md"
 TURNS = {}
 
@@ -26,6 +33,11 @@ def turn_id(name, age_ms=0):
         digits = f"{time.time_ns() // 1_000_000 - age_ms:012x}7{len(TURNS):019x}"
         TURNS[name] = "-".join([digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:]])
     return TURNS[name]
+
+
+def title(thread):
+    """The pane title as Codex shortens it."""
+    return thread[:29] + "..."
 
 
 def line(payload, age_ms=0):
@@ -62,6 +74,18 @@ class CodexReply(unittest.TestCase):
             db.execute("CREATE TABLE threads (id TEXT, cwd TEXT)")
             db.execute("CREATE TABLE thread_spawn_edges (child_thread_id TEXT)")
 
+        self.show("")
+        tmux = self.root / "bin/tmux"
+        tmux.parent.mkdir()
+        tmux.write_text(f"#!/bin/sh\ncat '{self.root}/pane'\n")
+        tmux.chmod(0o755)
+        self.env = {**os.environ, "CODEX_HOME": str(self.home), "AGENT_WRITER_PROC_ROOT": str(self.proc),
+                    "PATH": f"{tmux.parent}:{os.environ['PATH']}"}
+        self.env.pop("CODEX_STATE_DB", None)
+
+    def show(self, text, pid=PANE_PID):
+        (self.root / "pane").write_text(f"{pid} {text}\n")
+
     def hold(self, thread, child=False):
         lock = self.home / "thread-writer-locks" / f"{thread}.lock"
         lock.touch()
@@ -75,15 +99,17 @@ class CodexReply(unittest.TestCase):
         for fd in (self.proc / str(PANE_PID) / "fd").iterdir():
             fd.unlink()
 
+    def clear(self):
+        for path in (self.home / "sessions").iterdir():
+            path.unlink()
+
     def write(self, thread, *records, part=1):
         with (self.home / "sessions" / f"rollout-2030-01-0{part}-{thread}.jsonl").open("a") as out:
             out.write("".join(records))
 
     def run_guard(self, *args, stdin=""):
-        env = {**os.environ, "CODEX_HOME": str(self.home), "AGENT_WRITER_PROC_ROOT": str(self.proc)}
-        env.pop("CODEX_STATE_DB", None)
-        return subprocess.run([sys.executable, str(GUARD), *args, "--pane-pid", str(PANE_PID)],
-                              input=stdin, env=env, capture_output=True, text=True)
+        return subprocess.run([sys.executable, str(GUARD), *args, *PANE],
+                              input=stdin, env=self.env, capture_output=True, text=True)
 
     def cursor(self):
         result = self.run_guard("reply-cursor")
@@ -94,8 +120,8 @@ class CodexReply(unittest.TestCase):
         result = self.run_guard("reply-cursor")
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
 
-    def assert_reply(self, cursor, expected):
-        result = self.run_guard("reply", "--cursor", cursor, stdin=PROMPT + "\n")
+    def assert_reply(self, cursor, expected, sent=""):
+        result = self.run_guard("reply", "--cursor", cursor, "--sent-title", sent, stdin=PROMPT + "\n")
         self.assertEqual((result.returncode, result.stdout), (0, expected + "\n") if expected else (1, ""), result.stderr)
 
     def test_reply_of_the_sent_turn(self):
@@ -119,13 +145,13 @@ class CodexReply(unittest.TestCase):
 
     def test_previous_identical_prompt_is_never_the_answer(self):
         for name, records in {
-            "nothing recorded": [],
-            "current message cut short": [user("2")[:-20]],
-            "current turn aborted": [user("2"), aborted("2")],
-            "completion cut short": [user("2"), done("2", "NEW")[:-20]],
-            "completion without newline": [user("2"), done("2", "NEW")[:-1]],
-            "unreadable record": ["{broken\n", user("2"), done("2", "NEW")],
-            "prompt received twice": [user("2"), done("2", "NEW"), user("3"), aborted("3")],
+            "nothing recorded": lambda: [],
+            "current message cut short": lambda: [user("2")[:-20]],
+            "current turn aborted": lambda: [user("2"), aborted("2")],
+            "completion cut short": lambda: [user("2"), done("2", "NEW")[:-20]],
+            "completion without newline": lambda: [user("2"), done("2", "NEW")[:-1]],
+            "unreadable record": lambda: ["{broken\n", user("2"), done("2", "NEW")],
+            "prompt received twice": lambda: [user("2"), done("2", "NEW"), user("3"), aborted("3")],
         }.items():
             for part in (1, 2):
                 with self.subTest(name, rollout=part):
@@ -135,7 +161,7 @@ class CodexReply(unittest.TestCase):
                     self.hold(thread)
                     self.write(thread, user("1"), done("1", "OLD"))
                     cursor = self.cursor()
-                    self.write(thread, *records, part=part)
+                    self.write(thread, *records(), part=part)
                     self.assert_reply(cursor, None)
 
     def test_turn_split_across_rollouts(self):
@@ -173,9 +199,98 @@ class CodexReply(unittest.TestCase):
         self.write("parent", user("old"), done("old", "OLD"), part=2)
         self.assert_reply(cursor, None)
 
-    def test_app_server_pane_proves_no_thread(self):
-        self.write("elsewhere", user("1"), done("1", "OTHER THREAD"))
+    def test_title_alone_proves_nothing(self):
+        """An app-server pane: even a title naming a real thread may be stale or foreign."""
+        self.write(OTHER, user("0"), done("0", "OLD"))
+        for shown in ("", "host name", title(OWN), title(OTHER), OTHER):
+            with self.subTest(shown):
+                self.show(shown)
+                self.assert_no_cursor()
+
+    def test_title_after_new_does_not_choose_a_lock(self):
+        self.hold(OWN)
+        self.hold(OTHER)
+        self.show(title(OTHER))
         self.assert_no_cursor()
+
+    def test_title_of_another_thread_rejects_the_lock(self):
+        for name, before, sent, after in (
+            ("stale before the send", OTHER, OWN, OWN),
+            ("changed at the submit", OWN, OTHER, OWN),
+            ("changed during the turn", OWN, OWN, OTHER),
+            ("first shown at the submit", "", OTHER, OTHER),
+        ):
+            for shape in (title, str):
+                with self.subTest(name, shape=shape.__name__):
+                    TURNS.clear()
+                    self.clear()
+                    self.release()
+                    self.hold(OWN)
+                    self.show(before and shape(before))
+                    if before == OTHER:
+                        self.assert_no_cursor()
+                        continue
+                    cursor = self.cursor()
+                    self.write(OWN, user("1"), done("1", "BACKGROUND"))
+                    self.show(after and shape(after))
+                    self.assert_reply(cursor, None, shape(sent))
+
+    def test_lock_answers_with_its_own_title_or_none(self):
+        for shown in ("", "host name", title(OWN), OWN):
+            with self.subTest(shown):
+                TURNS.clear()
+                self.clear()
+                self.release()
+                self.hold(OWN)
+                self.show(shown)
+                cursor = self.cursor()
+                self.write(OWN, user("1"), done("1", "ANSWER"))
+                self.write(OTHER, user("2"), done("2", "COPY"))
+                self.assert_reply(cursor, "ANSWER", shown)
+
+    def test_change_while_the_rollout_is_read(self):
+        spec = importlib.util.spec_from_file_location("codex_thread_guard", GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        read = guard.recorded_reply
+
+        def other_lock():
+            self.release()
+            self.hold(OTHER)
+
+        for name, change, expected in (
+            ("nothing", lambda: None, (0, "ANSWER\n")),
+            ("lock", other_lock, (1, "")),
+            ("title", lambda: self.show(title(OTHER)), (1, "")),
+            ("pane process", lambda: self.show(title(OWN), pid=PANE_PID + 1), (1, "")),
+        ):
+            with self.subTest(name):
+                TURNS.clear()
+                self.clear()
+                self.release()
+                self.hold(OWN)
+                self.show(title(OWN))
+                cursor = self.cursor()
+                self.write(OWN, user("1"), done("1", "ANSWER"))
+
+                def read_then_change(*args):
+                    text = read(*args)
+                    change()
+                    return text
+
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                        mock.patch.object(guard, "recorded_reply", read_then_change), \
+                        mock.patch.object(sys, "argv", ["guard", "reply", "--cursor", cursor, *PANE]), \
+                        mock.patch.object(sys, "stdin", io.StringIO(PROMPT)), contextlib.redirect_stdout(out):
+                    status = guard.main()
+                self.assertEqual((status, out.getvalue()), expected)
+
+    def test_prompt_with_other_spacing_is_another_prompt(self):
+        self.hold(OWN)
+        cursor = self.cursor()
+        self.write(OWN, user("1", " ".join(PROMPT.split())), done("1", "X"))
+        self.assert_reply(cursor, None)
 
     def test_pane_that_changed_thread_proves_nothing(self):
         for name, after in {"new thread": ["new"], "both held": ["old", "new"], "lock gone": []}.items():
@@ -189,8 +304,7 @@ class CodexReply(unittest.TestCase):
                     self.hold(thread)
                 self.write("old", user(name), done(name, "OTHER THREAD"))
                 self.assert_reply(cursor, None)
-                for path in (self.home / "sessions").iterdir():
-                    path.unlink()
+                self.clear()
 
     def test_documented_recovery_reads_several_rollouts(self):
         command = re.search(r"^grep -h .*?last_agent_message$", SKILL.read_text(), re.S | re.M).group()
