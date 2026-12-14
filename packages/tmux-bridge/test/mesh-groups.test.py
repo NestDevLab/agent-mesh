@@ -113,6 +113,21 @@ class MeshGroupsTest(unittest.TestCase):
         self.assertEqual(group["ledger_links"], [{"ref": ref, "lead": True}])
         self.assertEqual(self.assignment(links=links)["strategy"], "covered")
 
+    def test_reconcile_trims_title_at_character_boundary_and_isolates_invalid_titles(self):
+        titles = {"blank": "   ", "control": "bad\x00title", "space": "a" * 69 + " more",
+                  "unicode": "b" * 69 + "🌱more"}
+        sessions = {"codex:" + key: {} for key in titles}
+        links = [{"session": "codex:" + key, "ref": "tracker:" + key, "role": "owns"} for key in titles]
+        items = {"tracker:" + key: {"title": title, "status": "open"} for key, title in titles.items()}
+
+        result = self.store.reconcile_membership(self.admin, sessions, links, items, apply=True)
+
+        self.assertEqual(result["uncovered_sessions_after"], ["codex:blank", "codex:control"])
+        self.assertEqual(result["errors"], [{"session_id": session, "error": "invalid group name"}
+                                            for session in ("codex:blank", "codex:control")])
+        self.assertCountEqual([group["name"] for group in self.store.list_groups(self.admin)],
+                              ["📌 space: " + "a" * 69, "📌 unicode: " + "b" * 69 + "🌱"])
+
     def test_late_practice_assignment_preserves_existing_memberships(self):
         ref = "tracker:ITEM-42"
         for fallback in ("triage", "area", "manual"):
