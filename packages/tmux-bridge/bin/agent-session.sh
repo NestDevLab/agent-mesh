@@ -323,7 +323,11 @@ _tmux_target() {
 
 _codex_trust_dialog_default() {
     local output="$1" selected first_option_pattern='^[[:space:]]*(>|❯|›|▸)[[:space:]]*(1[.)]|[Yy]es|[Tt]rust|[Cc]ontinue)'
-    [[ "$output" == *"Do you trust the contents of this directory?"* ]] || return 1
+    if [[ "$output" == *"Trust this folder?"* ]] && mesh_pane_not_conversation "$output"; then
+        first_option_pattern='^[[:space:]]*(>|❯|›|▸)[[:space:]]*1[.)][[:space:]]+Trust and continue[[:space:]]*$'
+    elif [[ "$output" != *"Do you trust the contents of this directory?"* ]]; then
+        return 1
+    fi
     # Codex opens this dialog with option 1 selected. Require capture-pane to
     # expose that selection before confirming; never guess at a hidden choice.
     selected="$(printf '%s\n' "$output" | grep -E '^[[:space:]]*(>|❯|›|▸)[[:space:]]*(1[.)]|2[.)]|[Yy]es|[Nn]o|[Tt]rust|[Ee]xit)' | head -n 1 || true)"
@@ -402,11 +406,16 @@ _wait_for_ready() {
             mtmux send-keys -t "$target" "" Enter
             continue
         fi
+        mesh_pane_not_conversation "$out" && continue
         # Idle prompt visible → ready
         if echo "$out" | grep -qE "$AGENT_IDLE_PATTERN|${AGENT_PROMPT_CHAR}"; then
             return 0
         fi
     done
+    if mesh_pane_not_conversation "${out:-}"; then
+        echo "ERROR: '$target' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); refusing to use it" >&2
+        return 2
+    fi
     if [[ "$claude_trust_unrecognized" == "true" ]]; then
         echo "ERROR: unrecognized Claude trust dialog; refusing confirmation" >&2
         return 2
@@ -584,7 +593,7 @@ if [[ "$GOVERNED_CHILD" != "true" && "$AUTO_LIMEN_UNAVAILABLE" != "true" && ( -n
             exit 1
             ;;
     esac
-    if mtmux has-session -t "$TARGET" 2>/dev/null; then
+    if mesh_has_target "$TARGET"; then
         _print_attach_hint
         echo "$TARGET"
         exit 0
@@ -625,7 +634,7 @@ if [[ "$GOVERNED_CHILD" != "true" && "$AUTO_LIMEN_UNAVAILABLE" != "true" && ( -n
     if [[ "$GOVERNED_CODE" -eq 0 ]]; then
         # The dispatcher also exits 0 after closing the lease of a child that
         # exited 4/124 or lost its target, so success must be proven here.
-        mtmux has-session -t "$TARGET" 2>/dev/null && exit 0
+        mesh_has_target "$TARGET" && exit 0
         echo "ERROR: governed launch reported success but target '$TARGET' does not exist; no session is available" >&2
         exit 1
     fi
@@ -633,8 +642,10 @@ if [[ "$GOVERNED_CHILD" != "true" && "$AUTO_LIMEN_UNAVAILABLE" != "true" && ( -n
     # Any dispatcher failure may happen after the governed child created the
     # target. Retain that one session before classifying the error so callers
     # never retry a launch that already occurred.
-    if mtmux has-session -t "$TARGET" 2>/dev/null; then
+    if mesh_has_target "$TARGET"; then
         echo "WARN: Limen governed launch ended after target creation; retaining existing session" >&2
+        # The child may have been stopped before its own readiness check ended.
+        _wait_for_ready_or_warn "$TARGET" || exit $?
         _print_attach_hint
         echo "$TARGET"
         exit 0
@@ -691,7 +702,7 @@ case "$cmd" in
         [[ -z "$SESSION_ID" ]] && { echo "ERROR: SESSION_ID required" >&2; exit 1; }
         TARGET=$(_tmux_target "${TMUX_NAME:-${TMUX_SESSION_PREFIX}-${AGENT_NAME}-${SESSION_ID:0:8}}")
 
-        if mtmux has-session -t "$TARGET" 2>/dev/null; then
+        if mesh_has_target "$TARGET"; then
             if _require_resumed_ready "$TARGET" false; then
                 _mesh_ensure_group "$TARGET"
                 _print_attach_hint
@@ -771,7 +782,7 @@ case "$cmd" in
         TMUX_NAME="${2:-}"
         TARGET=$(_tmux_target "$TMUX_NAME")
 
-        if mtmux has-session -t "$TARGET" 2>/dev/null; then
+        if mesh_has_target "$TARGET"; then
             if [[ -n "$SESSION_TITLE" ]]; then
                 echo "WARN: session '$TARGET' already exists; --title was not updated" >&2
             fi
@@ -992,7 +1003,7 @@ case "$cmd" in
             exit
         fi
         [[ $# -eq 1 ]] || { echo "ERROR: invalid target-session arguments" >&2; exit 2; }
-        mtmux has-session -t "$TARGET" 2>/dev/null \
+        mesh_has_target "$TARGET" \
             || { echo "ERROR: target not found" >&2; exit 3; }
         THREAD_ID="$(mesh_launch_record_reconcile codex "$TARGET")"
         [[ "$THREAD_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
@@ -1089,7 +1100,7 @@ case "$cmd" in
             || { echo "ERROR: release requires <TMUX_NAME> [SESSION_ID]" >&2; exit 1; }
         [[ -z "$RELEASE_SESSION" || "$RELEASE_SESSION" =~ ^[A-Za-z0-9_-]+$ ]] \
             || { echo "ERROR: SESSION_ID contains unsafe characters" >&2; exit 1; }
-        mtmux has-session -t "$TARGET" 2>/dev/null \
+        mesh_has_target "$TARGET" \
             || { echo "ERROR: target '$TARGET' not found" >&2; exit 3; }
         SCAN_ARGS=()
         PANE_IDS=()

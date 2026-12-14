@@ -31,7 +31,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import * as plexus from "./plexus.mjs";
-import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId } from "./session-catalog.mjs";
+import { catalogList, catalogUpdate, roleOperation, parseCatalogSessionId, claimState } from "./session-catalog.mjs";
 
 import { linkTargets, successor, verifyLinks } from "./session-links.mjs";
 import { withReplaySnapshot } from "./replay-snapshot.mjs";
@@ -61,6 +61,7 @@ const QUERIES = {
 const { values, positionals } = parseArgs({
   options: {
     state: { type: "string" },
+    "schedule-state": { type: "string" },
     session: { type: "string" },
     project: { type: "string" },
     archive: { type: "string" },
@@ -84,6 +85,7 @@ const { values, positionals } = parseArgs({
     status: { type: "string" },
     "runtime-uuid": { type: "string" },
     ref: { type: "string" },
+    order: { type: "string" },
     refs: { type: "string" },
     from: { type: "string" },
     to: { type: "string" },
@@ -120,7 +122,7 @@ if (values.help || positionals.length === 0) {
 }
 const command = positionals[0];
 const subcommand = positionals[1];
-const SUBCOMMANDS = { links: ["verify"], cloud: ["register", "get"], catalog: ["register", "update", "list", "backfill"], role: ["claim", "heartbeat", "check", "release", "run", "maintain", "list"], ledger: ["sync"], ref: ["add", "remove"], edge: ["end"], query: [...Object.keys(QUERIES), "view", "changes"] };
+const SUBCOMMANDS = { links: ["verify"], cloud: ["register", "get"], catalog: ["register", "update", "list", "backfill"], role: ["claim", "heartbeat", "check", "release", "run", "maintain", "list"], ledger: ["sync"], ref: ["add", "remove"], edge: ["end"], query: [...Object.keys(QUERIES), "view", "changes", "schedules"] };
 if (SUBCOMMANDS[command]) {
   if (positionals.length !== 2) fail(`${command} requires exactly one operation: ${SUBCOMMANDS[command].join(", ")}`);
 } else if (command === "link" && positionals.length === 2) {
@@ -171,7 +173,7 @@ try {
         let result;
         try {
           const checked = roleOperation(loadGraph(stateDir), "check", values, event).result.claim;
-          const budget = Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
+          const budget = checked.role === "responsible" && checked.expiresAt == null ? 30000 : Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
           if (budget <= 0) throw new Error("claim expired before guarded execution");
           result = await runGuardedChild(input, values["claim-id"], budget, stateDir);
         } finally { release(); }
@@ -218,6 +220,14 @@ try {
       printResult(syncLedgerLinks(stateDir, values), { ...values, json: true });
       break;
     case "query": {
+      if (subcommand === "schedules") {
+        const script = fileURLToPath(new URL("./mesh-schedules.py", import.meta.url));
+        const args = ["-B", script, "list", "--json", ...(values["schedule-state"] ? ["--state", values["schedule-state"]] : [])];
+        const read = spawnSync("python3", args, { encoding: "utf8", timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+        if (read.status !== 0) throw new Error(read.stderr || "Schedule projection unavailable");
+        process.stdout.write(read.stdout);
+        break;
+      }
       if (values.format !== undefined && !["json", "md"].includes(values.format)) throw new Error("format must be json or md");
       if (values.format === "md" && (subcommand !== "view" || values.json)) throw new Error("Markdown format requires query view without --json");
       const profile = subcommand === "view" ? readViewProfile(values.config) : undefined;
@@ -1202,6 +1212,20 @@ function* readEventRecords(statePath, offset = 0) {
   }
 }
 
+// Session lifecycle facts permanently end item assignments in the derived
+// catalog. Reopening a session requires a fresh assignment; other leases retain
+// their existing rules. The event log remains the only source of these facts.
+function endResponsibleAssignments(state, at) {
+  const graph = { nodes: [...state.nodes.values()] };
+  for (const [id, claim] of state.roleClaims) {
+    if (claim.role !== 'responsible' || claim.status !== 'active') continue;
+    const status = claimState(claim, Date.parse(at), graph);
+    if (['closed', 'superseded', 'archived'].includes(status)) {
+      state.roleClaims.set(id, { ...claim, status, endedAt: at, endedBy: `session-${status}` });
+    }
+  }
+}
+
 function deriveGraph(events, base = null) {
   const nodes = new Map((base?.nodes || []).map((node) => [node.id, node]));
   const edges = new Map((base?.edges || []).map((edge) => [edge.id, edge]));
@@ -1210,6 +1234,7 @@ function deriveGraph(events, base = null) {
   let lastSeq = baseSeq;
   let unnumbered = base?.unnumbered === true;
   let generatedAt = base?.generatedAt || "1970-01-01T00:00:00.000Z";
+  endResponsibleAssignments(state, generatedAt);
   for (const item of events) {
     if (Number.isSafeInteger(item.seq)) {
       // An interrupted compaction can leave already-snapshotted events in the stream.
@@ -1219,11 +1244,13 @@ function deriveGraph(events, base = null) {
     generatedAt = item.at || generatedAt;
     if (plexus.PLEXUS_EVENTS.has(item.type)) {
       plexus.applyPlexusEvent(state, item);
+      endResponsibleAssignments(state, generatedAt);
       continue;
     }
     if (item.type === "node.upserted") {
       validateNode(item.node);
       nodes.set(item.node.id, normalizeNode(item.node));
+      endResponsibleAssignments(state, generatedAt);
       continue;
     }
     if (item.type === "edge.added") {
@@ -1589,7 +1616,7 @@ function fail(message) {
 function printHelp() {
   process.stdout.write(`Session links:\n  mesh-graph links verify [--session <agent:uuid>] [--apply] [--json] [--state <dir>]\n\n`);
   process.stdout.write(`Cloud sessions:\n  mesh-graph cloud register --session claude-cloud:<account-scope>:<cloud-id> --evidence <opaque-ref> [--title <title>] [--state <dir>]\n  mesh-graph cloud get --session claude-cloud:<account-scope>:<cloud-id> [--state <dir>]\n\n`);
-  process.stdout.write(`Usage:\n  mesh-graph catalog register|update --session <agent:uuid> [--role <role> --project <slug> --title <title> --status <status> --label-only]\n  mesh-graph catalog list [--role <role> --project <slug> --archive exclude|include|only --title <text>]\n  mesh-graph catalog backfill --agent codex|claude\n  mesh-graph role claim|heartbeat|check|release --session <agent:uuid> --role <role> --project <slug> [--claim-id <id> --ttl <seconds> --take-over <claim-id> --reason <reason>]\n  mesh-graph role list\n  mesh-graph add --agent <agent> --tmux-target <target> [--class <class>] [--domains domain,...] [--cwd <cwd>] ...\n  mesh-graph adopt --agent codex|claude --runtime-uuid <uuid> --class orchestrator|worker|observer|ephemeral [--domains domain,...] [--state <dir>] [--json]\n  mesh-graph discover --agent codex|claude [--quiet-after seconds] [--state <dir>] [--json]\n  mesh-graph registry [--registry-out <path>] [--open-window-days 14] [--json]\n  mesh-graph sweep [--registry-out <path>] [--agent codex|claude] [--quiet-after seconds] [--state <dir>] [--json]\n  mesh-graph compact [--retention-days 30 | --all-history] [--apply] [--state <dir>] [--json]\n  mesh-graph claim --id <node-id> --role orchestrator --domain <domain> [--take-over <incumbent-id>] [--state <dir>] [--json]\n  mesh-graph ref add|remove (--id <node-id> | --runtime-uuid <uuid>) --ref <opaque-ref> [--state <dir>] [--json]\n  mesh-graph ledger sync --input <json|-> [--state <dir>]\n  mesh-graph migrate [--apply] [--state <dir>]\n  mesh-graph link open|close|touch (--agent codex|claude --runtime-uuid <uuid> | --id <node-id>) --ref <opaque-ref> [--role <role>] [--source <source>] [--title <title>] [--evidence a,b]\n  mesh-graph link close|touch --link-id <link-id>\n  mesh-graph edge end --id <edge-id>\n  mesh-graph renew --from <agent:uuid> --to <agent:uuid>\n  mesh-graph query view --format json|md [--sort field:asc,field:desc --filter JSON --config FILE --fallback director|project]\n  mesh-graph query ledger-sessions|session-ledgers|neighbours|subgraph|resume|search|items|changes [--input <json>]\n  mesh-graph link|summary|close|purge|show ...\n\nClasses are explicit; discovery defaults to unclassified. Domain roots come only from MESH_DOMAIN_ROOTS_FILE private JSON configuration: a JSON array, { roots: [...] }, or { domains: [...] }. Sweep reconciles persisted sessions with live tmux targets. A missing target becomes quiet with dirty, clean, or unknown worktree evidence; sweep never closes a node. Claims fail on a live primary unless the human explicitly names --take-over. Refs are opaque, may be shared by multiple nodes, and are never resolved or arbitrated.\n`);
+  process.stdout.write(`Usage:\n  mesh-graph catalog register|update --session <agent:uuid> [--role <role> --project <slug> --title <title> --status <status> --label-only]\n  mesh-graph catalog list [--role <role> --project <slug> --archive exclude|include|only --title <text>]\n  mesh-graph catalog backfill --agent codex|claude\n  mesh-graph role claim|heartbeat|check|release --session <agent:uuid> --role <role> --project <slug> [--claim-id <id> --ttl <seconds> --take-over <claim-id> --reason <reason>]\n  mesh-graph role claim|heartbeat|check|release --session <agent:uuid> --role responsible --ref <scheme:item> --order 1|2 [--claim-id <id> --ttl <seconds> --take-over <claim-id> --reason <reason>]\n  mesh-graph role list [--role responsible --ref <scheme:item>]\n  mesh-graph add --agent <agent> --tmux-target <target> [--class <class>] [--domains domain,...] [--cwd <cwd>] ...\n  mesh-graph adopt --agent codex|claude --runtime-uuid <uuid> --class orchestrator|worker|observer|ephemeral [--domains domain,...] [--state <dir>] [--json]\n  mesh-graph discover --agent codex|claude [--quiet-after seconds] [--state <dir>] [--json]\n  mesh-graph registry [--registry-out <path>] [--open-window-days 14] [--json]\n  mesh-graph sweep [--registry-out <path>] [--agent codex|claude] [--quiet-after seconds] [--state <dir>] [--json]\n  mesh-graph compact [--retention-days 30 | --all-history] [--apply] [--state <dir>] [--json]\n  mesh-graph claim --id <node-id> --role orchestrator --domain <domain> [--take-over <incumbent-id>] [--state <dir>] [--json]\n  mesh-graph ref add|remove (--id <node-id> | --runtime-uuid <uuid>) --ref <opaque-ref> [--state <dir>] [--json]\n  mesh-graph ledger sync --input <json|-> [--state <dir>]\n  mesh-graph migrate [--apply] [--state <dir>]\n  mesh-graph link open|close|touch (--agent codex|claude --runtime-uuid <uuid> | --id <node-id>) --ref <opaque-ref> [--role <role>] [--source <source>] [--title <title>] [--evidence a,b]\n  mesh-graph link close|touch --link-id <link-id>\n  mesh-graph edge end --id <edge-id>\n  mesh-graph renew --from <agent:uuid> --to <agent:uuid>\n  mesh-graph query view --format json|md [--sort field:asc,field:desc --filter JSON --config FILE --fallback director|project]\n  mesh-graph query ledger-sessions|session-ledgers|neighbours|subgraph|resume|search|items|changes [--input <json>]\n  mesh-graph link|summary|close|purge|show ...\n\nClasses are explicit; discovery defaults to unclassified. Domain roots come only from MESH_DOMAIN_ROOTS_FILE private JSON configuration: a JSON array, { roots: [...] }, or { domains: [...] }. Sweep reconciles persisted sessions with live tmux targets. A missing target becomes quiet with dirty, clean, or unknown worktree evidence; sweep never closes a node. Claims fail on a live primary unless the human explicitly names --take-over. Refs are opaque, may be shared by multiple nodes, and are never resolved or arbitrated.\n`);
 }
 
 function pendingResolutions(graph, events) {

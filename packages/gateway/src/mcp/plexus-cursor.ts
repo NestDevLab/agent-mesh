@@ -26,12 +26,15 @@ export function createPager() {
     }
     return {
       position: previous?.[0],
-      next(position: string | null): string | null {
+      checkRevision(revision: string | undefined) {
+        if (previous !== undefined && previous[1] !== revision) throw new MeshReadError("cursor_stale");
+      },
+      next(position: string | null, revision?: string): string | null {
         if (position === null) return null;
         const nonce = randomBytes(12);
         const cipher = createCipheriv("aes-256-gcm", key, nonce);
         cipher.setAAD(scope);
-        const body = Buffer.concat([cipher.update(JSON.stringify([position])), cipher.final()]);
+        const body = Buffer.concat([cipher.update(JSON.stringify(revision === undefined ? [position] : [position, revision])), cipher.final()]);
         return Buffer.concat([nonce, cipher.getAuthTag(), body]).toString("base64url");
       }
     };

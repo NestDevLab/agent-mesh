@@ -177,6 +177,72 @@ def pane_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def thread_created_ms(thread: str) -> int | None:
+    """Creation time embedded in a UUIDv7 thread id."""
+    digits = thread.replace("-", "")
+    if not re.fullmatch(r"[0-9a-f]{12}7[0-9a-f]{19}", digits):
+        return None
+    return int(digits[:12], 16)
+
+
+def thread_origin(home: Path, thread: str) -> tuple[str | None, bool]:
+    """(cwd, spawned as a subagent); (None, False) while the thread is not persisted."""
+    path = state_db(home)
+    if path is None or not path.is_file():
+        return None, False
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1) as db:
+            row = db.execute("SELECT cwd FROM threads WHERE id = ?", (thread,)).fetchone()
+            child = db.execute("SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?", (thread,)).fetchone()
+            return (row[0] if row else None), bool(child)
+    except sqlite3.Error:
+        return None, False
+
+
+def send_check(args: argparse.Namespace) -> int:
+    """Refuse a send when the pane's process holds a thread its launch did not open.
+
+    With an app-server the pane holds no thread lock, so there is nothing to compare here.
+    """
+    home = codex_home()
+    held = held_threads(descendants({args.pane_pid}), home)
+    if not held or not args.launches.is_file():
+        return 0
+    launch, resolved = None, {}
+    for line in args.launches.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("agent") != "codex":
+            continue
+        if event.get("event") == "launch.started" and event.get("tmuxTarget") == args.target:
+            launch = event
+        if event.get("threadId"):
+            resolved[event["threadId"]] = event.get("tmuxTarget")
+            if launch and event.get("launchId") == launch.get("launchId"):
+                launch = {**launch, "threadId": event["threadId"]}
+    if launch is None:
+        return 0
+    for thread in sorted(held - {launch.get("threadId")}):
+        cwd, child = thread_origin(home, thread)
+        if child:
+            continue
+        created = thread_created_ms(thread)
+        if created is None or created < launch["launchedAtMs"]:
+            reason = "is older than this launch"
+        elif resolved.get(thread, args.target) != args.target:
+            reason = f"belongs to target '{resolved[thread]}'"
+        elif cwd is not None and os.path.realpath(cwd) != os.path.realpath(launch["cwd"]):
+            reason = "runs in another directory"
+        else:
+            continue
+        print(f"ERROR: target '{args.target}' is attached to Codex thread '{thread}', which {reason}",
+              file=sys.stderr)
+        return EXIT_WRITER
+    return 0
+
+
 TURN_END = {"task_complete", "turn_aborted"}
 
 
@@ -346,13 +412,17 @@ def main() -> int:
     serve = sub.add_parser("served")
     serve.add_argument("--session", action="append", required=True)
     serve.add_argument("--pane-pid", type=int, action="append", required=True)
+    send = sub.add_parser("send-check")
+    send.add_argument("--target", required=True)
+    send.add_argument("--pane-pid", type=int, required=True)
+    send.add_argument("--launches", type=Path, required=True)
     args = parser.parse_args()
     sessions = getattr(args, "session", None) or []
     for value in [sessions] if isinstance(sessions, str) else sessions:
         if not SAFE_ID.fullmatch(value):
             parser.error("--session contains unsafe characters")
     commands = {"resume-check": resume_check, "pane-scan": pane_scan, "release-verify": release_verify,
-                "served": served,
+                "served": served, "send-check": send_check,
                 "quiesce": quiesce}
     return commands[args.command](args)
 

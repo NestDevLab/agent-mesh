@@ -3,7 +3,8 @@
 
 import { commsLease } from "./comms-client.mjs";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { access, open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +16,45 @@ import { GOAL_RESUME_MODES, reconcileCodexGoal } from "./codex-goal.mjs";
 
 let activeComms;
 let enqueueStarted = false;
+let deliveryDeadline;
+let receiptWritten = false;
+let gateCompletionError;
+let valuesForReceipt;
+const transportGroups = new Set();
+function remainingDeliveryMs() {
+  return deliveryDeadline === undefined ? Infinity : Math.max(1, deliveryDeadline - performance.now() - 1000);
+}
+function requireDeliveryTime() {
+  if (remainingDeliveryMs() <= 1) throw Object.assign(new Error('delivery deadline exceeded before enqueue'), { exitCode: 78 });
+}
+async function deliveryRead(promise) {
+  if (deliveryDeadline === undefined) return promise;
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('delivery read deadline exceeded')), remainingDeliveryMs());
+    })]);
+  } finally { clearTimeout(timer); }
+}
+function stopTransportTree(pid) {
+  const stopped = [];
+  function freeze(current) {
+    try {
+      process.kill(current, 'SIGSTOP');
+      stopped.push(current);
+      if (process.platform === 'linux') {
+        const children = readFileSync(`/proc/${current}/task/${current}/children`, 'utf8').trim();
+        for (const id of children.split(/\s+/).filter(Boolean)) freeze(Number(id));
+      }
+    } catch { /* Already exited. */ }
+  }
+  freeze(pid);
+  for (const current of stopped.reverse()) {
+    try { process.kill(current, 'SIGKILL'); } catch { /* Already exited. */ }
+  }
+}
+
+
 try {
 const { values } = parseArgs({
   options: {
@@ -23,6 +63,7 @@ const { values } = parseArgs({
     "correlation-id": { type: "string" },
     timeout: { type: "string", default: "120" },
     "delivery-only": { type: "boolean", default: false },
+    "delivery-budget": { type: "string" },
     cloud: { type: "boolean", default: false },
     "steer-or-queue": { type: "boolean", default: false },
     resume: { type: "boolean", default: false },
@@ -37,7 +78,7 @@ const { values } = parseArgs({
 });
 
 if (values.help) {
-  console.log("Usage: agent-native-call.mjs --agent codex|claude --session <ID> --correlation-id <ID> --message <TEXT> [--timeout <SECONDS>] [--resume (Codex only)] [--cloud --delivery-only (Claude cloud only)] [--steer-or-queue (Codex only)] [--goal TEXT (Codex, local Claude)] [--goal-resume blocked|any|off (Codex only)] [--delivery-only]");
+  console.log("Usage: agent-native-call.mjs --agent codex|claude --session <ID> --correlation-id <ID> --message <TEXT> [--timeout <SECONDS>] [--delivery-budget <SECONDS> (delivery-only)] [--resume (Codex only)] [--cloud --delivery-only (Claude cloud only)] [--steer-or-queue (Codex only)] [--goal TEXT (Codex, local Claude)] [--goal-resume blocked|any|off (Codex only)] [--delivery-only]");
   process.exit(0);
 }
 
@@ -45,7 +86,21 @@ const agent = required(values.agent, "--agent");
 const sessionId = required(values.session, "--session");
 const correlationId = required(values["correlation-id"], "--correlation-id");
 const message = required(values.message, "--message");
+valuesForReceipt = { agent, session: sessionId, correlation: correlationId };
 const timeoutSeconds = Number(values.timeout);
+if (values['delivery-budget'] !== undefined) {
+  const seconds = Number(values['delivery-budget']);
+  if (!values['delivery-only'] || !Number.isInteger(seconds) || seconds < 2 || seconds > 600) {
+    fail('--delivery-budget requires --delivery-only and 2 to 600 seconds', 2);
+  }
+  deliveryDeadline = performance.now() + seconds * 1000;
+  process.once('SIGTERM', () => {
+    for (const pid of transportGroups) {
+      stopTransportTree(pid);
+    }
+    process.exit(143);
+  });
+}
 if (agent !== "codex" && agent !== "claude") fail(`native active-session calls are not implemented for agent ${agent}`, 2);
 if (values.resume && values["no-resume"]) fail("--resume and --no-resume are mutually exclusive", 2);
 if (values["no-resume"] && agent !== "codex") fail("--no-resume is supported only for Codex", 2);
@@ -85,12 +140,13 @@ const comms = await commsLease({ kind: 'native', runtime: agent, destination: se
   correlation: correlationId, message: protocolMessage, inbox_root: values['managed-inbox-root'], resume, ...(values.cloud ? { cloud: true } : {}),
   ...(values["steer-or-queue"] ? { steer_first: true } : {}),
   ...(goalOptions?.objective ? { goal: goalOptions.objective } : {}),
-  ...(goalOptions?.resume && goalOptions.resume !== "blocked" ? { goal_resume: goalOptions.resume } : {}) });
+  ...(goalOptions?.resume && goalOptions.resume !== "blocked" ? { goal_resume: goalOptions.resume } : {}) },
+  deliveryDeadline === undefined ? undefined : { timeoutMs: remainingDeliveryMs(), completionTimeoutMs: 750 });
 activeComms = comms;
 if (comms.status !== 'send') {
   await comms.complete(false);
   activeComms = undefined;
-  console.log(JSON.stringify({ status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId }));
+  console.log(JSON.stringify({ status: comms.status, held: true, commsId: comms.id, agent, sessionId, correlationId, ...(comms.reason ? { reason: comms.reason } : {}) }));
   process.exit(0);
 }
 // Cloud follow-ups have a provider queue acknowledgement, but no local transcript.
@@ -116,10 +172,10 @@ const claudeInbox = agent === "claude"
   ? await requireManagedClaudeInbox(sessionId, correlationId, values["managed-inbox-root"])
   : undefined;
 
-const initialTranscripts = await resolveTranscripts(agent, sessionId);
+const initialTranscripts = await deliveryRead(resolveTranscripts(agent, sessionId));
 if (initialTranscripts.length === 0) fail(`no ${agent} transcript for session ${sessionId}`, 1);
 const offsets = new Map();
-for (const transcript of initialTranscripts) offsets.set(transcript, (await stat(transcript)).size);
+for (const transcript of initialTranscripts) offsets.set(transcript, (await deliveryRead(stat(transcript))).size);
 let resumeDiagnostic = false;
 let transportAccepted = false;
 let deliveryMethod;
@@ -127,6 +183,7 @@ let steeredTurnId;
 try {
 if (agent === "codex") {
   if (values["steer-or-queue"]) {
+    requireDeliveryTime();
     enqueueStarted = true;
     const steered = await run(process.execPath, [
       fileURLToPath(new URL("./agent-steer.mjs", import.meta.url)),
@@ -149,12 +206,14 @@ if (agent === "codex") {
     }
   }
   if (deliveryMethod !== "steer") {
+    requireDeliveryTime();
     enqueueStarted = true;
     const queued = await run(process.env.CODEX_BIN || "codex", [
       "queue", "--thread", sessionId, "--message", protocolMessage, ...(resume ? ["--resume"] : [])
     ], (timeoutSeconds + 15) * 1000);
     if (queued.code !== 0) {
       if (codexSessionIsNotDirectlyWritable(queued)) {
+        enqueueStarted = false;
         fail("Codex spawned sub-agent sessions are readable but do not accept direct queued turns.", 79);
       }
       fail(safeError("Codex native queue failed", queued), 1);
@@ -163,19 +222,25 @@ if (agent === "codex") {
     deliveryMethod = "queue";
   }
 } else {
+  requireDeliveryTime();
   enqueueStarted = true;
-  await appendManagedInbox(claudeInbox, {
+  await deliveryRead(appendManagedInbox(claudeInbox, {
     schema: "agent-mesh.monitor-inbox.v1",
     deliveryId: correlationId,
     meshId: correlationId,
     prompt: protocolMessage,
     commsPermit: comms.id,
-  });
+  }));
 }
 
   transportAccepted = true;
 } finally {
-  await comms.complete(transportAccepted, !enqueueStarted);
+  try { await comms.complete(transportAccepted, !enqueueStarted); }
+  catch (error) {
+    if (deliveryDeadline === undefined || !transportAccepted) throw error;
+    // Enqueue acknowledgement is evidence even if gate bookkeeping fails.
+    gateCompletionError = error.message;
+  }
   activeComms = undefined;
 }
 
@@ -186,6 +251,7 @@ const goal = goalOptions ? await applyGoal(agent, sessionId, goalOptions) : unde
 if (values["delivery-only"]) {
   console.log(JSON.stringify({ status: deliveryMethod === "steer" ? "steered" : "queued", agent, sessionId, correlationId,
     ...(values["steer-or-queue"] ? { deliveryMethod, ...(steeredTurnId ? { turnId: steeredTurnId } : {}) } : {}),
+    ...(gateCompletionError ? { gateCompletionError } : {}),
     ...(goal ? { goal } : {}),
     ...(resume && deliveryMethod === "queue" ? { resumeRequested: true, resumeVerified: false, resumeDiagnostic } : {}) }));
   process.exit(0);
@@ -354,19 +420,41 @@ async function consumeTranscript(path, start) {
   }
 }
 
+
 function run(command, args, timeoutMs, input) {
-  return new Promise((resolveRun) => {
-    const child = execFile(command, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      resolveRun({
-        code: error && typeof error.code === "number" ? error.code : error ? 1 : 0,
-        stdout: typeof stdout === "string" ? stdout : "",
-        stderr: typeof stderr === "string" && stderr ? stderr : error instanceof Error ? error.message : ""
+  if (deliveryDeadline === undefined) {
+    return new Promise(resolveRun => {
+      const child = execFile(command, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        resolveRun({ code: error && typeof error.code === 'number' ? error.code : error ? 1 : 0,
+          stdout: stdout || '', stderr: stderr || error?.message || '' });
       });
+      if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     });
-    if (input !== undefined) {
-      child.stdin.on("error", () => {});
-      child.stdin.end(input);
-    }
+  }
+  return new Promise(resolveRun => {
+    // Inherit the role runner's group, including through the Python caller.
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', timedOut = false, failure;
+    transportGroups.add(child.pid);
+    const timer = setTimeout(() => { timedOut = true; stopTransportTree(child.pid); },
+                             Math.min(timeoutMs, remainingDeliveryMs()));
+    child.stdout.on('data', data => {
+      stdout += data;
+      if (Buffer.byteLength(stdout) > 1024 * 1024) { failure = 'transport output limit'; stopTransportTree(child.pid); }
+    });
+    child.stderr.on('data', data => {
+      stderr += data;
+      if (Buffer.byteLength(stderr) > 1024 * 1024) { failure = 'transport output limit'; stopTransportTree(child.pid); }
+    });
+    child.stdin.on('error', () => {});
+    child.on('error', error => { failure = error.message; });
+    child.on('close', code => {
+      clearTimeout(timer);
+      transportGroups.delete(child.pid);
+      resolveRun({ code: timedOut ? 124 : failure ? 1 : code ?? 1,
+                   stdout, stderr: failure || stderr });
+    });
+    child.stdin.end(input);
   });
 }
 
@@ -408,7 +496,7 @@ async function requireManagedClaudeInbox(id, correlation, configuredRoot) {
   if (!root) blockClaudeVisibleTurn(id, correlation, "claude_managed_inbox_root_missing");
   const inbox = resolve(root, `${id}.jsonl`);
   if (!inbox.startsWith(`${resolve(root)}/`)) blockClaudeVisibleTurn(id, correlation, "claude_managed_inbox_invalid");
-  try { await access(inbox); }
+  try { await deliveryRead(access(inbox)); }
   catch { blockClaudeVisibleTurn(id, correlation, "claude_managed_inbox_missing"); }
   const writerStatusPath = fileURLToPath(new URL("./session-writer-status.mjs", import.meta.url));
   const checked = await run(process.execPath, [
@@ -463,7 +551,7 @@ function fail(message, code) {
 }
 
 function blockClaudeVisibleTurn(id, correlation, reasonOverride) {
-  const ownership = inspectClaudeSessionOwnership(id);
+  const ownership = inspectClaudeSessionOwnership(id, { inventoryTimeoutMs: remainingDeliveryMs() });
   const desktopOwned = ownership.writers.some((writer) => writer.kind === "claude-desktop");
   const reason = reasonOverride || (ownership.state === "unknown"
     ? "claude_ownership_unknown"
@@ -492,13 +580,24 @@ function blockClaudeVisibleTurn(id, correlation, reasonOverride) {
     },
   };
   process.stdout.write(`${JSON.stringify(blocker)}\n`);
+  receiptWritten = true;
   throw Object.assign(new Error(reasonOverride || "Claude native delivery unavailable"), { exitCode: 78 });
 }
 
 } catch (error) {
+  for (const pid of transportGroups) {
+    stopTransportTree(pid);
+  }
   if (activeComms) {
-    await activeComms.complete(false, !enqueueStarted);
+    try { await activeComms.complete(false, !enqueueStarted); }
+    catch (completionError) { if (deliveryDeadline === undefined) throw completionError; }
+  }
+  if (deliveryDeadline !== undefined && !receiptWritten) {
+    process.stdout.write(JSON.stringify({ status: enqueueStarted ? 'unknown' : 'blocked',
+      agent: valuesForReceipt?.agent, sessionId: valuesForReceipt?.session,
+      correlationId: valuesForReceipt?.correlation,
+      delivery: { attempted: enqueueStarted }, reason: error.message }) + '\n');
   }
   process.stderr.write(`agent-native-call: ${error.message}\n`);
-  process.exit(error.exitCode || 1);
+  process.exit(deliveryDeadline !== undefined && !enqueueStarted ? 78 : error.exitCode || 1);
 }

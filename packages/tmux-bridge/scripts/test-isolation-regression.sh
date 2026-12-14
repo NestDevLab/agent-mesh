@@ -64,11 +64,14 @@ python3 test/session-sleep.test.py
 python3 test/run-receipt.test.py
 python3 test/agent-waker.test.py
 python3 test/session-controller.test.py
+python3 test/mesh-schedules.test.py
+python3 test/mesh-schedule-delivery.test.py
 python3 test/owner-notify.test.py
 python3 test/agent-watch-search.test.py
 scripts/socket-isolation-test.sh
 scripts/smoke-test.sh
 scripts/agent-send-readiness-test.sh
+scripts/codex-conversation-guard-test.sh
 python3 scripts/idle-expiry-test.py
 scripts/launch-options-test.sh
 scripts/mesh-cli-smoke.sh

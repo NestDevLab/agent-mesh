@@ -26,6 +26,19 @@ with its native timestamp; repeated unchanged observations do not refresh it. Ne
 maintain a session list or infer archive state from silence. For an immediate explicit
 update use `mesh-graph.mjs catalog update --session <agent:uuid> --summary "..."`.
 
+## Item schedules
+
+Use `bin/agent-mesh schedule list|show|add|pause|resume|run|remove --help` for the
+Mesh-owned item registry and `bin/mesh-graph.mjs query schedules` for its read-only
+projection. See [the controller reference](docs/session-controller.md) for private
+state configuration, trigger definitions, DST, catch-up and run evidence.
+The existing controller reserves timed occurrences; no extra daemon is needed.
+Managed runs reach active item responsible claims through the existing fenced
+controller and group delivery; unresolved authority stays pending. Manual runs use a stable `--request-id` and never
+bypass pause/the controller fence. Confirm with `schedule confirm` as the delivered
+recipient; delivery is distinct from verified completion. External schedules require a reason
+and remain observational. Removing an entry retires it and preserves history.
+
 ## Use Policy
 
 - In Codex Desktop, use native task capabilities for Codex-to-Codex work when
@@ -412,6 +425,17 @@ paste or submit — its submit key would blind-confirm the dialog. Do not poll o
 resend: only a human can answer it. Have the user attach (writable, no `-r`),
 or relaunch the worker with an explicit `--approval-policy` (below).
 
+Exit `6` / `WRONG_CONVERSATION` means the pane is on the trust dialog, the Agent
+Command Center or a thread open elsewhere, or that a standalone Codex process
+holds a thread its launch did not open. Nothing more is typed. Inspect the pane,
+then `kill` the target and launch again; never resend into it. A Codex session
+served by an app-server (`--remote`) holds no thread lock, so only the view is
+checked there.
+
+`REPLY-NOT-EXTRACTED` on stderr with exit `0` means the turn finished but its
+text could not be read back, usually because a long reply pushed the prompt off
+the pane. Read it with `agent-read.sh --full`; do not resend.
+
 ```bash
 state=$($BIN/agent-wait.sh --agent claude "$TARGET" --timeout 300 --poll 8 --stall 180)
 ```
@@ -705,10 +729,10 @@ See `references/agent-mesh-repo-sync.md` for the full sequence and pitfalls.
   prompts small or pass them via a file instead of a huge inline heredoc; if a
   send lands mid-startup (prompt sits un-submitted, or `--status` shows
   `error`), `kill` the session, start a fresh one, and resend once `idle`.
-- **Codex trust dialog.** New directories prompt a workspace-trust dialog;
-  `agent-session.sh` confirms the current `Do you trust the contents of this
-  directory?` dialog only when its default first option is selected. If stuck,
-  check `--status` and capture the pane with `--full`.
+- **Codex trust dialog.** Folders with project settings prompt a trust dialog,
+  with or without `--remote`; `agent-session.sh` confirms it only while its first
+  option is visibly selected. On any other layout the launch fails instead of
+  returning a target, because text typed there can open another conversation.
 - **Claude trust dialog.** Claude 2.1.252+ can start with `No, exit` selected.
   The bridge recognizes only the exact safety prompt, labels, footer, and
   selection marker; it sends `Down`, re-captures the pane, and presses Enter

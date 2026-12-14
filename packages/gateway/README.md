@@ -2,6 +2,10 @@
 
 Phase 1 implementation slice for a sidecar Agent Mesh gateway.
 
+The gateway requires Node.js 20.10.0 or later. The Linux workspace broker uses
+an abstract Unix socket to hold its startup lock, and the worker flushes journal
+entries to disk.
+
 This package is intentionally separate from OpenClaw core. It currently covers envelope validation, context and agent registries, gateway routing, delivery lifecycle, append-only audit/storage replay, Discord transcript mapping stubs, a governed Codex runner stub, and injectable Discord runtime boundaries.
 
 The tmux transport can optionally use an injected Limen admission broker. Capacity-deferred work is

@@ -66,7 +66,7 @@ for (const [name, text, valid] of [
 test("Codex rejects a stale current token in scrollback before pasting", async t => {
   const root = await mkdtemp(join(tmpdir(), "mesh-stale-token-")); t.after(() => rm(root, { recursive: true, force: true }));
   const marker = join(root, "pasted");
-  await writeFile(join(root, "tmux"), '#!/bin/bash\ncase "$*" in *capture-pane*) printf "• [[R:0011223344556677]] stale [[/R:0011223344556677]]\\n›\\nGPT-6\\n";; *pane_current_command*) printf "codex\\n";; *load-buffer*|*paste-buffer*) printf pasted > "$FIXTURE_PASTE_MARKER";; esac\n', { mode: 0o755 });
+  await writeFile(join(root, "tmux"), '#!/bin/bash\ncase "$*" in *capture-pane*) printf "• [[R:0011223344556677]] stale [[/R:0011223344556677]]\\n›\\nGPT-6\\n";; *pane_current_command*) printf "codex\\n";; *pane_pid*) printf "%s\\n" "$PPID";; *load-buffer*|*paste-buffer*) printf pasted > "$FIXTURE_PASTE_MARKER";; esac\n', { mode: 0o755 });
   const send = fileURLToPath(new URL("../bin/agent-send.sh", import.meta.url));
   const response = spawnSync("/bin/bash", [send, "--agent", "codex", "--correlation-id", "fixture-task", "--result-token", "0011223344556677", "owned", "fixture request", "5"], { encoding: "utf8", env: { ...process.env, PATH: `${root}:${process.env.PATH}`, HOME: root, MESH_COMMS_STATE: join(root, "comms"), AGENT_FALLBACK_STATE: join(root, "fallback"), CODEX_NO_REMOTE: "1", MESH_GRAPH_DISABLE: "1", FIXTURE_PASTE_MARKER: marker } });
   assert.equal(response.status, 66, response.stderr); await assert.rejects(access(marker));
@@ -113,6 +113,7 @@ case "$*" in
    if [[ "$phase" == working ]]; then printf 'Working\\n'; printf 'done\\n' > "$FIXTURE_PHASE"; else cat "$FIXTURE_REPLY"; fi
   else printf 'gpt-6\\n›\\n'; fi;;
  *pane_current_command*) printf 'codex\\n';;
+ *pane_pid*) printf '%s\\n' "$PPID";;
  *cursor_x*) printf '2\\n';;
  *C-m*) printf 'working\\n' > "$FIXTURE_PHASE";;
 esac

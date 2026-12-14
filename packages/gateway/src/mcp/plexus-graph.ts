@@ -1,9 +1,10 @@
 import { createHmac, randomBytes } from "node:crypto";
-import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
+import { readPlexusWithAccess } from "./plexus-access.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { validItemRef } from "./item-ref.js";
 import { MeshReadError } from "./mesh-read-error.js";
-import type { MeshMcpOptions, MeshMcpPrincipal } from "./mesh-mcp.js";
+import type { MeshMcpOptions } from "./mesh-mcp.js";
 import { createPager } from "./plexus-cursor.js";
 import { PLEXUS_GRAPH_TOOLS, validLedgerReadGrants } from "./plexus-ledger.js";
 type GraphTool = (typeof PLEXUS_GRAPH_TOOLS)[number];
@@ -15,35 +16,6 @@ export type ExactGraphScope = {
 
 export interface PlexusGraphReader {
   readGraph(operation: GraphOperation, input: object, scope: ExactGraphScope): Promise<unknown>;
-}
-
-export interface PlexusGraphAccess {
-  auth: AuthInfo;
-  resolvePrincipal: () => MeshMcpPrincipal | Promise<MeshMcpPrincipal>;
-}
-
-export function assertPlexusGraphAssertion(auth: AuthInfo | undefined): asserts auth is AuthInfo {
-  if (auth?.extra?.cloudflareAccessAlgorithm !== "RS256" ||
-      typeof auth.expiresAt !== "number" || !Number.isFinite(auth.expiresAt) || auth.expiresAt <= Date.now() / 1000) {
-    throw new MeshReadError("authentication_required");
-  }
-}
-
-export async function readPlexusGraphWithAccess<T>(
-  access: PlexusGraphAccess, principal: MeshMcpPrincipal, read: () => Promise<T>
-): Promise<T> {
-  assertPlexusGraphAssertion(access.auth);
-  const admitted = JSON.stringify(principal);
-  try {
-    return await read();
-  } finally {
-    assertPlexusGraphAssertion(access.auth);
-    let current: MeshMcpPrincipal;
-    try { current = await access.resolvePrincipal(); }
-    catch { throw new MeshReadError("denied"); }
-    if (JSON.stringify(current) !== admitted) throw new MeshReadError("denied");
-    assertPlexusGraphAssertion(access.auth);
-  }
 }
 
 const identifier = z.string().min(1).max(320);
@@ -157,11 +129,11 @@ export function registerPlexusGraphTools(server: McpServer, options: MeshMcpOpti
   if (options.principal.allowedTools.includes(snapshotTool)) server.registerTool(snapshotTool, {
     description: "Read a bounded Plexus subgraph and start a scoped change cursor.",
     annotations, inputSchema: graphSnapshotQuery
-  }, input => graphResult(() => readPlexusGraphWithAccess(access, principal, () => reads.snapshot(options, input))));
+  }, input => graphResult(() => readPlexusWithAccess(access, principal, () => reads.snapshot(options, input))));
   if (options.principal.allowedTools.includes(changesTool)) server.registerTool(changesTool, {
     description: "Read authorized Plexus graph changes using the opaque cursor from a scoped snapshot.",
     annotations, inputSchema: graphChangesQuery
-  }, input => graphResult(() => readPlexusGraphWithAccess(access, principal, () => reads.changes(options, input))));
+  }, input => graphResult(() => readPlexusWithAccess(access, principal, () => reads.changes(options, input))));
 }
 
 async function graphResult(read: () => Promise<object>) {

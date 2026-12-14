@@ -232,6 +232,12 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
     for event in events:
         kind = event.get("kind")
         event_id = str(event.get("source_event_id") or "")
+        if kind == "human_message":
+            match = re.search(r"(?m)^AGENT-MESH SCHEDULE DATA run=([a-f0-9]{64})$", str(event.get("body") or ""))
+            if match:
+                pending["schedule_run_key"] = match.group(1)
+            else:
+                pending.pop("schedule_run_key", None)
         pending["latest_event_kind"] = kind
         pending["latest_event_id"] = event_id
         if kind in {"turn_started", "human_message"}:
@@ -255,9 +261,9 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
             if event.get("phase") == "final":
                 pending["last_reply"] = str(event.get("body") or "")
         elif kind == "question":
-            out.append({"event_id": event_id, "ref": ref, "kind": "QUESTION", "body": str(event.get("body") or ""), "timestamp": event.get("timestamp"), "selection": selected})
+            out.append({"event_id": event_id, "ref": ref, "kind": "QUESTION", "body": str(event.get("body") or ""), "timestamp": event.get("timestamp"), "selection": selected, **({"schedule_run_key": pending["schedule_run_key"]} if pending.get("schedule_run_key") else {})})
         elif kind == "tool" and event.get("schema") != "agent-mesh.event.v2" and event.get("tool_name") in {"AskUserQuestion", "request_user_input", "request_user_input_async"}:
-            out.append({"event_id": event_id, "ref": ref, "kind": "QUESTION", "body": str(event.get("body") or ""), "timestamp": event.get("timestamp"), "selection": selected})
+            out.append({"event_id": event_id, "ref": ref, "kind": "QUESTION", "body": str(event.get("body") or ""), "timestamp": event.get("timestamp"), "selection": selected, **({"schedule_run_key": pending["schedule_run_key"]} if pending.get("schedule_run_key") else {})})
         elif kind == "turn_complete":
             outcome = str(event.get("outcome") or "")
             error = event.get("error") or {}
@@ -271,10 +277,12 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
                 body, line_kind = str(reply), "REPLY"
             if (mode != "child" or line_kind not in {"REPLY", "NOREPLY"}) and (mode != "observe" or not observe_questions_only or line_kind == "ERROR"):
                 out.append({"event_id": event_id, "ref": ref, "kind": line_kind, "body": body, "timestamp": event.get("timestamp"), "selection": selected,
+                            **({"schedule_run_key": pending["schedule_run_key"]} if pending.get("schedule_run_key") else {}),
                             **({"completion": event["completion"]} if event.get("completion") else {}),
                             **({"turn_id": event.get("turn_id") or pending.get("turn_id")} if event.get("turn_id") or pending.get("turn_id") else {}),
                             "outcome": outcome, **({"error": error} if error else {})})
             pending.pop("last_reply", None)
+            pending.pop("schedule_run_key", None)
             pending["active"] = False
             pending.pop("turn_id", None)
     return out, pending

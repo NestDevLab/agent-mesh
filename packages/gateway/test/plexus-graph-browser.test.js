@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { resolveCloudflareAccessPrincipal } from "../dist/mcp/cloudflare-access.js";
+import { cloudflarePrincipalId, resolveCloudflareAccessPrincipal } from "../dist/mcp/cloudflare-access.js";
 import { createMeshMcpHandler } from "../dist/mcp/mesh-mcp.js";
-import { createPlexusGraphBrowserHandler } from "../dist/mcp/plexus-graph-browser.js";
+import { createPlexusBrowserHandler } from "../dist/mcp/plexus-browser.js";
 import { PlexusGraphReads } from "../dist/mcp/plexus-graph.js";
 import { ShellPlexusLedgerReader } from "../dist/mcp/plexus-ledger.js";
 import { startMeshMcpServer } from "../dist/mcp/serve.js";
@@ -115,7 +115,7 @@ async function fixture(t, { deniedNeighbours = true } = {}) {
     rateLimiter: { consume: (_id, tool) => stateHooks.rateLimitedTool !== tool },
     resolvePrincipal: identity => resolveCloudflareAccessPrincipal(identity, bindings)
   };
-  const browser = createPlexusGraphBrowserHandler(options, {
+  const browser = createPlexusBrowserHandler(options, {
     async authenticate(request) {
       const selector = request.headers.get("cf-access-jwt-assertion");
       if (!selector) throw new Error("Missing test assertion.");
@@ -598,8 +598,10 @@ test("both transports discard the graph result if the assertion expires during a
   assert.equal((await h.mcp(snapshotTool, mcpQuery)).content[0].text, "authentication_required");
 });
 
-test("the serving entry point mounts both v1 graph routes behind signed Access assertions", async t => {
+test("one signed browser session can read ledger links, graph snapshots and changes with separate cursors", async t => {
   const h = await fixture(t);
+  await h.link(nearbyUuid, ref);
+  h.bindings[0].allowedTools = [snapshotTool, changesTool, "mesh_plexus_ledger_sessions"];
   const config = join(h.stateRoot, "config.json");
   await writeFile(config, JSON.stringify({
     stateDir: join(h.stateRoot, "gateway"),
@@ -608,7 +610,7 @@ test("the serving entry point mounts both v1 graph routes behind signed Access a
       id, type: "workspace", name: "Fixture workspace", parent_id: null,
       policy_profile: "private", status: "active"
     })),
-    plexusLedger: { bridgeRoot },
+    plexusLedger: { bridgeRoot, ownerPrincipalId: cloudflarePrincipalId("user", principal) },
     bindings: h.bindings
   }));
   const probe = createServer();
@@ -656,11 +658,31 @@ test("the serving entry point mounts both v1 graph routes behind signed Access a
       mcpRequest(snapshotTool, mcpQuery, jwt))).json();
     assert.deepEqual((await callMcp(token)).result.structuredContent.sessions, sessions);
     assert.equal((await request(prefix + "/changes", { ...query, cursor }, token)).status, 200);
+    const linkedPath = "/api/plexus/v1/work-items/sessions";
+    const linkedQuery = { workspace_id: workspace, ref, limit: 1 };
+    const linked = await request(linkedPath, linkedQuery, token);
+    assert.equal(linked.status, 200);
+    const page = await linked.json();
+    assert.equal(page.sessions.length, 1);
+    assert.ok(page.next_cursor);
+    for (const [path, params] of [
+      [linkedPath, { ...linkedQuery, cursor }],
+      [prefix + "/changes", { ...query, cursor: page.next_cursor }]
+    ]) {
+      const wrongCursor = await request(path, params, token);
+      assert.equal(wrongCursor.status, 409);
+      assert.equal((await wrongCursor.json()).error.code, "cursor_stale");
+    }
     assert.equal((await request(prefix, query)).status, 401);
     assert.equal((await request(prefix, query, await sign({ aud: "different-audience" }))).status, 401);
     for (const invalid of [await sign({ exp: undefined }),
       await assertion().setProtectedHeader({ alg: "ES256", kid: "fixture-ec" }).sign(ec.privateKey)]) {
-      assert.equal((await request(prefix, query, invalid)).status, 401);
+      for (const path of [prefix, prefix + "/changes", linkedPath]) {
+        const denied = await request(path, {}, invalid);
+        assert.equal(denied.status, 401);
+        assert.equal(denied.headers.get("cache-control"), "no-store");
+        assert.equal((await denied.json()).error.code, "authentication_required");
+      }
       assert.equal((await callMcp(invalid)).result.content[0].text, "authentication_required");
     }
     assert.equal((await request("/api/plexus/v2/graph", query, token)).status, 404);
