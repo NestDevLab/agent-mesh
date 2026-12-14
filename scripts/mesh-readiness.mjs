@@ -66,7 +66,15 @@ const agentTmuxBundleFiles = [
   "bin/session-writer-status.mjs",
   "bin/codex-writer-ownership.mjs",
   "agents/claude.conf",
-  "agents/codex.conf"
+  "agents/codex.conf",
+  "bin/_mesh-launch-record.sh",
+  "bin/agent-lifecycle-archive.py",
+  "bin/agent-owner-notify.py",
+  "bin/agent-waker.py",
+  "bin/bridge-launch-record.py",
+  "bin/codex-thread-guard.py",
+  "bin/session-sleep.py",
+  "docs/group-delivery.md",
 ];
 const snowflakeIdPattern = /\b(?!([0-9])\1{16,19}\b)\d{17,20}\b/;
 function check(name, fn) { try { fn(); checks.push({ name, ok: true }); } catch (error) { checks.push({ name, ok: false, error: error.message }); } }
