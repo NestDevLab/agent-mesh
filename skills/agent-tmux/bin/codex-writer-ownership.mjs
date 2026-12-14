@@ -1,5 +1,5 @@
 /** Read-only thread lock ownership in the observer's Linux PID namespace. */
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 
 function identity(lock) {
@@ -18,30 +18,65 @@ function parseLocks(text) {
   });
 }
 
+function processStart(pid, procRoot) {
+  const text = readFileSync(`${procRoot}/${pid}/stat`, "utf8");
+  const end = text.lastIndexOf(")");
+  if (!text.startsWith(`${pid} (`) || end < 0) throw new Error("invalid process stat");
+  const fields = text.slice(end + 1).trim().split(/\s+/);
+  if (!/^[1-9]\d*$/.test(fields[19] ?? "") || fields[0] === "Z" || fields[0] === "X") {
+    throw new Error("unknown process identity");
+  }
+  return fields[19];
+}
+
+function holdsDescriptor(pid, procRoot, key) {
+  const directory = `${procRoot}/${pid}/fd`;
+  for (const fd of readdirSync(directory)) {
+    if (!/^\d+$/.test(fd)) continue;
+    try {
+      if (identity(statSync(`${directory}/${fd}`, { bigint: true })) === key) return true;
+    } catch { /* Vanished or inaccessible descriptors cannot prove ownership. */ }
+  }
+  return false;
+}
+
 export function inspectCodexWriters(sessionId, { procRoot = "/proc", codexHome }) {
   const writers = [];
   const lockPath = resolve(codexHome, "thread-writer-locks", `${sessionId}.lock`);
   let lock;
   try { lock = statSync(lockPath, { bigint: true }); }
-  catch (error) { return { writers, complete: error.code === "ENOENT" }; }
+  catch (error) { if (error.code !== "ENOENT") return { writers, complete: false }; }
+  let table;
+  try { table = parseLocks(readFileSync(`${procRoot}/locks`, "utf8")); }
+  catch { return { writers, complete: false }; }
+  if (!lock) {
+    try { statSync(lockPath, { bigint: true }); }
+    catch (error) { return { writers, complete: error.code === "ENOENT" }; }
+    return { writers, complete: false };
+  }
   if (!lock.isFile()) return { writers, complete: false };
   let holders;
   try {
     const key = identity(lock);
-    holders = parseLocks(readFileSync(`${procRoot}/locks`, "utf8"))
-      .filter(entry => !entry.waiting && entry.identity === key);
+    holders = table.filter(entry => !entry.waiting && entry.identity === key);
   } catch { return { writers, complete: false }; }
-  // An inherited flock can remain held after its recorded PID vanishes from this view.
-  let complete = holders.length > 0;
+  // Unlisted inherited locks remain Codex's responsibility at resume time.
+  let complete = true;
   for (const pid of new Set(holders.map(entry => entry.pid))) {
     try {
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("unknown lock holder");
+      const before = processStart(pid, procRoot);
       const command = readFileSync(`${procRoot}/${pid}/cmdline`, "utf8");
       if (!command.endsWith("\0") || command[0] === "\0") throw new Error("unreadable holder command");
       const argv = command.split("\0").filter(Boolean);
       if (!argv.length) throw new Error("empty holder command");
       const exclusiveFlock = holders.some(entry => entry.pid === pid && entry.type === "FLOCK" && entry.access === "WRITE");
-      writers.push({ pid, kind: "codex", role: exclusiveFlock ? codexRole(argv) : "cli" });
+      const role = exclusiveFlock ? codexRole(argv) : "cli";
+      if (role === "app-server" && !holdsDescriptor(pid, procRoot, identity(lock))) {
+        throw new Error("app-server no longer holds the selected lock descriptor");
+      }
+      if (processStart(pid, procRoot) !== before) throw new Error("process identity changed");
+      writers.push({ pid, kind: "codex", role });
     } catch {
       // A flock can outlive its listed PID when a child inherits the descriptor.
       complete = false;

@@ -307,7 +307,7 @@ c.commit()`,db,id,dbOnly]);
   assert.equal(get.code,0,get.stderr); assert.equal(JSON.parse(get.stdout).sessions[0].archived,true);
 });
 
-test("require-free refuses an unheld present Codex lock without changing default JSON", async () => {
+test("require-free accepts an unheld present Codex lock without changing default JSON", async () => {
   const home = await mkdtemp(join(tmpdir(), "mesh-codex-unknown-"));
   const id = "55555555-5555-4555-8555-555555555555";
   const procRoot = join(home, "proc");
@@ -322,6 +322,5 @@ test("require-free refuses an unheld present Codex lock without changing default
   assert.equal(normal.code, 0);
   assert.deepEqual(JSON.parse(normal.stdout), { agent: "codex", sessionId: id, writers: [] });
   const strict = await runWriter(home, [...args, "--require-free"], env);
-  assert.equal(strict.code, 5);
-  assert.match(strict.stderr, /ownership is unknown/);
+  assert.equal(strict.code, 0, strict.stderr);
 });

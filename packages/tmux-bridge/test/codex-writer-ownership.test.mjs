@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inspectCodexWriters } from '../bin/codex-writer-ownership.mjs';
-import { addKernelHolder, kernelLockLine, holdRealFlock, assertStillLocked } from './fixtures/codex-writer-inventory.mjs';
+import { addKernelHolder, kernelLockLine, holdRealFlock, holdRealAppServer, assertStillLocked } from './fixtures/codex-writer-inventory.mjs';
 
 const session = '11111111-1111-4111-8111-111111111111';
 async function fixture(t) {
@@ -50,12 +50,12 @@ test('tightening permissions after a real flock never proves absence', async t =
   assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
 });
 
-test('an inherited real flock with its listed process gone stays unknown', async t => {
+test('an unlisted inherited real flock defers to the native Codex lock', async t => {
   const f = await fixture(t), holder = await holdRealFlock(t, f.lock);
   await holder.inherit();
   assertStillLocked(f.lock);
   await assert.rejects(readFile(`/proc/${holder.pid}/cmdline`), { code: 'ENOENT' });
-  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: true });
 });
 
 test('a replacement lock file does not inherit the previous inode owner', async t => {
@@ -64,14 +64,14 @@ test('a replacement lock file does not inherit the previous inode owner', async 
   const previous = join(f.root, 'previous.lock');
   await rename(f.lock, previous); await writeFile(f.lock, '');
   assertStillLocked(previous);
-  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: true });
 });
 
 test('waiters alone are not owners and unrelated processes do not matter', async t => {
   const f = await fixture(t);
   await addKernelHolder(f.proc, f.lock, 200, { waiting: true, unreadable: true });
   await mkdir(join(f.proc, '300'));
-  assert.deepEqual(f.inspect(), { writers: [], complete: false });
+  assert.deepEqual(f.inspect(), { writers: [], complete: true });
 });
 
 test('a held entry wins over its blocked waiter and preserves app-server role', async t => {
@@ -130,11 +130,13 @@ for (const code of ['EACCES', 'ELOOP', 'ENOTDIR', 'EIO']) {
   });
 }
 
-test('an unheld present file stays unknown; an absent file is free even without a lock table', async t => {
+test('unheld and absent files are free, but an absent lock table remains unknown', async t => {
   const f = await fixture(t);
-  assert.deepEqual(f.inspect(), { writers: [], complete: false });
-  await rm(f.lock); await rm(join(f.proc, 'locks'));
   assert.deepEqual(f.inspect(), { writers: [], complete: true });
+  await rm(f.lock);
+  assert.deepEqual(f.inspect(), { writers: [], complete: true });
+  await rm(join(f.proc, 'locks'));
+  assert.deepEqual(f.inspect(), { writers: [], complete: false });
 });
 
 test('a directory in place of a lock file is unknown', async t => {
@@ -159,5 +161,33 @@ for (const [type, access] of [['POSIX', 'WRITE'], ['FLOCK', 'READ']]) {
     const f = await fixture(t);
     await addKernelHolder(f.proc, f.lock, 100, { argv: ['codex', 'app-server'], type, access });
     assert.deepEqual(f.inspect(), { writers: [{ pid: 100, kind: 'codex', role: 'cli' }], complete: true });
+  });
+}
+
+test('a live listed app-server must still have its own descriptor', async t => {
+  const f = await fixture(t), holder = await holdRealAppServer(t, f.lock);
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [{ pid: holder.pid, kind: 'codex', role: 'app-server' }], complete: true });
+  await holder.handoff();
+  assertStillLocked(f.lock);
+  const table = await readFile('/proc/locks', 'utf8');
+  assert.ok(table.includes(` ${holder.pid} `), 'the original holder PID must remain listed');
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+});
+
+for (const failure of ['closed descriptor', 'different inode', 'unreadable descriptors', 'changed start', 'missing start', 'zombie']) {
+  test(`app-server proof fails closed: ${failure}`, async t => {
+    const f = await fixture(t);
+    await addKernelHolder(f.proc, f.lock, 100, { argv: ['codex', 'app-server'] });
+    const descriptor = join(f.proc, '100/fd/7'), processStat = join(f.proc, '100/stat');
+    if (failure === 'closed descriptor') await rm(descriptor);
+    if (failure === 'different inode') { await rm(descriptor); const other = join(f.root, 'other'); await writeFile(other, ''); await symlink(other, descriptor); }
+    if (failure === 'unreadable descriptors') { const read = fs.readdirSync; mockFs(t, 'readdirSync', (path, ...args) => { if (path === join(f.proc, '100/fd')) throw new Error('denied'); return read(path, ...args); }); }
+    if (failure === 'missing start') await rm(processStat);
+    if (failure === 'zombie') await writeFile(processStat, `100 (fixture) Z ${Array(18).fill('0').join(' ')} 12345\n`);
+    if (failure === 'changed start') {
+      const read = fs.readFileSync; let calls = 0;
+      mockFs(t, 'readFileSync', (path, ...args) => { const result = read(path, ...args); return path === processStat && ++calls > 1 ? result.replace('12345', '12346') : result; });
+    }
+    assert.deepEqual(f.inspect(), { writers: [], complete: false });
   });
 }

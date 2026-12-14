@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { addKernelHolder } from "./fixtures/codex-writer-inventory.mjs";
+import { addKernelHolder, lifecycleResumeArgs } from "./fixtures/codex-writer-inventory.mjs";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -158,12 +158,7 @@ function rolloutPath(f) {
 // turn for every line typed into the pane, so blocked input is observable. Its
 // script file is named app-server when it must look like `codex app-server`.
 const HOLDER = [
-  "import fcntl,json,os,signal,sys,time",
-  "def stopped(signum, frame):",
-  "    os.unlink(sys.argv[1])",
-  "    sys.exit(0)",
-  "signal.signal(signal.SIGHUP, stopped)",
-  "signal.signal(signal.SIGTERM, stopped)",
+  "import fcntl,json,sys,time",
   "h=open(sys.argv[1],'a')",
   "fcntl.flock(h,fcntl.LOCK_EX)",
   "print(sys.argv[2], flush=True)",
@@ -228,6 +223,7 @@ test("release kills an idle target and proves its CLI writer is gone", async () 
   assert.equal(released.code, 0, released.stderr);
   assert.match(released.stdout, new RegExp(`thread ${f.id}: no writer`));
   assert.match(released.stdout, new RegExp(`Released ${target}`));
+  await assertLeftoverConsumers(f);
   assert.equal(tmux("has-session", "-t", target), null);
 
   const missing = await run(f, ["--agent", "codex", "release", target], SETTLE);
@@ -382,14 +378,13 @@ test("release of a Codex target with no known thread asks for the session id", a
   tmux("kill-session", "-t", target);
 });
 
-for (const inventory of ["missing-table", "no-holder", "unreadable-holder"]) {
+for (const inventory of ["missing-table", "unreadable-holder"]) {
   test(`resume refuses incomplete kernel ownership: ${inventory}`, async () => {
     const f = await fixture("79000000-0000-4000-8000-000000000009");
     await writeRollout(join(f.codex, "sessions"), f.id, f.home);
     writeThreadsDb(f.codex, [{ id: f.id, source: "cli" }]);
     const procRoot = await fakeWriter(f, ["codex"]);
     if (inventory === "missing-table") await rm(join(procRoot, "locks"));
-    if (inventory === "no-holder") await writeFile(join(procRoot, "locks"), "");
     if (inventory === "unreadable-holder") await rm(join(procRoot, "4242", "cmdline"));
     const target = `mesh-resume-guard-incomplete-${process.pid}`;
     const result = await run(f, ["--agent", "codex", "resume", f.id, target], { AGENT_WRITER_PROC_ROOT: procRoot });
@@ -398,3 +393,37 @@ for (const inventory of ["missing-table", "no-holder", "unreadable-holder"]) {
     assert.equal(tmux("has-session", "-t", target), null);
   });
 }
+
+async function assertLeftoverConsumers(f) {
+  const lock = join(f.codex, 'thread-writer-locks', `${f.id}.lock`);
+  assert.equal(await readFile(lock, 'utf8'), '', 'normal release/crash leaves its lock file');
+  writeThreadsDb(f.codex, [{ id: f.id, source: 'cli' }]);
+  const env = { ...process.env, HOME: f.home, CODEX_HOME: f.codex, AGENT_WRITER_PROC_ROOT: '/proc',
+    XDG_STATE_HOME: join(f.home, 'state'), PYTHONDONTWRITEBYTECODE: '1' };
+  const bin = join(packageRoot, 'bin');
+  const call = (command, args) => exec(command, args, { env, timeout: 10000 });
+  const free = await call('node', [join(bin, 'session-writer-status.mjs'), '--agent', 'codex', '--session', f.id, '--json', '--require-free', '--require-complete']);
+  assert.deepEqual(JSON.parse(free.stdout).writers, []);
+  assert.equal(JSON.parse(free.stdout).discovery.complete, true);
+  await call('python3', ['-B', join(bin, 'codex-thread-guard.py'), 'release-verify', '--session', f.id, '--timeout', '1']);
+  await call('python3', ['-B', join(bin, 'codex-thread-guard.py'), 'resume-check', '--session', f.id]);
+  const lifecycle = await call('python3', lifecycleResumeArgs(bin, f.id));
+  assert.equal(JSON.parse(lifecycle.stdout).native, f.id);
+  const state = join(f.home, 'graph');
+  const graph = args => call('node', [join(bin, 'mesh-graph.mjs'), '--state', state, ...args]);
+  await graph(['add', '--agent', 'codex', '--runtime-uuid', f.id, '--tmux-target', 'retired-fixture', '--cwd', f.home, '--json']);
+  const plexus = JSON.parse((await graph(['query', 'resume', '--input', JSON.stringify({ session: `codex:${f.id}` }), '--json'])).stdout);
+  assert.equal(plexus.writer.state, 'free');
+  assert.equal(plexus.resumable, true);
+}
+
+test('SIGKILL leftover passes release verification and every resume consumer', async () => {
+  const f = await fixture('79000000-0000-4000-8000-000000000019');
+  await writeTurn(f, ['task_started', 'task_complete']);
+  const target = `mesh-resume-guard-crash-${process.pid}`;
+  await holdLock(f, target);
+  const pid = Number(tmux('display-message', '-p', '-t', target, '#{pane_pid}').trim());
+  process.kill(pid, 'SIGKILL');
+  for (let i = 0; i < 50 && tmux('has-session', '-t', target) !== null; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await assertLeftoverConsumers(f);
+});

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createAppServer } from './fixtures/fake-app-server.mjs';
-import { addKernelHolder, holdRealFlock } from './fixtures/codex-writer-inventory.mjs';
+import { addKernelHolder, holdRealFlock, holdRealAppServer, lifecycleResumeArgs } from './fixtures/codex-writer-inventory.mjs';
 
 const exec = promisify(execFile);
 const bin = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin');
@@ -23,9 +23,10 @@ async function fixture(t, mode = 'active') {
   const locks = join(codexHome, 'thread-writer-locks');
   await mkdir(locks, { recursive: true });
   const lock = join(locks, `${session}.lock`);
-  if (['standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'no-holder', 'waiter-only', 'replaced-lock'].includes(mode)) {
+  if (['standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock'].includes(mode)) {
     await writeFile(lock, '');
-    if (['symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner'].includes(mode)) {
+    if (mode === 'closed-app-server') { const holder = await holdRealAppServer(t, lock); await holder.handoff(); procRoot = '/proc'; }
+    else if (['symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner'].includes(mode)) {
       const holder = await holdRealFlock(t, lock);
       if (mode === 'inherited-owner') await holder.inherit();
       procRoot = '/proc';
@@ -58,7 +59,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
     requests.push(message);
     if (!message.id) return;
     if (message.method === 'thread/turns/list') {
-      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'no-holder', 'waiter-only', 'replaced-lock', 'absent-lock', 'absent-lock-no-table'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
+      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock', 'absent-lock', 'absent-lock-no-table'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
     } else if (message.method === 'turn/steer') {
       if (mode === 'timeout') return;
       if (mode === 'error') peer.send({ id: message.id, error: { code: -32600, message: 'synthetic steer failure' } });
@@ -96,6 +97,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
   }
   return {
     requests,
+    lifecycle: () => run('python3', lifecycleResumeArgs(bin, session)),
     group: () => run('python3', ['-c', `import sys,json; sys.path.insert(0,sys.argv[1]); from mesh_group_dispatch import native_transport; print(json.dumps(native_transport('codex:${session}', 'group-return', 'Synthetic response', timeout=3)))`, bin]),
     invoke: ({ message = 'Synthetic response', extra = [], flags = ['--steer-or-queue', '--delivery-only'] } = {}) => run(process.execPath,
       [join(bin, 'agent-native-call.mjs'), '--agent', 'codex', '--session', session, '--correlation-id', 'return-test',
@@ -198,7 +200,7 @@ for (const mode of ['active', 'reply-no-anchor', 'reply-stale-only']) {
   });
 }
 
-for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink-home', 80], ['symlink-ancestor', 80], ['permissions-changed', 80], ['unknown-owner', 81], ['unreadable-owner', 81], ['malformed-locks', 81], ['stat-error', 81], ['no-holder', 81], ['waiter-only', 81], ['replaced-lock', 81], ['inherited-owner', 81]]) {
+for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink-home', 80], ['symlink-ancestor', 80], ['permissions-changed', 80], ['unknown-owner', 81], ['unreadable-owner', 81], ['malformed-locks', 81], ['stat-error', 81], ['closed-app-server', 81], ['absent-lock-no-table', 81]]) {
   for (const flags of [['--steer-or-queue', '--delivery-only', '--resume'], ['--steer-or-queue']]) {
     test(`${mode} refuses composed delivery (${flags.join(' ')}) without queue or receipt`, async t => {
       const f = await fixture(t, mode);
@@ -206,7 +208,7 @@ for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink
       assert.equal(result.code, code, result.stderr);
       assert.equal(result.stdout, '');
       assert.doesNotMatch(result.stderr, /--resume/);
-      if (code === 81) assert.match(result.stderr, /check that no Codex process still has this session open, then resume it/);
+      if (code === 81) assert.match(result.stderr, /inspect the local lock and process evidence, then retry after ownership can be verified/);
       assert.deepEqual(await f.queueCalls(), []);
       assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
     });
@@ -226,8 +228,8 @@ for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink
   });
 }
 
-for (const mode of ['absent-lock', 'absent-lock-no-table']) {
-  test(`${mode} retains queue fallback only with an absent lock file`, async t => {
+for (const mode of ['absent-lock', 'no-holder', 'waiter-only', 'replaced-lock', 'inherited-owner']) {
+  test(`${mode} retains queue fallback with no listed holder`, async t => {
     const f = await fixture(t, mode);
     const result = await f.invoke({ extra: ['--resume'] });
     assert.equal(result.code, 0, result.stderr);
@@ -245,3 +247,11 @@ for (const mode of ['absent-lock', 'absent-lock-no-table']) {
     assert.equal((await f.queueCalls()).length, 1);
   });
 }
+
+test('lifecycle refuses a listed live app-server that closed its descriptor', async t => {
+  const f = await fixture(t, 'closed-app-server');
+  const result = await f.lifecycle();
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /writer status unknown/);
+  assert.deepEqual(await f.queueCalls(), []);
+});

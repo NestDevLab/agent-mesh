@@ -137,7 +137,7 @@ for (const owner of ['cli', 'cli-stale-active', 'cli-incomplete', 'none', 'stale
       }
     }
     const result = await f.run('codex', [session, '--message', 'Synthetic prompt']);
-    assert.equal(result.code, owner.startsWith('cli') ? 80 : ['unknown', 'incomplete', 'stale-lock'].includes(owner) ? 81 : 3, result.stderr);
+    assert.equal(result.code, owner.startsWith('cli') ? 80 : ['unknown', 'incomplete'].includes(owner) ? 81 : 3, result.stderr);
     assert.equal(result.stdout, '');
     assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
     if (owner.startsWith('cli')) {
@@ -145,9 +145,9 @@ for (const owner of ['cli', 'cli-stale-active', 'cli-incomplete', 'none', 'stale
       assert.match(result.stderr, /idle.*interrupt/);
       assert.doesNotMatch(result.stderr, /--resume|no active turn/);
     }
-    if (['unknown', 'incomplete', 'stale-lock'].includes(owner)) {
+    if (['unknown', 'incomplete'].includes(owner)) {
       assert.match(result.stderr, /ownership.*unknown/);
-      assert.match(result.stderr, /check that no Codex process still has this session open, then resume it/);
+      assert.match(result.stderr, /inspect the local lock and process evidence, then retry after ownership can be verified/);
       assert.doesNotMatch(result.stderr, /delete|unlink|rm /);
       assert.doesNotMatch(result.stderr, /--resume|no active turn/);
     }
