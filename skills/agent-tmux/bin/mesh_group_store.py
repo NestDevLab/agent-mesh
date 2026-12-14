@@ -281,7 +281,7 @@ class GroupStore:
                 role = _matched(ref.lower(), _ROLE_KEY, "role key")
                 group = db.execute("SELECT * FROM groups WHERE role_key = ?", (role,)).fetchone()
                 if group is None:
-                    title = " ".join(item["title"].split())[:70]
+                    title = " ".join(item["title"].split())[:70].rstrip()
                     name = f"📌 {item.get('id') or ref.split(':', 1)[-1]}: {title}"
                     _one_line(name, 160, "group name")
                     group_id = "group_" + uuid4().hex

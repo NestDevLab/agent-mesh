@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -328,4 +328,137 @@ test('real role-run expiry kills the inherited Python native transport subtree b
   assert.notEqual(result.killed, true, 'role-run must enforce its own fence before the outer test timeout');
   assert.match(result.stderr, /guarded writer deadline exceeded/);
   assert.equal((await f.calls()).length, 1);
+});
+
+async function guardedRun(t, body, env = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'mesh-role-run-')), state = join(root, 'graph'), pidPath = join(root, 'pid');
+  const run = (extra, args) => exec(process.execPath, [join(bin, 'mesh-graph.mjs'), '--state', state, '--json', ...args], { env: { ...process.env, ...extra } });
+  const graph = (...args) => run(env, args);
+  let pid;
+  t.after(async () => {
+    if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ }
+    await rm(root, { recursive: true, force: true });
+  });
+  await graph('add', '--agent', 'codex', '--runtime-uuid', session, '--tmux-target', 'fixture-role-run', '--cwd', root);
+  const role = ['--session', 'codex:' + session, '--role', 'global-controller', '--project', 'example'];
+  const claim = JSON.parse((await graph('role', 'claim', ...role, '--ttl', '60')).stdout).claim;
+  // The descendant has its own output, so closed pipes say nothing about it.
+  const driver = [
+    'import os,subprocess,sys',
+    `child=subprocess.Popen([sys.executable,'-c',${JSON.stringify(body)}],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)`,
+    'child.stdout.readline()',
+    "open(sys.argv[1]+'.new','w').write(str(child.pid))",
+    "os.rename(sys.argv[1]+'.new',sys.argv[1])",
+  ].join('\n');
+  const result = graph('role', 'run', ...role, '--claim-id', claim.id, '--input', JSON.stringify({ argv: ['python3', '-c', driver, pidPath] }))
+    .then(value => ({ code: 0, ...value }), error => ({ code: error.code, stderr: error.stderr }));
+  for (let tries = 0; !pid && tries < 2000; tries++) { pid = Number(await readFile(pidPath, 'utf8').catch(() => 0)); await pause(2); }
+  assert.ok(pid, 'the descendant must start');
+  const write = () => run({}, ['add', '--agent', 'codex', '--tmux-target', 'fixture-next-writer']);
+  return { pid, result, write, lock: join(state, 'graph.lock') };
+}
+
+test('role run holds the graph lock until a slow descendant has ended', async t => {
+  // Freeing this memory takes the kernel long enough to expose an early release.
+  const { pid, result, lock } = await guardedRun(t, "import time; data=b'x'*200_000_000; print('ready',flush=True); time.sleep(60)");
+  while (await stat(lock).catch(() => null)) await pause(1);
+  assert.equal(await running(pid), false, 'the lock was released while a descendant was still ending');
+  assert.equal((await result).code, 0);
+});
+
+const preload = code => ({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(code)}` });
+const ignoreGroupKill = preload("const kill=process.kill.bind(process);process.kill=(pid,signal)=>pid<0&&signal==='SIGKILL'||kill(pid,signal)");
+async function age(lock) { const old = Date.now() / 1000 - 65; await utimes(lock, old, old); }
+
+test('a lock kept for a surviving process is taken over only after that process has ended', async t => {
+  const { pid, result, write, lock } = await guardedRun(t, "import time; print('ready',flush=True); time.sleep(60)", ignoreGroupKill);
+  const { code, stderr } = await result;
+  assert.equal(code, 1);
+  assert.match(stderr, /processes did not end; graph lock kept/);
+  await age(lock);
+  await assert.rejects(write(), /graph is busy/, 'an old lock must not admit a writer beside the survivor');
+  assert.equal(await running(pid), true);
+  process.kill(pid, 'SIGKILL');
+  while (await running(pid)) await pause(5);
+  await age(lock);
+  await write();
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
+});
+
+test('a surviving process whose main thread has ended still keeps the lock', async t => {
+  const { pid, result, write, lock } = await guardedRun(t, [
+    'import ctypes,threading,time',
+    "threading.Thread(target=lambda: (time.sleep(.2), print('ready',flush=True), time.sleep(60))).start()",
+    'ctypes.CDLL(None).pthread_exit(None)',
+  ].join('\n'), ignoreGroupKill);
+  assert.equal(await running(pid), false, 'the fixture must look like a zombie');
+  const { code, stderr } = await result;
+  assert.equal(code, 1);
+  assert.match(stderr, /processes did not end; graph lock kept/);
+  await age(lock);
+  await assert.rejects(write(), /graph is busy/);
+  process.kill(pid, 'SIGKILL');
+  while (await stat(`/proc/${pid}/task`).then(entry => entry.nlink > 3, () => false)) await pause(5);
+  await age(lock);
+  await write();
+});
+
+test('a kept lock ignores a later process that reuses the pid of a survivor', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  await mkdir(lock);
+  const start = (await readFile(`/proc/${process.pid}/stat`, 'utf8')).split(') ').pop().split(' ')[19];
+  const keep = async value => { await writeFile(join(lock, 'survivors.json'), JSON.stringify([{ pid: process.pid, start: value }])); await age(lock); };
+  await keep(start);
+  await assert.rejects(write(), /graph is busy/);
+  await keep(String(Number(start) - 1));
+  await write();
+});
+
+test('an invalid survivor record refuses a writer until the lock is removed by hand', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  const events = join(dirname(lock), 'events.jsonl'), before = await readFile(events, 'utf8');
+  const start = '1', live = process.pid, missing = 2 ** 31 - 1;
+  for (const [name, record] of Object.entries({
+    'live pid without start': JSON.stringify([{ pid: live }]),
+    'missing pid without start': JSON.stringify([{ pid: missing }]),
+    'numeric start': JSON.stringify([{ pid: missing, start: 1 }]),
+    'start without pid': JSON.stringify([{ start }]),
+    'text pid': JSON.stringify([{ pid: String(missing), start }]),
+    'one incomplete entry of two': JSON.stringify([{ pid: missing, start }, { pid: live }]),
+    'truncated': JSON.stringify([{ pid: live, start }]).slice(0, -4),
+    'empty file': '', 'object': '{}', 'null': 'null', 'null entry': '[null]', 'no entry': '[]',
+  })) await t.test(name, async () => {
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, 'survivors.json'), record);
+    await age(lock);
+    await assert.rejects(write(), error => error.stderr.includes(`invalid survivor record: ${join(lock, 'survivors.json')}`) && error.stderr.includes(`remove ${lock}`));
+    assert.equal(await readFile(events, 'utf8'), before);
+    await stat(lock);
+  });
+  await rm(lock, { recursive: true });
+  await write();
+});
+
+test('an old lock without a survivor record is still taken over by age', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  await mkdir(lock);
+  await age(lock);
+  await write();
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
+});
+
+test('role run ignores an unrelated group that reuses its group id', async t => {
+  const reuse = preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const kill = process.kill.bind(process), read = fs.readFileSync, list = fs.readdirSync; let group;
+    process.kill = (pid, signal) => { if (pid < 0 && signal === 'SIGKILL') group = -pid; return signal === 0 && pid === -group || kill(pid, signal); };
+    fs.readdirSync = (path, ...rest) => group && path === '/proc' ? [String(group), String(group + 1)] : list(path, ...rest);
+    fs.readFileSync = (path, ...rest) => { const pid = group && [group, group + 1].find(id => path === '/proc/' + id + '/stat');
+      return pid ? pid + ' (later group) S 1 ' + group + ' ' + '0 '.repeat(16) + '9999999999 0' : read(path, ...rest); };
+    syncBuiltinESMExports();`);
+  const { result, lock } = await guardedRun(t, "print('ready',flush=True)", reuse);
+  assert.equal((await result).code, 0);
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
 });
