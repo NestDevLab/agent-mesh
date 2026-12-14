@@ -397,6 +397,41 @@ test('a kept lock ignores a later process that reuses the pid of a survivor', as
   await write();
 });
 
+test('an invalid survivor record refuses a writer until the lock is removed by hand', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  const events = join(dirname(lock), 'events.jsonl'), before = await readFile(events, 'utf8');
+  const start = '1', live = process.pid, missing = 2 ** 31 - 1;
+  for (const [name, record] of Object.entries({
+    'live pid without start': JSON.stringify([{ pid: live }]),
+    'missing pid without start': JSON.stringify([{ pid: missing }]),
+    'numeric start': JSON.stringify([{ pid: missing, start: 1 }]),
+    'start without pid': JSON.stringify([{ start }]),
+    'text pid': JSON.stringify([{ pid: String(missing), start }]),
+    'one incomplete entry of two': JSON.stringify([{ pid: missing, start }, { pid: live }]),
+    'truncated': JSON.stringify([{ pid: live, start }]).slice(0, -4),
+    'empty file': '', 'object': '{}', 'null': 'null', 'null entry': '[null]', 'no entry': '[]',
+  })) await t.test(name, async () => {
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, 'survivors.json'), record);
+    await age(lock);
+    await assert.rejects(write(), error => error.stderr.includes(`invalid survivor record: ${join(lock, 'survivors.json')}`) && error.stderr.includes(`remove ${lock}`));
+    assert.equal(await readFile(events, 'utf8'), before);
+    await stat(lock);
+  });
+  await rm(lock, { recursive: true });
+  await write();
+});
+
+test('an old lock without a survivor record is still taken over by age', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  await mkdir(lock);
+  await age(lock);
+  await write();
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
+});
+
 test('role run ignores an unrelated group that reuses its group id', async t => {
   const reuse = preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
     const kill = process.kill.bind(process), read = fs.readFileSync, list = fs.readdirSync; let group;

@@ -1417,8 +1417,15 @@ function groupSurvivors(group) {
 }
 
 function lockSurvivors(lock) {
-  try { return JSON.parse(readFileSync(join(lock, "survivors.json"), "utf8")); }
+  const path = join(lock, "survivors.json");
+  let text, survivors;
+  try { text = readFileSync(path, "utf8"); }
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  try { survivors = JSON.parse(text); } catch { /* Refused below. */ }
+  const valid = Array.isArray(survivors) && survivors.length > 0
+    && survivors.every(entry => Number.isSafeInteger(entry?.pid) && entry.pid > 1 && /^\d+$/.test(typeof entry.start === "string" ? entry.start : ""));
+  if (!valid) throw new Error(`invalid survivor record: ${path}; make sure that no process of the last \`role run\` is left, then remove ${lock} (see "Recover an invalid survivor record" in session-catalog.md)`);
+  return survivors;
 }
 
 async function allEnded(processes, timeoutMs) {

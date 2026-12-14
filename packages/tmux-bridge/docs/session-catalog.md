@@ -59,6 +59,12 @@ start time of each remaining process in `graph.lock/survivors.json`. Other comma
 `graph is busy`. The lock can be taken over once it is older than 60 seconds and none of those
 processes exists any more. Age alone is enough only for a lock without that file.
 
+Recover an invalid survivor record: if `survivors.json` is damaged or incomplete, writers fail with
+`invalid survivor record` and never take the lock over. List the processes of a guarded command with
+`command grep -l PROJECT_DIRECTOR_GUARD_CLAIM /proc/[0-9]*/environ 2>/dev/null`, as the user that runs them,
+and end the ones that are left. A process stuck while ending may not be listed, so restart the host
+if you are not sure. Then remove the `graph.lock` directory.
+
 A session holds one outstanding role claim at a time. Release it before changing role or project;
 the holder may release an expired claim with its exact token. This prevents a partial takeover from
 silently fencing unrelated grants.
