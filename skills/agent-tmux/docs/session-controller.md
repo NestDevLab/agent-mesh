@@ -307,6 +307,65 @@ emits no automatic parent report; a recipient may make at most one substantive
 report under its existing mandate. Existing project work observations still use
 their established routing.
 
+### Run attention receipts
+
+The existing follower's schedule-caused `QUESTION` and `ERROR` observations are
+stored separately from transport delivery and recipient confirmation. The
+controller ingests these receipts before excluding Director sessions, so a
+Director who is also the responsible can report attention. It then applies the
+same loop guard: a receipt creates no run, wake, model call or group message and
+changes no due cursor, attempt, backoff or verified success. Other causal
+completion rows remain consumed without creating attention.
+
+`agent-mesh schedule list` and the read-only Plexus projection expose
+`attention: "question"|"error"|null` on the entry and its `latest_run`. This is
+the newest observation of that run, ordered by source observation time, receipt
+time and event ID. A newer run starts with null attention; later observations
+of an older run do not spill into its successor. Confirmation remains separate
+and does not erase the attention record.
+
+`agent-mesh schedule show <id>` exposes `observations` on each returned run,
+including `latest_run`. Each timeline contains at most the latest 50 receipts,
+presented in chronological order. `observation_count` reports the full stored
+count and `observations_truncated` indicates omitted older receipts. The existing
+`--limit` still limits runs, not observations. All receipts remain stored.
+`last_observation` is also available on the list's latest run without loading its
+complete timeline.
+
+Each receipt contains the run key, source event ID, `source: "follower"`, exact
+source session `ref`, kind, `observed_at`, `received_at` and a data-only summary.
+Summaries collapse whitespace and retain at most 512 characters; source event
+IDs are limited to 256 characters. A missing source timestamp uses the first
+receipt time, preserved on duplicates. Receipt identity is the run key plus
+source event ID: identical repeats are idempotent and conflicting payloads are
+rejected. The source must equal the delivered recipient, or be in the pinned
+routing destinations of an `unknown` or still-`dispatching` run. Pending,
+refused and unrelated runs cannot acquire observations. A receipt carries no
+authority to change routing, permissions or task state. Invalid or unbound
+receipts appear in `last_cycle.errors` as `schedule-observation` errors and are
+still prevented from feeding a wake loop.
+
+A SQLite or filesystem persistence failure is reported with `retry_pending:
+true`. The existing controller state retains only the validated receipt ID,
+source ref, kind, timestamps and bounded summary in
+`pending_schedule_observations`, saved together with the event-file cursors.
+Independent input rows continue normally and do not need replay. After the first
+storage failure in a project cycle, later receipt rows are staged without more
+failing storage calls. Existing controller cycles retry the retained receipts;
+there is no new timer, wake queue or authority. Successful or already-stored
+receipts clear their pending data. Recipient/run binding is checked again on
+recovery; rejected or conflicting data reports `retry_pending: false` and does
+not become attention. If the storage failure persists, its error remains visible
+each cycle and the bounded receipt payloads remain in controller state until
+storage is restored. The normal project inputs continue to advance. Retention
+is operational ingestion recovery, not a delivery retry or confirmation.
+
+The observations table and its index are initialized only on the private
+registry's write path. List/show do not create missing state or migrate an older
+database: an absent observations table is presented as an empty timeline and
+null attention. Existing follower file baselines remain in force; this change
+adds no historical backfill or new event producer.
+
 Use `kind: external` with a required `reason` to describe a separately owned
 scheduler. It is listed with next-run information but never executed by this
 controller. Actual host exception definitions belong in private registry data,

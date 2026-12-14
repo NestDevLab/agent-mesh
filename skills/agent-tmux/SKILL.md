@@ -425,6 +425,17 @@ paste or submit — its submit key would blind-confirm the dialog. Do not poll o
 resend: only a human can answer it. Have the user attach (writable, no `-r`),
 or relaunch the worker with an explicit `--approval-policy` (below).
 
+Exit `6` / `WRONG_CONVERSATION` means the pane is on the trust dialog, the Agent
+Command Center or a thread open elsewhere, or that a standalone Codex process
+holds a thread its launch did not open. Nothing more is typed. Inspect the pane,
+then `kill` the target and launch again; never resend into it. A Codex session
+served by an app-server (`--remote`) holds no thread lock, so only the view is
+checked there.
+
+`REPLY-NOT-EXTRACTED` on stderr with exit `0` means the turn finished but its
+text could not be read back, usually because a long reply pushed the prompt off
+the pane. Read it with `agent-read.sh --full`; do not resend.
+
 ```bash
 state=$($BIN/agent-wait.sh --agent claude "$TARGET" --timeout 300 --poll 8 --stall 180)
 ```
@@ -774,10 +785,10 @@ See `references/agent-mesh-repo-sync.md` for the full sequence and pitfalls.
   prompts small or pass them via a file instead of a huge inline heredoc; if a
   send lands mid-startup (prompt sits un-submitted, or `--status` shows
   `error`), `kill` the session, start a fresh one, and resend once `idle`.
-- **Codex trust dialog.** New directories prompt a workspace-trust dialog;
-  `agent-session.sh` confirms the current `Do you trust the contents of this
-  directory?` dialog only when its default first option is selected. If stuck,
-  check `--status` and capture the pane with `--full`.
+- **Codex trust dialog.** Folders with project settings prompt a trust dialog,
+  with or without `--remote`; `agent-session.sh` confirms it only while its first
+  option is visibly selected. On any other layout the launch fails instead of
+  returning a target, because text typed there can open another conversation.
 - **Claude trust dialog.** Claude 2.1.252+ can start with `No, exit` selected.
   The bridge recognizes only the exact safety prompt, labels, footer, and
   selection marker; it sends `Down`, re-captures the pane, and presses Enter

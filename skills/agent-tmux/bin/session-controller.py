@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import signal
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -82,7 +83,7 @@ def stamp(value):
     return parsed.timestamp()
 
 
-def observe(project, state, now, catalog=None, snapshots=None):
+def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store=None, errors=None):
     """Advance cursors only in the returned state; caller persists before delivery."""
     # Retain obsolete observations as receipts, including their full payloads.
     # Never alter a batch whose enqueue outcome still needs reconciliation.
@@ -95,6 +96,43 @@ def observe(project, state, now, catalog=None, snapshots=None):
             state['pending'].pop(identity)
     for field in ('activity_at', 'started_at', 'last_input_at', 'safety_requested_at'):
         state.pop(field, None)
+
+    # Persist failed receipt data with the file cursors in the existing state.
+    # Retry only these receipts; independent input rows never need replay.
+    storage_failed = False
+    def receipt_error(receipt, error, retry_pending):
+        if errors is not None:
+            errors.append({'component': 'schedule-observation', 'event_id': receipt.get('event_id'),
+                           'run_key': receipt.get('key'), 'error': str(error), 'retry_pending': retry_pending})
+
+    def persist_receipt(receipt):
+        nonlocal storage_failed
+        identity = key([receipt['key'], receipt['event_id']])
+        pending = state.get('pending_schedule_observations', {})
+        previous = pending.get(identity)
+        if previous is not None and any(previous.get(field) != value for field, value in receipt.items() if field != 'now'):
+            receipt_error(receipt, 'receipt conflicts with pending observation', True)
+            return
+        if storage_failed:
+            state.setdefault('pending_schedule_observations', {}).setdefault(identity, receipt)
+            return
+        try:
+            schedule_store.record_observation(**receipt)
+        except (sqlite3.Error, OSError) as error:
+            state.setdefault('pending_schedule_observations', {}).setdefault(identity, receipt)
+            storage_failed = True  # one failing storage call per project/cycle
+            receipt_error(receipt, error, True)
+        except (ValueError, KeyError, TypeError) as error:
+            pending.pop(identity, None)
+            receipt_error(receipt, error, False)
+        else:
+            pending.pop(identity, None)
+
+    if schedule_store is not None:
+        for receipt in list(state.get('pending_schedule_observations', {}).values()):
+            persist_receipt(receipt)
+            if storage_failed:
+                break
 
     events = []
     def add(kind, value, identity=None):
@@ -147,6 +185,17 @@ def observe(project, state, now, catalog=None, snapshots=None):
                 raise RuntimeError(f'event log truncated: {path}')
             for line in data[cursor:end].splitlines():
                 item = json.loads(line)
+                # Schedule-caused questions/errors are data receipts even when
+                # their responsible also holds an excluded Director role.
+                if item.get('schedule_run_key') and item.get('kind') in {'QUESTION', 'ERROR'} and schedule_store is not None:
+                    try:
+                        observed_at = stamp(item['timestamp']) if item.get('timestamp') is not None else None
+                        receipt = ScheduleStore.prepare_observation(item['schedule_run_key'], item.get('event_id'),
+                            item.get('ref'), item['kind'].lower(), observed_at, item.get('body', ''), now=now)
+                    except (ValueError, KeyError, TypeError) as error:
+                        receipt_error({'key': item.get('schedule_run_key'), 'event_id': item.get('event_id')}, error, False)
+                    else:
+                        persist_receipt(receipt)
                 excluded = {r['sessionId'] for r in (catalog or {}).get('sessions', [])
                             if r.get('role') in {'director', 'global-controller'} or
                             any(c['role'] in {'director', 'global-controller'} for c in r.get('claims', []))}
@@ -268,6 +317,7 @@ def step(config, deliver=True, now=None):
     report = {'at': now, 'mode': mode, 'projects': {}, 'errors': []}
     # Reservation and delivery run inside the existing role-run fence.
     report['schedules'] = {'reserved': [], 'dispatch': 'undeliverable: no responsible'}
+    registry = None
     try:
         registry = ScheduleStore(config.get('schedule_state'))
         report['schedules']['reserved'], pause_states = scan_schedules(config, registry, now, report['errors'])
@@ -279,7 +329,7 @@ def step(config, deliver=True, now=None):
     for project in config['projects']:
         ps = state['projects'].setdefault(project['id'], {})
         try:
-            observe(project, ps, now, catalog, snapshots)
+            observe(project, ps, now, catalog, snapshots, schedule_store=registry, errors=report['errors'])
             save(path, state)  # durable observations before any enqueue attempt
             pending = ps.get('pending', {})
             if not pending:

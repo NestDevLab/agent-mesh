@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, rm, symlink, readdir, readFile, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, mkdir, rm, symlink, readdir, readFile, writeFile, lstat } from "node:fs/promises";
+import { request } from "node:http";
+import { Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
-import "./ts-extension-resolver.mjs";
-const { selectWorkspacePath } = await import("../src/mcp/workspace-path-policy.ts");
-const { startWorkspaceBroker } = await import("../src/mcp/workspace-broker.ts");
-const { WorkspaceWorkerRouter } = await import("../src/mcp/workspace-worker.ts");
-const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
-const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
-const { MeshMcpFacade } = await import("../src/mcp/mesh-mcp.ts");
+import { selectWorkspacePath } from "../dist/mcp/workspace-path-policy.js";
+import { startWorkspaceBroker, claimListenPath } from "../dist/mcp/workspace-broker.js";
+import { WorkspaceWorkerRouter } from "../dist/mcp/workspace-worker.js";
+import { MeshTaskCoordinator } from "../dist/mcp/mesh-task-coordinator.js";
+import { MeshTaskStore } from "../dist/mcp/mesh-task-store.js";
+import { MeshMcpFacade } from "../dist/mcp/mesh-mcp.js";
+import { sandboxArguments } from "../dist/mcp/workspace-sandbox.js";
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "mesh-broker-"));
   const cfg = { id: "broker.test", principalId: "owner", agentId: "agent.codex", workspaceId: "workspace.test", accessMode: "workspace-write", pathSelection: "client", provider: "codex", allowedRoots: ["/"], deniedRoots: [], codeRoot: resolve(new URL("../../..", import.meta.url).pathname), stateRoot: join(root,"state"), homeTemplate: join(root,"template"), socketPath: join(root,"control/broker.sock") };
@@ -60,7 +63,6 @@ test("broker launches a real isolated worker for a plain folder and rejects prot
 test("a selected directory with shell metacharacters is mounted at a fixed path without interpolation",async(t)=>{
   const {cfg,root}=await fixture(t);
   const destination=join(root,'project with $(printf injected) "quotes"'); await mkdir(destination,{mode:0o700});
-  const {sandboxArguments}=await import("../src/mcp/workspace-sandbox.ts");
   const {spawnSync}=await import("node:child_process");
   const home=join(root,"worker-home"),temporary=join(root,"worker-tmp");await mkdir(home,{mode:0o700});await mkdir(temporary,{mode:0o700});
   const args=sandboxArguments({repository:destination,codeRoot:cfg.codeRoot,home,temporary,accessMode:"workspace-write",mountPath:"/workspace"},process.execPath,["-e","require('fs').writeFileSync('/workspace/probe','ok')"]);
@@ -72,7 +74,6 @@ test("provider auth is an individual read-only file and its source home is not e
   const {cfg,root,destination}=await fixture(t);
   const {writeFile,readFile}=await import('node:fs/promises');
   const {spawnSync}=await import('node:child_process');
-  const {sandboxArguments}=await import('../src/mcp/workspace-sandbox.ts');
   const auth=join(root,'approved-auth.json');await writeFile(auth,'demo',{mode:0o600});
   const home=join(root,'auth-home'),temporary=join(root,'auth-tmp');await mkdir(home,{mode:0o700});await mkdir(temporary,{mode:0o700});
   const script=`const fs=require('fs');if(fs.readFileSync('/home/worker/.codex/auth.json','utf8')!=='demo')throw Error('missing auth');try{fs.writeFileSync('/home/worker/.codex/auth.json','changed');throw Error('auth writable')}catch(e){if(e.message==='auth writable')throw e;}if(fs.existsSync(${JSON.stringify(auth)}))throw Error('source exposed');`;
@@ -116,4 +117,132 @@ for (const legacy of [false, true]) test(`broker refuses an existing ${legacy ? 
   const task = { schema: "agent-mesh.mcp-task.v1", task_id: "existing-task", principal_id: cfg.principalId, target_agent_id: cfg.agentId, workspace_id: cfg.workspaceId, workspace_path: destination, access_mode: cfg.accessMode, worker_id: cfg.id };
   await assert.rejects(new WorkspaceWorkerRouter([cfg]).execute(task, { bindSession: async () => {} }), /workspace_worker_unavailable/);
   assert.equal(await readFile(socket, "utf8"), "retained endpoint");
+});
+
+async function staleSocket(path) {
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(path)}, () => process.send("up"))`], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  await new Promise((ok, fail) => { child.once("message", ok); child.once("exit", fail); });
+  const exited = new Promise((ok) => child.once("exit", ok)); child.kill("SIGKILL"); await exited;
+}
+function ping(socketPath) {
+  return new Promise((ok, fail) => { const req = request({ socketPath, path: "/", method: "GET" }, (res) => { res.resume(); ok(res.statusCode); }); req.once("error", fail); req.end(); });
+}
+
+test("broker reclaims a listen socket left behind by an unclean exit", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  assert.equal((await lstat(cfg.socketPath)).isSocket(), true);
+  const broker = await startWorkspaceBroker(cfg); t.after(() => broker.close());
+  assert.equal(await ping(cfg.socketPath), 404);
+  assert.equal((await lstat(cfg.socketPath)).mode & 0o777, 0o600);
+});
+
+test("broker refuses a listen socket that a live broker still serves", async t => {
+  const { cfg } = await fixture(t);
+  const first = await startWorkspaceBroker(cfg); t.after(() => first.close());
+  await assert.rejects(startWorkspaceBroker(cfg), /already starting or running/);
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+test("broker never removes a non-socket file at its listen path", async t => {
+  const { cfg } = await fixture(t);
+  await writeFile(cfg.socketPath, "not a socket", { mode: 0o600 });
+  await assert.rejects(startWorkspaceBroker(cfg), /does not own/);
+  assert.equal(await readFile(cfg.socketPath, "utf8"), "not a socket");
+});
+
+test("concurrent starters on a stale socket leave exactly one live broker", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const results = await Promise.allSettled([startWorkspaceBroker(cfg), startWorkspaceBroker(cfg), startWorkspaceBroker(cfg)]);
+  for (const result of results) if (result.status === "fulfilled") t.after(() => result.value.close());
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+test("a closed broker releases its start lock", async t => {
+  const { cfg } = await fixture(t);
+  await (await startWorkspaceBroker(cfg)).close();
+  const again = await startWorkspaceBroker(cfg); t.after(() => again.close());
+  assert.equal(await ping(cfg.socketPath), 404);
+});
+
+function startLockPath(socketPath) {
+  const key = createHash("sha256").update(socketPath).digest("hex");
+  return `\0agent-mesh-workspace-broker:${key}`;
+}
+
+test("broker closes while a lock client leaves its connection open", { timeout: 10_000 }, async t => {
+  const { cfg } = await fixture(t);
+  const broker = await startWorkspaceBroker(cfg);
+  const client = new Socket({ allowHalfOpen: true });
+  let closed;
+  t.after(async () => {
+    client.destroy();
+    await (closed ?? broker.close());
+  });
+  const signal = AbortSignal.timeout(5000);
+  const connected = once(client, "connect", { signal });
+  const ended = once(client, "end", { signal });
+  client.connect(startLockPath(cfg.socketPath));
+  await Promise.all([
+    connected.then(() => (closed = broker.close())),
+    ended,
+  ]);
+  assert.equal(client.writable, true);
+});
+
+test("failed broker startup closes a connection accepted by the start lock", { timeout: 10_000 }, async t => {
+  const { cfg } = await fixture(t);
+  await writeFile(cfg.socketPath, "occupied", { mode: 0o600 });
+  const lockPath = startLockPath(cfg.socketPath);
+  const client = new Socket({ allowHalfOpen: true });
+  t.after(() => client.destroy());
+  const listen = Server.prototype.listen;
+  t.mock.method(Server.prototype, "listen", function (path, ...args) {
+    if (path !== lockPath) return listen.call(this, path, ...args);
+    // Let startup reach its failure path only after the lock accepts the client.
+    const [onListening] = args;
+    this.once("connection", () => onListening.call(this));
+    return listen.call(this, path, () => client.connect(path));
+  });
+  await Promise.all([
+    assert.rejects(startWorkspaceBroker(cfg), /does not own/),
+    once(client, "end", { signal: AbortSignal.timeout(5000) }),
+  ]);
+  assert.equal(client.writable, true);
+});
+
+test("a socket replaced by a live listener during inspection is not removed", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { createServer } = await import("node:http");
+  const live = createServer((req, res) => res.writeHead(204).end()); t.after(() => live.close());
+  const { unlink } = await import("node:fs/promises");
+  await assert.rejects(claimListenPath(cfg.socketPath, async () => {
+    await unlink(cfg.socketPath);
+    await new Promise((ok) => live.listen(cfg.socketPath, ok));
+  }), /changed during inspection/);
+  assert.equal(await ping(cfg.socketPath), 204);
+});
+
+test("a socket replaced by a regular file during inspection is not removed", async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { unlink } = await import("node:fs/promises");
+  await assert.rejects(claimListenPath(cfg.socketPath, async () => {
+    await unlink(cfg.socketPath);
+    await writeFile(cfg.socketPath, "replacement", { mode: 0o600 });
+  }), /changed during inspection/);
+  assert.equal(await readFile(cfg.socketPath, "utf8"), "replacement");
+});
+
+test("a probe error other than a refused connection keeps the socket", { skip: process.getuid?.() === 0 }, async t => {
+  const { cfg } = await fixture(t);
+  await staleSocket(cfg.socketPath);
+  const { chmod } = await import("node:fs/promises");
+  await chmod(cfg.socketPath, 0o000);
+  await assert.rejects(startWorkspaceBroker(cfg), /EACCES/);
+  assert.equal((await lstat(cfg.socketPath)).isSocket(), true);
 });
