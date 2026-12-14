@@ -150,7 +150,7 @@ class ScheduleTest(unittest.TestCase):
     def test_pause_between_due_reservation_and_admission(self):
         self.store.add(entry(), 1)
         key = self.store.scan(60)[0]
-        self.store.change('example', 'pause', now=61)
+        self.store.change('example', 'pause', now=60)
         self.assertFalse(self.store.begin_attempt(key, 60))
         self.assertEqual(len(self.store.scan(120)), 1)
         with self.assertRaises(ValueError):
