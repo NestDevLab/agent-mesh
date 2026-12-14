@@ -266,8 +266,9 @@ class ScheduleTest(unittest.TestCase):
 
     def test_external_and_event_definitions_visible_without_timed_dispatch(self):
         self.store.add(entry(kind='external', reason='Owned by a separate watchdog'), 1)
-        self.store.add(entry(id='event-input', trigger={'kind': 'event', 'source': 'adapter:changes'}), 1)
-        self.assertEqual(len(self.store.projection()['entries']), 2)
+        with self.assertRaisesRegex(ValueError, 'lead group'):
+            self.store.add(entry(id='event-input', trigger={'kind': 'event', 'source': 'adapter:changes'}), 1)
+        self.assertEqual(len(self.store.projection()['entries']), 1)
         self.assertEqual(self.store.show('example')['next_run'], 60)
         self.assertEqual(self.store.scan(120), [])
         with self.assertRaises(ValueError):

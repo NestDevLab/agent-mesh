@@ -400,17 +400,14 @@ and membership confer no attribution. Unattributed/ambiguous facts keep the exis
 Director path; diagnostics retain per-reason counts and sixteen recent IDs, without payload.
 Existing follower coverage is unchanged; native spawn edges can improve it in a later PR.
 
-Each project retains up to 64 failed facts / 1 MiB raw UTF-8 data plus bounded error metadata,
-with sixteen retries per cycle. Cursors advance past staged failures; retry capacity causes
-backpressure before the unstored row, never discard or replay of earlier processed rows.
-Graph/adapter preparation failure defers turn facts to this queue, not the Director.
-Preparation shares two seconds; reads, ancestry and native calls share the 28-second fence.
-Native calls are admitted only when they fit the remaining budget. Full verification runs
-in CI; observation, reservation and delivery remain in the existing controller.
+Retries and overflow are isolated per item as described below. Event preparation uses
+saved collection context; stale/failed context defers turn facts rather than using the
+Director as a substitute. Native calls share the 28-second fence and require enough budget.
+Full verification runs in CI; observation and delivery remain in the existing controller.
 
-New entries baseline at the current group end (CLI add, or the first observation when no
-group was supplied). Old history stays readable. Only additive tables are used: group v1
-and schedule v3 readers still open/list; an installation without schedules ignores the file.
+New managed event entries require one lead group and baseline at the global typed-event
+end. Old history stays readable. Only additive tables are used: group v1 and schedule v3
+readers still open/list; an installation without schedules ignores the file.
 Typed events cannot come from plain chat. Local actors attest same-user authority, not
 signed process authorship. Source revision hashes the canonical follower fact; absent time
 is zero/unknown. All payloads are untrusted and confer no permission.
@@ -428,3 +425,34 @@ there is no manual reset. Schedule list/show exposes pending count, last event/r
 Use `agent-mesh group unread-events <group> --as-session <recipient>` and, after processing,
 `agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
 recipient-bound and restart-safe. Delivery is not read; read is not run completion.
+
+### Event activation safety
+
+The existing `collect()` phase writes `event-snapshot.json` before the guarded step.
+It retains only open item links and recorded parent evidence, never claims, titles or
+payloads. Run collection before guarded event processing. The step reads this reduced
+context, reports its age, and rejects missing, future, failed or stale snapshots.
+`event_snapshot_max_age` defaults to 120 seconds (strict integer 5..3600). Claims and
+responsible sessions always come from the fenced catalog. No graph/adapter process
+runs inside the event step; collection failures still leave timed schedules usable.
+
+Retries are limited to 64 facts / 1 MiB raw data **per item** (unknown attribution uses
+an explicit unresolved bucket). Sixteen retries rotate across item buckets each cycle.
+At capacity, the item is quarantined with its error and source byte spans/counts/recent
+IDs. Its source cursor advances so other items in the same file continue. Future facts
+for that blocked item remain recoverable in the append-only source, without payload
+copies in overflow metadata. The controller does not delete or silently clear overflow.
+Retain source files until an operator has reconciled/replayed the blocked item through
+the idempotent event path and recorded evidence before clearing quarantine. Source
+spans may contain unrelated interleaved rows: filter by the blocked item and verify IDs;
+never indiscriminately replay a file into the legacy Director path. Quarantine is visible
+in controller state/report and blocks that item's event reservations/delivery. It grants
+no recovery, group, claim or activation authority by itself.
+
+Managed event creation requires exactly one existing lead group and starts at the
+global typed-event end. Its cursor follows the item across every source group; moving
+the lead does not rebaseline it. Old/new group events coalesce into one durable run,
+with source-group references persisted and exposed in list/show and the wake message.
+Delivery still resolves the current lead and current responsible. Group acknowledgments
+and ACLs stay per group: a wake grants no membership; inaccessible source context must
+be reported as blocked, never represented as read or completed.

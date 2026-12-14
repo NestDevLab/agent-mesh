@@ -17,6 +17,20 @@ def event_entries(registry):
             and entry['trigger']['source'] == SOURCE]
 
 
+def reduced_graph(graph, schemes):
+    edges = [e for e in graph.get('edges', []) if e.get('type') == 'spawned-by' and not e.get('until') and not e.get('endedAt')]
+    needed = {e[k] for e in edges for k in ('from', 'to')}
+    nodes = []
+    for node in graph.get('nodes', []):
+        launches = [{'kind': 'spawn', 'caller': launch['caller']} for launch in node.get('launches', [])
+                    if launch.get('kind') == 'spawn' and launch.get('caller')]
+        if node['id'] in needed or launches:
+            nodes.append({**{k: node[k] for k in ('id', 'agent', 'runtimeUuid', 'cloudIdentity') if k in node}, 'launches': launches})
+    links = [{'session': link['session'], 'ref': link['ref'], 'until': None} for link in graph.get('links', [])
+             if link.get('until') is None and link.get('ref', '').split(':', 1)[0] in schemes]
+    return {'nodes': nodes, 'edges': edges, 'links': links}
+
+
 def identities(catalog, graph):
     """Use recorded native launch/edge ancestry only, one level at resolution."""
     nodes, parents = {}, {}
@@ -109,7 +123,7 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     if registry is not None:
         for entry in entries:
             if entry['item_ref'] == ref:
-                registry.baseline_events(entry['id'], leads[0]['group_id'], groups.event_tail(actor, leads[0]['group_id']))
+                registry.baseline_events(entry['id'], leads[0]['group_id'], groups.event_tail(actor))
     timestamp = fact.get('timestamp')
     at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
     groups.append_event(actor, leads[0]['group_id'], {
@@ -120,7 +134,7 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     return True
 
 
-def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None):
+def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None, blocked_items=None):
     reserved, cache, deadline = [], {}, min(time.monotonic() + 4, deadline if deadline is not None else float('inf'))
     def bounded_reader(ref):
         if ref not in cache:
@@ -136,19 +150,19 @@ def scan_events(config, registry, entries, groups, now, errors, reader, *, deadl
                 raise ValueError('no unique lead group')
             group = matches[0]['group_id']
             bookmark = registry.show(entry['id']).get('events', {})
-            if bookmark.get('group_id') != group:
-                registry.baseline_events(entry['id'], group, groups.event_tail(GroupActor(manage=True), group))
+            if 'cursor' not in bookmark:
+                registry.baseline_events(entry['id'], group, groups.event_tail(GroupActor(manage=True)))
                 continue
             cursor = bookmark['cursor']
-            events = groups.events(GroupActor(manage=True), group, after=cursor, limit=1000,
-                                   item_ref=entry['item_ref'], waking_only=True)
-            pending_count, last_event = groups.event_summary(GroupActor(manage=True), group, entry['item_ref'], cursor)
+            events = groups.item_events(GroupActor(manage=True), entry['item_ref'], after=cursor)
+            pending_count, last_event = groups.event_summary(GroupActor(manage=True), None, entry['item_ref'], cursor)
             reason = None
             try:
                 if ancestry(entry['item_ref'], bounded_reader):
                     reason = 'paused'
             except (ValueError, KeyError, TypeError) as error:
                 reason = 'undeliverable: ' + str(error)
+            reason = (blocked_items or {}).get(entry['item_ref'], reason)
             key = registry.reserve_events(entry['id'], group, events, now, reason, pending_count=pending_count, last_event=last_event)
             if key:
                 reserved.append(key)

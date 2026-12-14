@@ -669,19 +669,36 @@ class GroupStore:
 
     def event_summary(self, actor, group_id, item_ref, after):
         with self._transaction() as db:
-            self._require_group(db, group_id, actor, conversation=not actor.manage)
+            if group_id is None:
+                self._require_manager(actor)
+            else:
+                self._require_group(db, group_id, actor, conversation=not actor.manage)
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
                 return 0, None
-            condition = "group_id=? AND json_extract(envelope,'$.item_ref')=?"
+            condition = "(? IS NULL OR group_id=?) AND json_extract(envelope,'$.item_ref')=?"
             pending = db.execute("SELECT count(*) FROM typed_events WHERE " + condition +
-                                 " AND seq>? AND json_extract(envelope,'$.receipt')=0", (group_id, item_ref, after)).fetchone()[0]
+                                 " AND seq>? AND json_extract(envelope,'$.receipt')=0", (group_id, group_id, item_ref, after)).fetchone()[0]
             last = db.execute('SELECT envelope FROM typed_events WHERE ' + condition + ' ORDER BY seq DESC LIMIT 1',
-                              (group_id, item_ref)).fetchone()
+                              (group_id, group_id, item_ref)).fetchone()
             return pending, last[0] if last else None
 
-    def event_tail(self, actor, group_id):
+    def event_tail(self, actor, group_id=None):
         with self._transaction() as db:
-            self._require_group(db, group_id, actor, conversation=not actor.manage)
+            if group_id is None:
+                self._require_manager(actor)
+            else:
+                self._require_group(db, group_id, actor, conversation=not actor.manage)
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
                 return 0
-            return db.execute('SELECT COALESCE(max(seq),0) FROM typed_events WHERE group_id=?', (group_id,)).fetchone()[0]
+            return db.execute('SELECT COALESCE(max(seq),0) FROM typed_events WHERE ? IS NULL OR group_id=?', (group_id, group_id)).fetchone()[0]
+
+    def item_events(self, actor, item_ref, *, after=0, limit=1000):
+        self._require_manager(actor)
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('invalid item event cursor or limit')
+        with self._transaction() as db:
+            if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return []
+            return [{**dict(row), 'event': json.loads(row['envelope'])} for row in db.execute(
+                "SELECT * FROM typed_events WHERE seq>? AND json_extract(envelope,'$.item_ref')=? AND json_extract(envelope,'$.receipt')=0 ORDER BY seq LIMIT ?",
+                (after, item_ref, limit))]

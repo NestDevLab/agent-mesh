@@ -1,0 +1,262 @@
+"""Activation safety: temporary stores and fake transports; no live collection."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).parent
+spec = importlib.util.spec_from_file_location('event_fixture', HERE / 'turn-events.test.py')
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+c = fixture.controller
+
+
+class EventSafety(unittest.TestCase):
+    def setUp(self):
+        self.b = fixture.TurnEvents('test_duplicate_fact_and_append_crash_replay')
+        self.b.setUp()
+        self.addCleanup(self.b.doCleanups)
+
+    def config(self):
+        b = self.b
+        log, project = b.observation_fixture()
+        (b.root / 'mode').write_text('codex')
+        return log, {**b.config, 'state': str(b.root / 'controller.json'), 'mode_file': str(b.root / 'mode'),
+                     'schedule_state': str(b.store.root), 'groups_state': str(b.groups.state_dir), 'projects': [project]}
+
+    def context(self, config, at=10):
+        b = self.b
+        from mesh_event_dispatch import reduced_graph
+        c.save(b.root / 'event-snapshot.json', {'schema': 'agent-mesh.event-context.v1', 'created_at': at,
+               'graph': reduced_graph(b.graph, ['work']), 'item_schemes': ['work']})
+
+    def test_per_item_overflow_keeps_other_item_wake_and_recoverable_source(self):
+        from mesh_event_dispatch import attribution, event_entries, scan_events
+        b = self.b
+        other, worker = 'work:other', fixture.WORKER + '-other'
+        b.groups.link_ledger(b.admin, b.group, other, lead=True)
+        b.store.add({'id': 'other', 'name': 'Other', 'purpose': 'Read work', 'item_ref': other,
+                     'owner': 'operator', 'trigger': {'kind': 'event', 'source': fixture.SOURCE}}, now=1, groups=b.groups)
+        b.items[other] = {'ref': other, 'fields': {}}
+        b.catalog['sessions'].append({'sessionId': worker, 'claims': []})
+        b.catalog['sessions'][1]['claims'].append({'id': 'other-owner', 'role': 'responsible', 'itemRef': other,
+            'status': 'active', 'session': fixture.FIRST, 'order': 1})
+        b.graph['links'].append({'session': worker, 'ref': other, 'until': None})
+        log, project = b.observation_fixture()
+        state, errors = {}, []
+        scope = lambda fact: attribution(fact.get('ref'), b.catalog, b.graph, {fixture.ITEM, other})[0]
+        c.observe(project, state, 10, b.catalog, {}, event_sink=b.sink, event_scope=scope)
+        b.catalog['sessions'][1]['claims'][0]['order'] = 7
+        facts = [b.fact('bad-' + str(i)) for i in range(70)]
+        facts.insert(67, b.fact('healthy', ref=worker))
+        log.write_text(''.join(json.dumps(fact) + '\n' for fact in facts))
+        c.observe(project, state, 11, b.catalog, {}, event_sink=b.sink, event_scope=scope, errors=errors)
+        self.assertEqual(len(state['pending_event_facts']), 64)
+        self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
+        block = state['blocked_event_items'][fixture.ITEM]
+        span = block['sources'][str(log)]
+        self.assertEqual(span['count'], 6)
+        source = log.read_bytes()[span['start']:span['through']]
+        recoverable = {r['event_id'] for r in map(json.loads, source.splitlines()) if scope(r) == fixture.ITEM}
+        self.assertEqual(recoverable, {'bad-' + str(i) for i in range(64, 70)})
+        state = json.loads(json.dumps(state))  # restart retains block and source locations
+        keys = scan_events(b.config, b.store, event_entries(b.store), b.groups, 12, errors,
+                           lambda ref: b.items[ref], blocked_items={fixture.ITEM: 'event retry overflow'})
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(b.deliver(13)['status'], 'accepted')
+        self.assertIn(other, b.calls[0][2])
+        self.assertEqual(b.store.show('events')['events']['reason'], 'event retry overflow')
+
+    def test_retry_quotas_are_per_item(self):
+        b = self.b
+        log, project = b.observation_fixture()
+        state = {}
+        def sink(fact):
+            raise ValueError('bad item configuration')
+        scope = lambda fact: fact['item_ref']
+        c.observe(project, state, 10, b.catalog, {}, event_sink=sink, event_scope=scope)
+        log.write_text(''.join(json.dumps(b.fact(str(i), item_ref='work:' + ('a' if i < 64 else 'b'))) + '\n'
+                               for i in range(128)))
+        c.observe(project, state, 11, b.catalog, {}, event_sink=sink, event_scope=scope)
+        self.assertEqual(len(state['pending_event_facts']), 128)
+        self.assertEqual(state['blocked_event_items'], {})
+        # Repair one item: its retries advance despite another item's persistent failures.
+        def partial(fact):
+            if fact['item_ref'] == 'work:a':
+                raise ValueError('still broken')
+            return True
+        c.observe(project, state, 12, b.catalog, {}, event_sink=partial, event_scope=scope)
+        self.assertLess(sum(r['item_ref'] == 'work:b' for r in state['pending_event_facts'].values()), 64)
+
+    def test_invalid_utf8_fact_is_lossless_retry_not_a_file_block(self):
+        b = self.b
+        log, project = b.observation_fixture()
+        state = {}
+        c.observe(project, state, 10, b.catalog, {}, event_sink=b.sink)
+        invalid = b'{"event_id":"bad","body":"\xff"}\n'
+        log.write_bytes(invalid + (json.dumps(b.fact('healthy')) + '\n').encode())
+        c.observe(project, state, 11, b.catalog, {}, event_sink=b.sink)
+        row = next(iter(state['pending_event_facts'].values()))
+        self.assertEqual(row['raw'].encode('utf-8', 'surrogateescape'), invalid)
+        self.assertEqual(len(b.events()), 1)
+        self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
+        state = json.loads(json.dumps(state))
+        c.observe(project, state, 12, b.catalog, {}, event_sink=b.sink)
+        self.assertEqual(len(state['pending_event_facts']), 1)
+        self.assertEqual(len(b.events()), 1)
+
+    def test_event_add_without_lead_is_atomic_refusal(self):
+        b = self.b
+        raw = {'id': 'missing', 'name': 'Missing', 'purpose': 'Read work', 'item_ref': 'work:missing',
+               'owner': 'operator', 'trigger': {'kind': 'event', 'source': fixture.SOURCE}}
+        for groups in (None, b.groups):
+            with self.assertRaisesRegex(ValueError, 'exactly one lead group'):
+                b.store.add(raw, now=10, groups=groups)
+        self.assertEqual([e['id'] for e in b.store.projection()['entries']], ['events'])
+
+    def test_collect_saves_reduced_context_without_claims_or_payload(self):
+        b = self.b
+        _, config = self.config()
+        b.graph.update(roleClaims=[{'secret': 'never snapshot'}], ignored='untrusted data')
+        b.graph['nodes'] = [{'id': 'child', 'agent': 'codex', 'runtimeUuid': fixture.WORKER.split(':')[1],
+                             'title': 'not needed', 'launches': [{'kind': 'spawn', 'caller': fixture.FIRST}]}]
+        def command(argv, **kwargs):
+            return json.dumps(b.graph if 'show' in argv else {'adapters': [{'scheme': 'work', 'command': ['private']} ]})
+        with patch.object(c, 'command', side_effect=command):
+            c.collect(config, now=10)
+        saved = json.loads((b.root / 'event-snapshot.json').read_text())
+        encoded = json.dumps(saved)
+        for unwanted in ('roleClaims', 'secret', 'title', 'ignored', 'private'):
+            self.assertNotIn(unwanted, encoded)
+        self.assertEqual(saved['created_at'], 10)
+        self.assertEqual(saved['graph']['links'], b.graph['links'])
+
+    def test_step_reads_only_fenced_catalog_and_saved_context(self):
+        b = self.b
+        _, config = self.config()
+        self.context(config)
+        def command(argv, **kwargs):
+            self.assertIn('catalog', argv)
+            return json.dumps(b.catalog)
+        with patch.object(c, 'command', side_effect=command), patch('mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]):
+            report = c.step(config, deliver=False, now=11)
+        self.assertEqual(report['events']['snapshot']['age_seconds'], 1)
+        self.assertFalse(report['errors'])
+
+    def test_stale_failed_and_missing_context_defer_turns_only(self):
+        b = self.b
+        for value in (None, {'schema': 'agent-mesh.event-context.v1', 'created_at': 1, 'graph': {}},
+                      {'schema': 'agent-mesh.event-context.v1', 'created_at': 199, 'error': 'adapter timeout'},
+                      {'schema': 'agent-mesh.event-context.v1', 'created_at': 999, 'graph': {}}):
+            with self.subTest(value=value):
+                log, config = self.config()
+                c.save(b.root / 'controller.json', {'projects': {}, 'version': 1})
+                cp = b.root / 'event-snapshot.json'
+                if value is not None:
+                    c.save(cp, value)
+                elif cp.exists():
+                    cp.unlink()
+                with patch.object(c, 'command', return_value=json.dumps(b.catalog)), patch('mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]):
+                    c.step(config, deliver=False, now=200)
+                    log.write_text(json.dumps(b.fact('deferred')) + '\n')
+                    report = c.step(config, deliver=False, now=201)
+                state = json.loads((b.root / 'controller.json').read_text())['projects']['example']
+                self.assertEqual(len(state['pending_event_facts']), 1)
+                self.assertEqual(state.get('pending', {}), {})
+                self.assertTrue(any(e['component'] == 'events' for e in report['errors']))
+
+    def test_collect_failure_replaces_old_success_with_visible_failure(self):
+        b = self.b
+        _, config = self.config()
+        self.context(config)
+        with patch.object(c, 'command', side_effect=TimeoutError('graph timeout')):
+            c.collect(config, now=11)
+        value = json.loads((b.root / 'event-snapshot.json').read_text())
+        self.assertEqual(value['error'], 'graph timeout')
+        self.assertNotIn('graph', value)
+
+    def test_snapshot_cannot_supply_responsible_claims(self):
+        b = self.b
+        _, config = self.config()
+        b.observe()
+        b.reserve()
+        self.context(config)
+        for row in b.catalog['sessions']:
+            row['claims'] = []
+        with patch.object(c, 'command', return_value=json.dumps(b.catalog)), patch(
+                'mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]), patch(
+                'mesh_schedule_dispatch.native_transport', side_effect=AssertionError('unexpected transport')):
+            report = c.step(config, now=11)
+        self.assertIn('no responsible', report['schedules']['delivery']['reason'])
+        self.assertEqual(report['schedules']['delivery']['native_calls'], 0)
+
+    def test_old_and_new_group_events_coalesce_once_after_transfer(self):
+        b = self.b
+        b.observe()
+        new = b.groups.create_group(b.admin, 'New lead')['group_id']
+        b.groups.link_ledger(b.admin, new, fixture.ITEM)
+        b.groups.transfer_ledger_lead(b.admin, fixture.ITEM, from_group_id=b.group, to_group_id=new)
+        b.observe(b.fact('after-transfer'))
+        keys = b.reserve(11)
+        self.assertEqual(len(keys), 1)
+        run = b.store.show('events')['latest_run']
+        self.assertEqual(set(run['source_groups']), {b.group, new})
+        self.assertEqual(b.store.show('events')['events']['pending'], 0)
+        self.assertEqual(b.reserve(12), [])
+
+    def test_transfer_wake_does_not_grant_old_group_access(self):
+        from mesh_group_store import GroupActor
+        b = self.b
+        b.observe()
+        new = b.groups.create_group(b.admin, 'New lead')['group_id']
+        recipient = 'claude:99999999-9999-4999-8999-999999999999'
+        for member in (fixture.SENDER, recipient):
+            b.groups.add_member(b.admin, new, member)
+        b.groups.link_ledger(b.admin, new, fixture.ITEM)
+        b.groups.transfer_ledger_lead(b.admin, fixture.ITEM, from_group_id=b.group, to_group_id=new)
+        b.catalog['sessions'][1]['claims'] = []
+        b.catalog['sessions'][2]['claims'] = []
+        b.catalog['sessions'].append({'sessionId': recipient, 'claims': [{'id': 'new-owner', 'role': 'responsible',
+            'itemRef': fixture.ITEM, 'order': 1, 'status': 'active', 'session': recipient}]})
+        b.reserve(11)
+        self.assertEqual(b.deliver(12)['status'], 'accepted')
+        self.assertEqual(b.calls[0][0], recipient)
+        with self.assertRaises(ValueError):
+            b.groups.events(GroupActor(session_id=recipient), b.group)
+
+    def test_lead_transfer_preserves_old_pending_event_and_source_reference(self):
+        b = self.b
+        b.observe()
+        old_seq = b.events()[0]['seq']
+        new = b.groups.create_group(b.admin, 'New lead')['group_id']
+        for member in (fixture.SENDER, fixture.FIRST, fixture.SECOND):
+            b.groups.add_member(b.admin, new, member)
+        b.groups.link_ledger(b.admin, new, fixture.ITEM)
+        b.groups.transfer_ledger_lead(b.admin, fixture.ITEM, from_group_id=b.group, to_group_id=new)
+        self.assertEqual(len(b.reserve(11)), 1)
+        self.assertEqual(b.deliver(12)['status'], 'accepted')
+        self.assertIn(b.group, b.calls[0][2])
+        run = b.store.show('events')['latest_run']
+        self.assertEqual(run['group_id'], new)
+        self.assertEqual(b.store.show('events')['events']['cursor'], old_seq)
+        self.assertEqual(b.reserve(13), [])
+
+    def test_global_baseline_skips_history_in_previous_lead(self):
+        b = self.b
+        b.observe()
+        new = b.groups.create_group(b.admin, 'Other lead')['group_id']
+        b.groups.link_ledger(b.admin, new, fixture.ITEM)
+        b.groups.transfer_ledger_lead(b.admin, fixture.ITEM, from_group_id=b.group, to_group_id=new)
+        b.store.add({'id': 'late', 'name': 'Late', 'purpose': 'Read work', 'item_ref': fixture.ITEM,
+                     'owner': 'operator', 'trigger': {'kind': 'event', 'source': fixture.SOURCE}}, now=11, groups=b.groups)
+        b.reserve(12)
+        self.assertEqual(b.store.show('late')['run_count'], 0)
+        b.observe(b.fact('new-after-entry'))
+        b.reserve(13)
+        self.assertEqual(b.store.show('late')['run_count'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
