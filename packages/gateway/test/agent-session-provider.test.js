@@ -571,13 +571,13 @@ test("cloud sessions are reachable only when listed and only as delivery", async
   const scope = { workspaceId: "workspace.allowed", sessionId: "cse_abc123" };
   assert.equal((await instance.get(scope)).session_id, "cse_abc123");
   assert.equal((await instance.status(scope)).state, "unknown");
-  assert.equal(calls.filter(call => call.command === "ionice").length, 1);
+  assert.equal(calls.filter(call => call.command === "ionice").length, 0);
   const sent = await instance.send({ ...scope, message: "hello", messageId: "m", contextId: "c", correlationId: "task-cloud", idempotencyKey: "i" });
   assert.equal(sent.ok, true);
   assert.equal(sent.delivery.state, "queued");
   assert.equal(sent.reply, undefined);
   const native = calls.find((call) => call.command === process.execPath).args;
-  assert.deepEqual(native.slice(1, 7), ["--agent", "claude", "--cloud", "--delivery-only", "--session", "session_abc123"]);
+  assert.deepEqual(native.slice(1, 8), ["--agent", "claude", "--cloud", "--delivery-only", "--receipt-exit-code", "--session", "session_abc123"]);
   assert.match(native.at(-1), /grants no approval/);
   assert.equal(await instance.get({ workspaceId: "workspace.allowed", sessionId: "cse_other" }), undefined);
 });
@@ -607,6 +607,7 @@ test("urgent steers an active Codex session and returns its correlated reply", a
   assert.equal(result.ok, true);
   assert.equal(result.reply, "correlated urgent reply");
   assert.ok(native.includes("--steer-or-queue"));
+  assert.ok(native.includes("--receipt-exit-code"));
   assert.ok(!native.includes("--delivery-only"));
 });
 
@@ -652,7 +653,7 @@ for (const urgent of [true, false]) test(urgent ? "an urgent held delivery stays
   const { instance } = provider({
     agentNativeCallPath: "/bridge/agent-native-call.mjs",
     run: async (command, args) => {
-      if (command === process.execPath) return { code: 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", held: true, agent: "codex", sessionId: "session-new", correlationId: "t" }), stderr: "" };
+      if (command === process.execPath) return { code: 83, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", held: true, agent: "codex", sessionId: "session-new", correlationId: "t" }), stderr: "" };
       if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify({ agent_type: "codex", sessions: [sessions[0]] }), stderr: "" };
       return { code: 0, stdout: JSON.stringify({ agent: "codex", sessionId: "session-new", writers: [{ pid: 42, kind: "codex" }] }), stderr: "" };
     }

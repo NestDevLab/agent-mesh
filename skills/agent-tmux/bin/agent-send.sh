@@ -13,7 +13,8 @@
 # Exit codes: 0 success, 4 progress checkpoint, 5 no live agent TUI,
 # 6 blocked (approval-pending, busy agent, occupied composer, pane not on the
 # expected conversation, or an unconfirmed submit), 65 no textual output,
-# 66 output was not correlated, 67 correlated output could not be parsed,
+# 66 post-submit output was not correlated, 67 correlated output could not be parsed,
+# 82 stale correlation rejected before paste (nothing was sent),
 # 124 stalled checkpoint.
 #
 # Environment overrides:

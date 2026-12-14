@@ -77,7 +77,7 @@ export class WorkspaceWorkerRouter {
     }
     await hooks.recordDelivery?.(result.delivery);
     if (typeof reply.sessionId === "string") await hooks.bindSession(reply.sessionId);
-    if (typeof reply.error === "string") throw new WorkspaceWorkerError(reply.error.split(":")[0]!, reply.error);
+    if (typeof reply.error === "string" && !(isSessionDelivery(reply.delivery) && reply.error.startsWith("delivery_receipt_only:"))) throw new WorkspaceWorkerError(reply.error.split(":")[0]!, reply.error);
     return result;
   }
 

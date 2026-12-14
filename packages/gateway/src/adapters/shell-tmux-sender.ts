@@ -17,7 +17,7 @@ export interface ShellRunResult {
 export type ShellRun = (
   command: string,
   args: readonly string[],
-  options: { env: Record<string, string | undefined>; timeoutMs?: number }
+  options: { env: Record<string, string | undefined>; timeoutMs?: number; input?: string }
 ) => Promise<ShellRunResult>;
 
 export interface ShellTmuxSenderOptions {
@@ -125,7 +125,7 @@ function resultCodeForExit(code: number): TmuxSendResult["result_error_code"] | 
 function defaultRun(
   command: string,
   args: readonly string[],
-  options: { env: Record<string, string | undefined>; timeoutMs?: number }
+  options: { env: Record<string, string | undefined>; timeoutMs?: number; input?: string }
 ): Promise<ShellRunResult> {
   return new Promise((resolve) => {
     execFile(

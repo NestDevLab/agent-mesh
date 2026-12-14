@@ -78,7 +78,7 @@ test("ownership refusal is never retried and no native message is sent", async (
 
 for (const receipt of [{ status: "queued", held: true }, { status: "queued" }, { status: "unknown", delivery: { attempted: true } }]) {
   test(`native ${JSON.stringify(receipt)} preserves delivery independently of result`, async () => {
-    const h = shell({ run: async command => command === process.execPath ? { code: receipt.status === "unknown" ? 70 : 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", ...receipt, agent: "codex", sessionId: id, correlationId: input.correlationId }), stderr: "" } : undefined });
+    const h = shell({ run: async command => command === process.execPath ? { code: 83, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", ...receipt, agent: "codex", sessionId: id, correlationId: input.correlationId }), stderr: "" } : undefined });
     const result = await h.provider.send({ ...input, urgent: true });
     assert.equal(result.delivery.state, receipt.status);
     assert.equal(result.reply, undefined);
@@ -156,7 +156,7 @@ test("a second inspection crash records only exit and error class and never send
 });
 
 test("mismatched native receipt never proves acceptance or a result", async () => {
-  const h = shell({ run: async command => command === process.execPath ? { code: 0, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent: "codex", sessionId: id, correlationId: "different" }), stderr: "" } : undefined });
+  const h = shell({ run: async command => command === process.execPath ? { code: 83, stdout: JSON.stringify({ schema: "agent-mesh.transport-receipt.v1", status: "queued", agent: "codex", sessionId: id, correlationId: "different" }), stderr: "" } : undefined });
   const result = await h.provider.send(input);
   assert.equal(result.delivery.state, "unknown");
   assert.equal(result.delivery.reason_code, "receipt_uncorrelated");
@@ -293,7 +293,8 @@ test("complete configured cloud check and bounded unconfigured lookup retain the
     assert.ok(["python3", "ionice"].includes(command));
     const complete = command === "ionice";
     const stdout = execFileSync("python3", ["-B", resolver, ...(complete ? args.slice(7) : args.slice(1))], { encoding: "utf8", env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: projects, CLAUDE_SESSION_METADATA_ROOT: join(root, "metadata"), CLAUDE_DESKTOP_SESSION_ROOT: join(root, "desktop"), MESH_GRAPH_STATE: join(root, "graph") } });
-    assert.deepEqual(JSON.parse(stdout), complete ? { candidates: [] } : { candidates: [], incomplete: true });
+    assert.deepEqual(JSON.parse(stdout).candidates, []);
+    if (!complete) assert.equal(JSON.parse(stdout).incomplete, true);
     return { code: 0, stdout, stderr: "" };
   } });
   for (const selector of ["session_example", "cse_example", "https://claude.ai/code/session_example"]) assert.equal(await provider.resolve({ ...scope, sessionId: selector }), "session_example");

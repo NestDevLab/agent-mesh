@@ -1126,15 +1126,20 @@ export async function executeMeshTask(
 /** Read durable evidence only. Never submits or redispatches an envelope. */
 export async function recoverMeshTask(gateway: MeshMcpGateway, task: MeshTaskRecord) {
   const adapterId = task.session_id === undefined ? "tmux-transport" : "agent-session-transport";
+  let receiptOnly: { delivery: SessionDelivery; sessionId?: string } | undefined;
   for (const event of [...await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id })].reverse()) {
     const details = event.details.adapter_details as Record<string, unknown> | undefined;
+    if (event.details.adapter_id === adapterId && details?.correlation_id === task.task_id &&
+        isSessionDelivery(details.delivery) && !(typeof details.reply === "string" && details.reply.trim())) {
+      receiptOnly ??= { delivery: details.delivery, ...(typeof details.resolved_session_id === "string" ? { sessionId: details.resolved_session_id } : {}) };
+    }
     if (event.details.adapter_id === adapterId && details?.correlation_id === task.task_id &&
         typeof details.reply === "string" && details.reply.trim() && details.reply.length <= 131_072) {
       return { text: details.reply, delivery: sessionDelivery("read", "durable_correlated_result", true, false, "correlated_processing"),
         ...(typeof details.resolved_session_id === "string" ? { sessionId: details.resolved_session_id } : {}) };
     }
   }
-  return undefined;
+  return receiptOnly;
 }
 
 type ResultErrorCode = "result_no_output" | "result_uncorrelated" | "result_parsing_failure" | "result_timeout";

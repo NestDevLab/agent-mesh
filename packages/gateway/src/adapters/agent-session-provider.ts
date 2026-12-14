@@ -10,7 +10,9 @@ import { catalogMatches } from "../../../tmux-bridge/bin/session-catalog.mjs";
 import { ShellTmuxSender, type ShellRun } from "./shell-tmux-sender.js";
 import type { TmuxSendResult } from "./tmux-transport-adapter.js";
 
-const COMPLETE_LOCAL_CHECKS = new WeakMap<ShellRun, Map<string, Promise<{ candidates: string[] }>>>();
+type LocalCheck = { candidates: string[]; checkpoint?: Record<string, unknown> };
+type LocalCheckEntry = { checkpoint?: Record<string, unknown>; pending?: Promise<LocalCheck> };
+const COMPLETE_LOCAL_CHECKS = new WeakMap<ShellRun, Map<string, LocalCheckEntry>>();
 
 export class SessionSelectorError extends Error {
   readonly code: "session_selector_unknown" | "session_selector_ambiguous" | "session_selector_unsupported";
@@ -364,7 +366,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private readonly run: ShellRun;
   private readonly onDiagnostic?: (event: ProviderDiagnostic) => void;
   private readonly sender: ShellTmuxSender;
-  private readonly completeLookups: Map<string, Promise<{ candidates: string[] }>>;
+  private readonly completeLookups: Map<string, LocalCheckEntry>;
   private readonly resolutionTimeoutMs?: number;
   private readonly sendQueues = new Map<string, Promise<void>>();
   // Process-local capabilities; never reconstruct ownership from a guessed thread ID.
@@ -445,40 +447,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   async resolve(input: SessionResolutionInput): Promise<string> {
     this.roots(input.workspaceId);
     if (SESSION_UUID.test(input.sessionId.toLowerCase())) return input.sessionId.toLowerCase();
-    let selector = input.sessionId;
-    if (selector.startsWith("https://claude.ai/code/")) selector = selector.slice("https://claude.ai/code/".length);
-    const configured = CLOUD_SESSION_ID.test(selector) ? this.cloudSessionId({ ...input, sessionId: selector }) : undefined;
-    const deadline = Date.now() + (this.resolutionTimeoutMs ?? (configured === undefined ? 10_000 : 65_000));
-    const within = <T>(work: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new SessionSelectorError("session_selector_unknown", true)), Math.max(1, deadline - Date.now()));
-      work.then(resolve, reject).finally(() => clearTimeout(timer)).catch(() => undefined);
-    });
-    const lookup = async (): Promise<{ candidates: string[] }> => {
-      const script = join(dirname(this.agentSessionPath), "session-link-sources.py");
-      const args = configured === undefined ? [script, "--resolve", this.provider, selector]
-        : ["-c", "3", "nice", "-n", "19", "python3", script, "--resolve-complete", this.provider, configured];
-      const response = await this.run(configured === undefined ? "python3" : "ionice", args,
-        { env: { ...processEnv }, timeoutMs: Math.max(1, deadline - Date.now()) });
-      if (response.code !== 0) throw new SessionSelectorError("session_selector_unknown", true);
-      let evidence: { candidates?: unknown; error_code?: unknown; incomplete?: unknown };
-      try { evidence = JSON.parse(response.stdout); } catch { throw new SessionSelectorError("session_selector_unknown", true); }
-      if (evidence?.error_code === "session_selector_unsupported") throw new SessionSelectorError("session_selector_unsupported");
-      if (!evidence || evidence.error_code !== undefined || !Array.isArray(evidence.candidates) || evidence.candidates.length > 32 ||
-          evidence.candidates.some(id => typeof id !== "string" || !SESSION_UUID.test(id)) || configured !== undefined && evidence.incomplete === true) {
-        throw new SessionSelectorError("session_selector_unknown", true);
-      }
-      return { candidates: evidence.candidates as string[] };
-    };
-    const cacheKey = JSON.stringify([this.provider, this.agentSessionPath, configured]);
-    let pending = configured === undefined ? undefined : this.completeLookups.get(cacheKey);
-    if (pending === undefined) {
-      pending = within(lookup());
-      if (configured !== undefined) {
-        this.completeLookups.set(cacheKey, pending);
-        void pending.catch(() => { if (this.completeLookups.get(cacheKey) === pending) this.completeLookups.delete(cacheKey); });
-      }
-    }
-    const evidence = await within(pending);
+    const { evidence, within, deadline } = await this.selectorEvidence(input);
     const visible: string[] = [];
     for (const id of new Set(evidence.candidates as string[])) {
       try { if (await within(this.get({ ...input, sessionId: id, lookupTimeoutMs: Math.max(1, deadline - Date.now()) })) && (!input.authorize || await within(input.authorize(id)))) visible.push(id); }
@@ -496,6 +465,49 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       }
     }
     throw new SessionSelectorError("session_selector_unknown");
+  }
+
+  private async selectorEvidence(input: SessionResolutionInput) {
+    this.roots(input.workspaceId);
+    let selector = input.sessionId;
+    if (selector.startsWith("https://claude.ai/code/")) selector = selector.slice("https://claude.ai/code/".length);
+    const configured = CLOUD_SESSION_ID.test(selector) ? this.cloudSessionId({ ...input, sessionId: selector }) : undefined;
+    const deadline = Date.now() + (this.resolutionTimeoutMs ?? (configured === undefined ? 10_000 : 65_000));
+    const within = <T>(work: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new SessionSelectorError("session_selector_unknown", true)), Math.max(1, deadline - Date.now()));
+      work.then(resolve, reject).finally(() => clearTimeout(timer)).catch(() => undefined);
+    });
+    const cacheKey = JSON.stringify([this.provider, this.agentSessionPath, configured]);
+    const entry = this.completeLookups.get(cacheKey) ?? {};
+    const lookup = async (): Promise<LocalCheck> => {
+      const script = join(dirname(this.agentSessionPath), "session-link-sources.py");
+      const args = configured === undefined ? [script, "--resolve", this.provider, selector]
+        : ["-c", "3", "nice", "-n", "19", "python3", script, "--resolve-complete", this.provider, configured];
+      const input = configured !== undefined && entry.checkpoint !== undefined ? JSON.stringify(entry.checkpoint) : undefined;
+      if (input !== undefined && Buffer.byteLength(input) > 10 * 1024 * 1024) throw new SessionSelectorError("session_selector_unknown", true);
+      const response = await this.run(configured === undefined ? "python3" : "ionice", args,
+        { env: { ...processEnv, MESH_SESSION_CHECKPOINT: input === undefined ? "0" : "1" },
+          ...(input === undefined ? {} : { input }), timeoutMs: Math.max(1, deadline - Date.now()) });
+      if (response.code !== 0) throw new SessionSelectorError("session_selector_unknown", true);
+      let evidence: { candidates?: unknown; error_code?: unknown; incomplete?: unknown; checkpoint?: unknown };
+      try { evidence = JSON.parse(response.stdout); } catch { throw new SessionSelectorError("session_selector_unknown", true); }
+      if (evidence?.error_code === "session_selector_unsupported") throw new SessionSelectorError("session_selector_unsupported");
+      if (!evidence || evidence.error_code !== undefined || !Array.isArray(evidence.candidates) || evidence.candidates.length > 32 ||
+          evidence.candidates.some(id => typeof id !== "string" || !SESSION_UUID.test(id)) || configured !== undefined && evidence.incomplete === true) {
+        throw new SessionSelectorError("session_selector_unknown", true);
+      }
+      return { candidates: evidence.candidates as string[],
+        ...(typeof evidence.checkpoint === "object" && evidence.checkpoint !== null && !Array.isArray(evidence.checkpoint) ? { checkpoint: evidence.checkpoint as Record<string, unknown> } : {}) };
+    };
+    if (entry.pending === undefined) {
+      entry.pending = within(lookup());
+      if (configured !== undefined) this.completeLookups.set(cacheKey, entry);
+      void entry.pending.then(result => {
+        entry.checkpoint = result.candidates.length === 0 ? result.checkpoint : undefined;
+      }, () => { entry.checkpoint = undefined; }).finally(() => { entry.pending = undefined; });
+    }
+    const evidence = await within(entry.pending);
+    return { evidence, within, deadline };
   }
 
   async list(input: SessionListInput): Promise<AgentSessionPage> {
@@ -530,8 +542,6 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       return deadline === undefined ? 45_000 : Math.max(1, deadline - Date.now());
     };
     if (this.cloudSessionId(input) !== undefined) {
-      const resolved = await this.resolve(input);
-      if (SESSION_UUID.test(resolved)) return this.get({ ...input, sessionId: resolved });
       return this.summary({ session_id: input.sessionId, agent_type: this.provider, cwd: "", updated_at: new Date().toISOString() }, input.workspaceId);
     }
     if (this.revokedCodexSessions.has(input.sessionId)) throw new Error("Owned Codex ownership was lost; this gateway will not resume or send to that session.");
@@ -563,10 +573,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async transcript(input: { workspaceId: string; sessionId: string; cursor?: string; limit: number }): Promise<AgentTranscriptPage | undefined> {
-    if (this.cloudSessionId(input) !== undefined) {
-      const resolved = await this.resolve(input);
-      return SESSION_UUID.test(resolved) ? this.transcript({ ...input, sessionId: resolved }) : undefined;
-    }
+    if (this.cloudSessionId(input) !== undefined) return undefined;
     const session = await this.get({ workspaceId: input.workspaceId, sessionId: input.sessionId });
     if (session === undefined) return undefined;
     const offset = decodeCursor(input.cursor);
@@ -791,9 +798,13 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   private async sendUnlocked(input: AgentSessionSendInput): Promise<TmuxSendResult> {
     if (input.sessionMode === "fresh") return this.sendFresh(input);
     const cloudSessionId = this.cloudSessionId(input);
-    if (cloudSessionId !== undefined) {
-      const resolved = await this.resolve({ workspaceId: input.workspaceId, sessionId: cloudSessionId });
-      return resolved === cloudSessionId ? this.sendToCloudSession(input, cloudSessionId) : this.sendUnlocked({ ...input, sessionId: resolved });
+    if (CLOUD_SESSION_ID.test(input.sessionId)) {
+      if (cloudSessionId === undefined) return { ok: false, delivery: sessionDelivery("refused", "destination_unverified", false, true) };
+      try {
+        const { evidence } = await this.selectorEvidence({ workspaceId: input.workspaceId, sessionId: cloudSessionId });
+        if (evidence.candidates.length > 0) return { ok: false, delivery: sessionDelivery("refused", "destination_changed", false) };
+      } catch { return { ok: false, delivery: sessionDelivery("refused", "destination_unverified", false, true) }; }
+      return this.sendToCloudSession(input, cloudSessionId);
     }
     const queueKey = `${input.workspaceId}:${input.sessionId}`;
     const session = await this.get({ workspaceId: input.workspaceId, sessionId: input.sessionId });
@@ -909,7 +920,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     const result = await this.run(process.execPath, [
       this.agentNativeCallPath!,
       "--agent", "claude",
-      "--cloud", "--delivery-only",
+      "--cloud", "--delivery-only", "--receipt-exit-code",
       "--session", sessionId,
       "--correlation-id", input.correlationId,
       "--timeout", String(this.timeoutSeconds),
@@ -922,10 +933,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
   }
 
   async status(input: { workspaceId: string; sessionId: string }): Promise<AgentSessionLiveStatus> {
-    if (this.cloudSessionId(input) !== undefined) {
-      const resolved = await this.resolve(input);
-      return SESSION_UUID.test(resolved) ? this.status({ ...input, sessionId: resolved }) : UNKNOWN_SESSION_STATUS;
-    }
+    if (this.cloudSessionId(input) !== undefined) return UNKNOWN_SESSION_STATUS;
     if (this.agentNativeCallPath === undefined) return UNKNOWN_SESSION_STATUS;
     const result = await this.run(process.execPath, [
       join(dirname(this.agentNativeCallPath), "agent-session-status.mjs"),
@@ -947,7 +955,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     }
     const nativeArgs = [
       this.agentNativeCallPath,
-      "--agent", this.provider,
+      "--agent", this.provider, "--receipt-exit-code",
       "--session", input.sessionId,
       "--correlation-id", input.correlationId,
       "--timeout", String(this.timeoutSeconds),
@@ -962,13 +970,6 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       env: { ...processEnv },
       timeoutMs: (this.timeoutSeconds + 20) * 1000
     });
-    if (steer && result.code === 0) {
-      try {
-        const receipt: unknown = JSON.parse(result.stdout);
-        if (typeof receipt === "object" && receipt !== null && !Array.isArray(receipt) &&
-            (receipt as { held?: unknown }).held === true) return nativeCallResult(result, input, this.provider);
-      } catch {}
-    }
     return nativeCallResult(result, input, this.provider);
   }
 
@@ -1254,9 +1255,13 @@ export function canonicalCloudSessionId(id: string): string {
 }
 
 function nativeCallResult(result: { code: number; stdout: string; stderr: string }, input: AgentSessionSendInput, provider: string, receiptOnly = false): TmuxSendResult {
-  let receipt: { schema?: string; status?: string; held?: boolean; agent?: string; sessionId?: string; correlationId?: string; delivery?: { attempted?: boolean } } | undefined;
-  try { receipt = JSON.parse(result.stdout); } catch { /* Correlated textual results are not receipts. */ }
-  if (receipt && typeof receipt === "object" && receipt.schema === "agent-mesh.transport-receipt.v1" && typeof receipt.status === "string") {
+  if (result.code === 0 && !receiptOnly) return { ok: true, reply: result.stdout.trim() };
+  if (receiptOnly || result.code === 83) {
+    let receipt: { schema?: string; status?: string; held?: boolean; agent?: string; sessionId?: string; correlationId?: string; delivery?: { attempted?: boolean } } | undefined;
+    try { receipt = JSON.parse(result.stdout); } catch { /* Unsupported receipt framing. */ }
+    if (!receipt || typeof receipt !== "object" || receipt.schema !== "agent-mesh.transport-receipt.v1" || typeof receipt.status !== "string") {
+      return { ok: false, delivery: sessionDelivery("unknown", "unsupported_transport_receipt", "unknown") };
+    }
     if (receipt.agent !== provider || receipt.sessionId !== input.sessionId || receipt.correlationId !== input.correlationId) {
       return { ok: false, delivery: sessionDelivery("unknown", "receipt_uncorrelated", "unknown") };
     }
@@ -1347,10 +1352,10 @@ function safeProcessError(prefix: string, result: { code: number; stderr: string
 function defaultRun(
   command: string,
   args: readonly string[],
-  options: { env: Record<string, string | undefined>; timeoutMs?: number }
+  options: { env: Record<string, string | undefined>; timeoutMs?: number; input?: string }
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
-    execFile(command, args, { env: options.env, timeout: options.timeoutMs, maxBuffer: 10 * 1024 * 1024 },
+    const child = execFile(command, args, { env: options.env, timeout: options.timeoutMs, maxBuffer: 10 * 1024 * 1024 },
       (error, stdout, stderr) => resolveRun({
         code: error && typeof error.code === "number" ? error.code : error ? 1 : 0,
         stdout: typeof stdout === "string" ? stdout : "",
@@ -1358,6 +1363,7 @@ function defaultRun(
           ? stderr
           : error instanceof Error ? `Error [${String("code" in error ? error.code : "UNKNOWN")}]` : ""
       }));
+    if (options.input !== undefined) { child.stdin?.on("error", () => {}); child.stdin?.end(options.input); }
   });
 }
 

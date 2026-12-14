@@ -64,7 +64,7 @@ export async function startIsolatedWorker(config: IsolatedWorkerConfig, provider
       receipt = { ...base, sessionId: result.session_id ?? task.session_id, delivery,
         ...(result.result_error_code !== undefined ? { error: result.result_error_code }
           : result.reply !== undefined ? { text: result.reply }
-          : result.delivery !== undefined ? {} : { error: result.error_code ?? "delivery_uncertain" }) };
+          : result.delivery !== undefined ? { error: `delivery_receipt_only: ${delivery.state}; no reply through this task. Do not resend.` } : { error: result.error_code ?? "delivery_uncertain" }) };
     } catch { receipt = { ...base, sessionId: task.session_id, delivery: sessionDelivery("unknown", "worker_interrupted", "unknown"), error: "delivery_uncertain: see private worker diagnostics." }; }
     await save({ taskId: task.task_id, input, requestSessionId, sessionId: receipt.sessionId!, delivery: receipt.delivery, status: "finished", receipt });
     return receipt;

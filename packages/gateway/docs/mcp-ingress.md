@@ -581,15 +581,21 @@ bounded fallback: newest transcripts first, 32 KiB head plus 32 KiB tail per
 file, 1 MiB total. Missing evidence stays `session_selector_unknown`.
 
 An explicitly configured cloud ID first requires a complete negative local
-check. That check streams transcripts once on first use, at nice level 19 and
-idle I/O priority, with a 60-second helper deadline and 65-second gateway bound.
-Concurrent first uses share the check; successful results are cached in process
-memory only. Later requests reuse that result and still perform normal principal
-and workspace checks. A local collision makes the cloud entry a misconfiguration:
-use the local session, or deny it under its normal checks; never switch to cloud.
-Failure, a limit or a timeout is retryable `session_selector_unknown`, never a
-negative proof. Failed checks are not cached. A gateway restart refreshes the
-cache; this is not a background observer.
+check. That check streams transcripts at nice level 19 and idle I/O priority,
+with a 60-second helper deadline and 65-second gateway bound. Concurrent checks
+share in-flight work. A private in-memory checkpoint records file identity,
+size, mtime/ctime and catalogue successors; later checks stat the sources and
+reread only new or changed contents. The checkpoint crosses the helper's stdin
+and is capped at 10 MiB. It is never a new persistent store. A failed check drops
+the checkpoint. Principal and workspace checks still apply to admission.
+
+Admission fixes the task destination. Immediately before a cloud send, the
+provider refreshes the local check without redirecting or authorizing a local
+recipient. Any local evidence refuses the saved cloud send with
+`destination_changed`, attempted false. A removed route or incomplete/failed
+check refuses it with `destination_unverified`, attempted false and retryable.
+A new task must resolve and authorize any replacement destination normally.
+Already-authorized reads also keep their canonical destination.
 
 Both modes validate metadata/graph shapes and skip malformed records. Limits are
 256 KiB per metadata file, 8 MiB metadata total, 32 MiB for the graph, 20,000
@@ -633,7 +639,10 @@ counts therefore return to zero when receipt processing finishes.
 Before closing a working task after restart, the coordinator reads durable,
 exactly correlated delivery audits or the broker journal through `/recover`.
 A saved reply, delivery `read`, native fresh-session binding and task completion
-are persisted together in one task update. Recovery never invokes execution.
+are persisted together in one task update. Receipt-only audit/journal evidence
+also restores its verified fresh native binding with the terminal receipt in one
+write. A durable reply takes precedence over a later receipt-only audit.
+Recovery never invokes execution.
 Without a durable reply it retains the no-resend terminal outcome. Stale broker
 evidence cannot downgrade stronger delivery proof. Recovery of a broker journal
 retains the original request session identity across later native-ID binding.
@@ -641,17 +650,25 @@ The gateway reads the initial durable task event when requesting broker recovery
 so journals written by earlier brokers also match the original request hash.
 
 The workspace broker protocol and journal carry the optional `delivery` object;
-the gateway records it before interpreting results/errors. Older peers keep
+the gateway records it before interpreting results/errors. Receipt-only replies
+also carry a safe `delivery_receipt_only` legacy error saying no reply comes back
+through the task and not to resend. Older routers terminate with that clear error,
+including after an older broker replays the journal. New routers use the valid
+structured delivery instead of that compatibility error. Older peers keep
 correlated text replies; without evidence their outcome is `unknown`, including
 old queued/refused/error responses. The read-only recovery RPC is scoped by the
 same worker grant and request identity, has a five-second timeout and does not
 write a new journal entry. An uncertain capacity dispatch also closes its queue
 item and retains the claim, so draining it cannot send again.
 
-Transport stdout receipts use `schema: "agent-mesh.transport-receipt.v1"`, checked
-before receipt interpretation. Other JSON remains the exact agent result text,
-even when it contains status, sessionId or delivery fields. A receipt with the
-schema but mismatched routing/correlation is unknown. The tmux bridge uses exit
+The gateway opts into `--receipt-exit-code` on native calls. The bridge then
+signals a transport receipt with exit 83 and
+`schema: "agent-mesh.transport-receipt.v1"`; both framing and identity are checked.
+On reply-capable calls exit 0 always carries the result, even if its JSON uses
+the reserved schema or other receipt-shaped fields. Delivery-only calls require
+the versioned schema: unsupported stdout is unknown, never a reply. CLI callers
+without the option retain their existing exit codes. A framed receipt with
+mismatched routing/correlation is unknown. The tmux bridge uses exit
 82 for pre-paste correlation rejection: refused, attempted false. Exit 66 keeps
 its post-submit collector-error meaning; the known old pre-paste error text is
 also treated as a no-send refusal for compatibility with older bridges.

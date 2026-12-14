@@ -99,7 +99,16 @@ UUID = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.I)
 def resolve_selector(agent, selector, complete=False):
     import time
     from urllib.parse import urlsplit
+    previous = json.load(sys.stdin) if complete and os.environ.get('MESH_SESSION_CHECKPOINT') == '1' else {}
+    if not isinstance(previous, dict):
+        previous = {}
+    checkpoint = {}
     deadline = time.monotonic() + (60 if complete else 4)
+    def changed(path):
+        info = path.stat()
+        signature = [str(value) for value in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)]
+        checkpoint[str(path)] = signature
+        return previous.get(str(path)) != signature
     metadata_left = 8 * 1024 * 1024
     class Limit(Exception):
         pass
@@ -120,6 +129,8 @@ def resolve_selector(agent, selector, complete=False):
         if not path.exists():
             return {}
         size = path.stat().st_size
+        if complete and not changed(path):
+            return {}
         if metadata:
             metadata_left -= size
             if metadata_left < 0:
@@ -176,7 +187,11 @@ def resolve_selector(agent, selector, complete=False):
             spawn = spawn if isinstance(spawn, dict) else {}
             if path.stem == selector or remote and remote in [bridge(v) for v in aliases + [spawn.get('ccrSessionId')]]:
                 add(value.get('cliSessionId'))
-        graph = document(graphroot / 'graph.json', 32 * 1024 * 1024)
+        graph_path = graphroot / 'graph.json'
+        graph = document(graph_path, 32 * 1024 * 1024)
+        cached = previous.get('_successors', {})
+        if complete and str(graph_path) in checkpoint and checkpoint[str(graph_path)] == previous.get(str(graph_path)) and isinstance(cached, dict):
+            successors = {key: set(targets) for key, targets in cached.items() if UUID.fullmatch(key) and isinstance(targets, list) and all(isinstance(value, str) and UUID.fullmatch(value) for value in targets)}
         nodes = graph.get('nodes', [])
         nodes = nodes if isinstance(nodes, list) else []
         for node in nodes:
@@ -190,12 +205,14 @@ def resolve_selector(agent, selector, complete=False):
             link = node.get('sessionLink')
             if remote and isinstance(link, dict) and link.get('link') == 'https://claude.ai/code/' + remote:
                 add(runtime)
+        if complete:
+            checkpoint['_successors'] = {key: sorted(targets) for key, targets in successors.items() if UUID.fullmatch(key)}
         incomplete = False
         if remote and not candidates:
             remaining = 1024 * 1024
             transcripts = []
             for path in paths(root, '*/*.jsonl'):
-                if UUID.fullmatch(path.stem):
+                if UUID.fullmatch(path.stem) and (not complete or changed(path)):
                     transcripts.append((path.stat().st_mtime_ns, str(path), path))
             for _, _, path in sorted(transcripts, reverse=True):
                 check()
@@ -263,7 +280,10 @@ def resolve_selector(agent, selector, complete=False):
             candidates = resolved
         return dict(candidates=sorted(candidates), **({"incomplete": True} if incomplete else {}))
     try:
-        return lookup()
+        result = lookup()
+        if complete and 'error_code' not in result:
+            result['checkpoint'] = checkpoint
+        return result
     except (Limit, OSError, ValueError, TypeError):
         return dict(error_code='session_selector_unknown', retryable=True)
 

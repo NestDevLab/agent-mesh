@@ -149,10 +149,12 @@ export class MeshTaskCoordinator {
     if (task.status === "working") {
       let recovered: MeshTaskExecutionResult | undefined;
       try { recovered = await this.recover?.(task); } catch { /* No send on a failed read-only reconciliation. */ }
+      if (task.session_mode === "fresh" && recovered?.sessionId !== undefined && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(recovered.sessionId)) {
+        task = { ...task, session_id: recovered.sessionId,
+          ...(task.session_provenance === undefined ? {} : { session_provenance: { ...task.session_provenance, session_id: recovered.sessionId } }) };
+      }
       if (typeof recovered?.text === "string" && recovered.delivery?.state !== "refused" && recovered.text.trim() && recovered.text.length <= 131_072) {
         await this.store.update({ ...task, status: "completed",
-          ...(task.session_mode === "fresh" && recovered.sessionId !== undefined && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(recovered.sessionId)
-            ? { session_id: recovered.sessionId, ...(task.session_provenance === undefined ? {} : { session_provenance: { ...task.session_provenance, session_id: recovered.sessionId } }) } : {}),
           delivery: sessionDelivery("read", "durable_correlated_result", true, false, "correlated_processing"),
           result: { text: recovered.text, artifacts: recovered.artifacts ?? [] } });
         return;
