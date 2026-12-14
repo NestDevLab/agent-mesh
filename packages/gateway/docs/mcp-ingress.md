@@ -646,6 +646,17 @@ The outcome table checks complete terminal-record parity for both routes, includ
 all collector codes and fresh native identity. No duplicate classification runs
 in the recovery path.
 
+Public task errors use only the fixed code/message list in `task-outcome.ts`,
+including when reading older task records. Unknown codes become
+`agent_execution_failed`. Transport stderr, collector diagnostic text and
+exception messages stay out of public task errors; raw adapter diagnostics remain
+in private audits, which are not exposed as MCP tools.
+
+Do not enable a capacity limit on a route until recovery also reads its durable
+delivery record after a stop between the delivery write and the audit write.
+That crash boundary is not fixed here: audit-only recovery can still report an
+unknown outcome while a capacity item remains pending.
+
 Before closing a working task after restart, the coordinator reads durable,
 exactly correlated delivery audits or the broker journal through `/recover`.
 A saved reply, delivery `read`, native fresh-session binding and task completion

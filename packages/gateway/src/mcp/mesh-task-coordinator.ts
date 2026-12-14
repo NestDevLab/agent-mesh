@@ -1,4 +1,4 @@
-import { taskOutcome, type TaskOutcome } from "./task-outcome.js";
+import { publicTaskError, taskOutcome, type TaskOutcome } from "./task-outcome.js";
 import { type SessionDelivery } from "../schema/session-delivery.js";
 import type { MeshTaskArtifact, MeshTaskRecord, MeshTaskStoreLike } from "./mesh-task-store.js";
 
@@ -116,7 +116,7 @@ export class MeshTaskCoordinator {
   private finish(task: MeshTaskRecord, outcome: TaskOutcome) {
     return this.store.update({ ...task, status: outcome.status, delivery: outcome.delivery,
       result: outcome.status === "completed" ? { text: outcome.text ?? "", artifacts: outcome.artifacts ?? [] } : undefined,
-      error: outcome.error,
+      error: outcome.error === undefined ? undefined : publicTaskError(outcome.error.code, outcome.delivery),
       ...(task.session_mode === "fresh" && outcome.sessionId !== undefined ? { session_id: outcome.sessionId,
         ...(task.session_provenance === undefined ? {} : { session_provenance: { ...task.session_provenance, session_id: outcome.sessionId } }) } : {}) });
   }

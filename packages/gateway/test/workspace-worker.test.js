@@ -179,7 +179,7 @@ test("production worker launcher starts only in the pinned mount namespace and l
   for (let i = 0; i < 60; i++) {
     if (child.exitCode !== null) break;
     try { await router.execute(task({ session_mode: undefined }), { bindSession: async () => {} }); }
-    catch (error) { if (error.message.includes("Session is not owned")) { started = true; break; } }
+    catch (error) { if (error.code === "agent_execution_failed" && error.message === "Agent execution failed. See private diagnostics.") { started = true; break; } }
     await new Promise((ok) => setTimeout(ok, 50));
   }
   assert.equal(started, true, stderr);

@@ -1,4 +1,4 @@
-import { taskOutcome, type TaskOutcome } from "./task-outcome.js";
+import { publicTaskError, taskOutcome, type TaskOutcome } from "./task-outcome.js";
 import { SessionSelectorError } from "../adapters/agent-session-provider.js";
 import { type SessionDelivery } from "../schema/session-delivery.js";
 import { MeshReadError } from "./mesh-read-error.js";
@@ -1003,7 +1003,7 @@ export function publicTask(task: MeshTaskRecord) {
     updated_at: task.updated_at,
     message: task.message,
     ...(task.result === undefined ? {} : { result: task.result }),
-    ...(task.error === undefined ? {} : { error: task.error })
+    ...(task.error === undefined ? {} : { error: publicTaskError(task.error.code, task.delivery) })
   };
 }
 

@@ -1,5 +1,5 @@
 import '../ts-extension-resolver.mjs';
-import { ShellAgentSessionProvider } from '../../src/adapters/agent-session-provider.ts';
+const { ShellAgentSessionProvider } = await import('../../src/adapters/agent-session-provider.ts');
 const runners = new WeakMap();
 /** These legacy fixtures model a helper from the current coupled release. */
 export class CompatibleNativeProvider extends ShellAgentSessionProvider {
