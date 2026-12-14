@@ -516,14 +516,23 @@ context. Active registrations require context no older than 120 seconds; collect
 failure holds facts instead of guessing ancestry. Claims remain from the fenced catalog.
 
 `event_settle_seconds` defaults to 300 (integer 0..3600). A recorded child's later
-start leaves a `child-resumed` receipt. A parent start after the result instead leaves
-`responsible-resumed`. If the parent was running at the result, settling restarts at
-its completion. Verified Codex-native turn ends then leave `responsible-turn-completed`;
-bridge children wake. Native Claude delivery is unverified and conservatively wakes.
-Questions and old events without a known turn kind do not infer native completion.
+start leaves a `child-resumed` receipt. Only known REPLY/NOREPLY facts can become
+`responsible-resumed` after a parent start, or `responsible-turn-completed` after verified
+Codex-native delivery inside the running parent turn. QUESTION, ERROR and unknown kinds
+never infer either parent receipt: they settle and wake unless the child itself moved
+on. If the parent was running at the result, settling restarts at its completion.
+Bridge children wake; native Claude delivery remains unverified and conservatively wakes.
 Named non-child targets always wake after settling; they infer no parent receipts.
 Pending runs recheck these decisions before delivery. Receipts stay listed and unread;
 no group acknowledgement or event deletion occurs.
+
+Each new `responsible-resumed` receipt exposes its `event_id`, `responsible` and
+`delay_seconds` (result to the parent turn used by the decision) in the existing
+cycle view at `last_cycle.events.receipt_audits`. The same report is emitted to
+the existing service journal. `last_cycle` is only the latest cycle; retain the
+journal reports for later observe-only auditing, keyed by event ID. This is a
+cycle-report view, not a new event-store field or history table. Group-store
+records and acknowledgements are unchanged.
 
 An active owner without transcript growth for the existing follower stalled limit is
 unknown, so it cannot block forever. `event_max_wait_seconds` defaults to 1800 (integer
