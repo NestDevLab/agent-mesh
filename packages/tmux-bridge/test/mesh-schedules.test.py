@@ -68,7 +68,7 @@ class ScheduleTest(unittest.TestCase):
     def test_paused_trigger_is_recorded_and_pending_never_revives(self):
         self.store.add(entry(), 1)
         old = self.store.scan(60)[0]
-        self.store.change('example', 'pause')
+        self.store.change('example', 'pause', now=61)
         self.store.scan(120)
         self.assertEqual(self.runs()[-1]['state'], 'suppressed')
         self.assertEqual(self.runs()[-1]['outcome'], 'suppressed: paused')
@@ -150,7 +150,7 @@ class ScheduleTest(unittest.TestCase):
     def test_pause_between_due_reservation_and_admission(self):
         self.store.add(entry(), 1)
         key = self.store.scan(60)[0]
-        self.store.change('example', 'pause')
+        self.store.change('example', 'pause', now=61)
         self.assertFalse(self.store.begin_attempt(key, 60))
         self.assertEqual(len(self.store.scan(120)), 1)
         with self.assertRaises(ValueError):
@@ -166,7 +166,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.runs()[0]['occurrence'], 10)
         self.assertTrue(self.store.begin_attempt(key, 12))
         self.assertFalse(self.store.begin_attempt(key, 12))
-        self.store.change('example', 'remove')
+        self.store.change('example', 'remove', now=13)
         value = self.store.show('example')
         self.assertTrue(value['retired'])
         self.assertIsNone(value['next_run'])
@@ -255,6 +255,46 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.store.scan(131), [])
         self.assertEqual(self.store.show('example')['next_run'], 180)
 
+    def test_resume_coalesces_pause_boundaries_without_late_admission(self):
+        for name, pause_at, resume_at, suppressed_at, next_due in [
+            ('boundary inside pause', 119, 120.1, 120, 180),
+            ('unscanned due before pause', 120.1, 120.5, 120, 180),
+            ('resume exactly due', 119, 120, 120, 180),
+            ('long pause', 119, 400, 360, 420),
+        ]:
+            with self.subTest(case=name):
+                store = ScheduleStore(self.root / name)
+                store.add(entry(catchup_window=30), now=118)
+                manual = store.run('example', 'manual-before-pause', now=118.5)
+                store.change('example', 'pause', now=pause_at)
+                store.change('example', 'resume', now=resume_at)
+                value = store.show('example')
+                timed = [run for run in value['runs'] if run['origin'] == 'timed']
+                self.assertEqual(len(timed), 1)
+                old = timed[0]
+                self.assertEqual(old['occurrence'], suppressed_at)
+                self.assertEqual(old['state'], 'suppressed')
+                self.assertEqual(old['outcome'], 'suppressed: paused')
+                self.assertEqual(old['attempts'], 0)
+                self.assertEqual(value['next_run'], next_due)
+                self.assertIsNone(value['last_delivery'])
+                self.assertEqual(store.scan(resume_at), [])
+                self.assertIsNone(store.pending_cycle(resume_at))
+                self.assertFalse(store.begin_attempt(old['run_key'], resume_at))
+                self.assertFalse(store.begin_attempt(manual, resume_at))
+                fresh = store.scan(next_due)
+                self.assertEqual(len(fresh), 1)
+                runs = {run['run_key']: run for run in store.show('example')['runs']}
+                self.assertEqual(len([run for run in runs.values() if run['origin'] == 'timed']), 2)
+                self.assertEqual(runs[fresh[0]]['occurrence'], next_due)
+                self.assertEqual(runs[fresh[0]]['state'], 'pending')
+                self.assertEqual(runs[old['run_key']]['state'], 'suppressed')
+                self.assertEqual(store.show('example')['next_run'], next_due + 60)
+                self.assertEqual(store.pending_cycle(next_due)[1]['run_key'], fresh[0])
+                self.assertFalse(store.begin_attempt(old['run_key'], next_due))
+                self.assertFalse(store.begin_attempt(manual, next_due))
+                self.assertTrue(store.begin_attempt(fresh[0], next_due))
+
     def test_new_trigger_does_not_retry_an_older_refusal(self):
         self.store.add(entry(), 1)
         old = self.store.scan(60)[0]
@@ -295,8 +335,12 @@ class ScheduleTest(unittest.TestCase):
             return json.loads(completed.stdout) if okay else None
         self.assertEqual(cli('list')['entries'], [])
         self.assertFalse(self.store.root.exists())
-        cli('add', '--file', '-', value=entry())
-        self.assertEqual(cli('show', 'example', '--limit', '3')['runs'], [])
+        # This CLI exercise uses real time; no timed occurrence may become due.
+        anchor = instant('9999-01-01T00:00:00Z')
+        cli('add', '--file', '-', value=entry(trigger={'kind': 'interval', 'seconds': 60, 'anchor': anchor}))
+        shown = cli('show', 'example', '--limit', '3')
+        self.assertEqual(shown['runs'], [])
+        self.assertEqual(shown['next_run'], anchor)
         cli('show', 'example', '--limit', '1001', okay=False)
         one = cli('run', 'example', '--request-id', 'request-1')
         self.assertEqual(cli('run', 'example', '--request-id', 'request-1'), one)
