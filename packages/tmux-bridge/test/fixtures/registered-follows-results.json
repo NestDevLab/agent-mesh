@@ -1,0 +1,402 @@
+{
+  "cohort": 51,
+  "date": "2026-12-14",
+  "fixture_sha256": "f48a37aaa977cf7770e37d756fc26cd4fcdf23c45da1084ab67034375d11a5f8",
+  "input_kinds": {
+    "ERROR": 10,
+    "QUESTION": 7,
+    "REPLY": 328
+  },
+  "noise_acceptance": "INCOMPLETE: useful versus already-collected wakes cannot be classified from retained evidence",
+  "parents": 28,
+  "qualification": {
+    "collection_notices_without_result_binding": 243,
+    "collection_proof": "unknown; no per-result receipt contract",
+    "counterfactual": "28 active parent owners, registrations before day; source activity retained; claim/group grants assumed valid",
+    "graph_snapshot": "current extraction; historical graph at cutoff not retained"
+  },
+  "scenarios": {
+    "0": {
+      "cohort": {
+        "session-012": [
+          "pending:responsible turn in progress"
+        ],
+        "session-013": [
+          "pending:responsible turn in progress"
+        ],
+        "session-015": [
+          "wake:session-008"
+        ],
+        "session-016": [
+          "receipt:responsible-result"
+        ],
+        "session-017": [
+          "wake:session-005"
+        ],
+        "session-020": [
+          "pending:responsible turn in progress"
+        ],
+        "session-021": [
+          "receipt:responsible-result"
+        ],
+        "session-022": [
+          "wake:session-021"
+        ],
+        "session-023": [
+          "wake:session-021"
+        ],
+        "session-024": [
+          "wake:session-001"
+        ],
+        "session-025": [
+          "wake:session-016"
+        ],
+        "session-026": [
+          "wake:session-009"
+        ],
+        "session-027": [
+          "receipt:responsible-result"
+        ],
+        "session-028": [
+          "wake:session-027"
+        ],
+        "session-030": [
+          "wake:session-029"
+        ],
+        "session-031": [
+          "wake:session-009"
+        ],
+        "session-032": [
+          "wake:session-027"
+        ],
+        "session-033": [
+          "wake:session-027"
+        ],
+        "session-034": [
+          "wake:session-027"
+        ],
+        "session-035": [
+          "wake:session-027"
+        ],
+        "session-036": [
+          "wake:session-027"
+        ],
+        "session-037": [
+          "receipt:responsible-result"
+        ],
+        "session-038": [
+          "wake:session-027"
+        ],
+        "session-039": [
+          "wake:session-037"
+        ],
+        "session-040": [
+          "wake:session-037"
+        ],
+        "session-041": [
+          "receipt:responsible-result"
+        ],
+        "session-043": [
+          "wake:session-042"
+        ],
+        "session-044": [
+          "wake:session-041"
+        ],
+        "session-045": [
+          "wake:session-009"
+        ],
+        "session-046": [
+          "wake:session-009"
+        ],
+        "session-048": [
+          "pending:responsible turn in progress"
+        ],
+        "session-050": [
+          "receipt:responsible-result"
+        ],
+        "session-052": [
+          "wake:session-050"
+        ],
+        "session-054": [
+          "wake:session-053"
+        ],
+        "session-055": [
+          "wake:session-002"
+        ],
+        "session-056": [
+          "wake:session-003"
+        ],
+        "session-057": [
+          "wake:session-009"
+        ],
+        "session-058": [
+          "wake:session-009"
+        ],
+        "session-059": [
+          "wake:session-000"
+        ],
+        "session-061": [
+          "pending:responsible turn in progress"
+        ],
+        "session-063": [
+          "wake:session-006"
+        ],
+        "session-065": [
+          "wake:session-004"
+        ],
+        "session-068": [
+          "wake:session-004"
+        ],
+        "session-069": [
+          "wake:session-064"
+        ],
+        "session-070": [
+          "wake:session-067"
+        ],
+        "session-071": [
+          "wake:session-062"
+        ],
+        "session-072": [
+          "wake:session-003"
+        ],
+        "session-073": [
+          "wake:session-011"
+        ],
+        "session-074": [
+          "wake:session-006"
+        ],
+        "session-076": [
+          "pending:turn result settling"
+        ],
+        "session-077": [
+          "pending:responsible turn in progress"
+        ]
+      },
+      "metrics": {
+        "cohort_notified": 38,
+        "cohort_reasons": {
+          "pending": 7,
+          "receipt": 6,
+          "wake": 38
+        },
+        "cohort_receipts": 6,
+        "collection_unclassified_wakes": 61,
+        "known_useless_resumed_wakes": 0,
+        "total_wakes": 61
+      },
+      "phase_ranges": {
+        "cohort_notified": [
+          37,
+          38
+        ],
+        "cohort_receipts": [
+          5,
+          6
+        ],
+        "collection_unclassified_wakes": [
+          60,
+          61
+        ],
+        "known_useless_resumed_wakes": [
+          0,
+          0
+        ],
+        "total_wakes": [
+          60,
+          61
+        ]
+      }
+    },
+    "3600": {
+      "cohort": {
+        "session-012": [
+          "pending:responsible turn in progress"
+        ],
+        "session-013": [
+          "pending:responsible turn in progress"
+        ],
+        "session-015": [
+          "wake:session-008"
+        ],
+        "session-016": [
+          "receipt:responsible-result"
+        ],
+        "session-017": [
+          "wake:session-005"
+        ],
+        "session-020": [
+          "pending:responsible turn in progress"
+        ],
+        "session-021": [
+          "receipt:responsible-result"
+        ],
+        "session-022": [
+          "wake:session-021"
+        ],
+        "session-023": [
+          "wake:session-021"
+        ],
+        "session-024": [
+          "wake:session-001"
+        ],
+        "session-025": [
+          "wake:session-016"
+        ],
+        "session-026": [
+          "wake:session-009"
+        ],
+        "session-027": [
+          "receipt:responsible-result"
+        ],
+        "session-028": [
+          "wake:session-027"
+        ],
+        "session-030": [
+          "wake:session-029"
+        ],
+        "session-031": [
+          "wake:session-009"
+        ],
+        "session-032": [
+          "wake:session-027"
+        ],
+        "session-033": [
+          "wake:session-027"
+        ],
+        "session-034": [
+          "wake:session-027"
+        ],
+        "session-035": [
+          "wake:session-027"
+        ],
+        "session-036": [
+          "wake:session-027"
+        ],
+        "session-037": [
+          "receipt:responsible-result"
+        ],
+        "session-038": [
+          "wake:session-027"
+        ],
+        "session-039": [
+          "wake:session-037"
+        ],
+        "session-040": [
+          "wake:session-037"
+        ],
+        "session-041": [
+          "receipt:responsible-result"
+        ],
+        "session-043": [
+          "wake:session-042"
+        ],
+        "session-044": [
+          "wake:session-041"
+        ],
+        "session-045": [
+          "wake:session-009"
+        ],
+        "session-046": [
+          "wake:session-009"
+        ],
+        "session-048": [
+          "pending:responsible turn in progress"
+        ],
+        "session-050": [
+          "receipt:responsible-result"
+        ],
+        "session-052": [
+          "wake:session-050"
+        ],
+        "session-054": [
+          "wake:session-053"
+        ],
+        "session-055": [
+          "wake:session-002"
+        ],
+        "session-056": [
+          "wake:session-003"
+        ],
+        "session-057": [
+          "wake:session-009"
+        ],
+        "session-058": [
+          "wake:session-009"
+        ],
+        "session-059": [
+          "wake:session-000"
+        ],
+        "session-061": [
+          "pending:responsible turn in progress"
+        ],
+        "session-063": [
+          "wake:session-006"
+        ],
+        "session-065": [
+          "wake:session-004"
+        ],
+        "session-068": [
+          "pending:open-run"
+        ],
+        "session-069": [
+          "wake:session-064"
+        ],
+        "session-070": [
+          "wake:session-067"
+        ],
+        "session-071": [
+          "wake:session-062"
+        ],
+        "session-072": [
+          "wake:session-003"
+        ],
+        "session-073": [
+          "wake:session-011"
+        ],
+        "session-074": [
+          "pending:open-run"
+        ],
+        "session-076": [
+          "pending:turn result settling"
+        ],
+        "session-077": [
+          "pending:responsible turn in progress"
+        ]
+      },
+      "metrics": {
+        "cohort_notified": 36,
+        "cohort_reasons": {
+          "pending": 9,
+          "receipt": 6,
+          "wake": 36
+        },
+        "cohort_receipts": 6,
+        "collection_unclassified_wakes": 47,
+        "known_useless_resumed_wakes": 0,
+        "total_wakes": 47
+      },
+      "phase_ranges": {
+        "cohort_notified": [
+          35,
+          36
+        ],
+        "cohort_receipts": [
+          5,
+          6
+        ],
+        "collection_unclassified_wakes": [
+          46,
+          47
+        ],
+        "known_useless_resumed_wakes": [
+          0,
+          0
+        ],
+        "total_wakes": [
+          46,
+          47
+        ]
+      }
+    }
+  }
+}

@@ -478,3 +478,70 @@ Retry scheduling persists per-item and per-fact rotation cursors across controll
 Replay verifies and caches only the 64 KiB source chunks it consumes, with no reads after its shared replay budget is exhausted. Overflow proof construction reuses each observed file snapshot once per cycle and retains prior chunk evidence; it does not rehash a whole prefix for each row. Malformed interleaved rows retain their independent unresolved retries and do not block another item. Replayed QUESTION/ERROR schedule observations share normal ingestion's durable receipt/retry path.
 
 A retained retry is removed only after successful ingestion or a successful overflow checkpoint. Missing/unreadable source data leaves the original retry intact, records its source error/span/ID, and does not stop independent files or other controller inputs. Replay validates attribution field types before filtering malformed objects.
+
+
+### Registered follows and bounded input holds
+
+`agent-mesh follow add --session <self> --item <ref> --target <session>` registers
+one exact source, including its recorded one-level children. `--children` instead
+selects the caller's own recorded children. `follow list --session <self>` reports
+active/inactive records; `follow remove --session <self> --id <id>` removes an owned
+record. A supported managed turn-event entry is required for delivery; registration
+does not create it. Facts for an unconfigured followed item use its isolated retry
+path with a visible error instead of waking a different Director. `--state` selects the existing private schedule store. Registration is additive
+SQLite metadata, bound to the exact active responsible claim ID. A new claim does not
+revive an old registration. Closing/archiving the owner or ending its claim disables
+it. Removing a follow stops future evidence; already-recorded item events retain their
+original attribution. No claim, group membership, steering or other authority is granted.
+These are trusted local CLI operations: `--session` names the trusted caller; it is not
+remote authentication. An external adapter must authenticate that identity itself.
+
+Attribution uses own claim, own item link, direct follow, parent's follow, then parent's
+item. Conflicting follow items and conflicting parent evidence remain ambiguous.
+Children use exact native spawn/source records, completed bridge launches and live Mesh
+edges only, one level. The existing follower observes registered sources and their
+owners in passive mode, preserves existing steering grants, and emits registered turn
+ends even when ordinary observation is question-only. Domain filters remain in force.
+Completed child transcripts can supply their final post-registration fact; this does
+not keep a closed owner active or replay facts before registration. Activity can be
+reconstructed from older records without emitting those records. The controller's
+first-cycle backlog admits only currently registered post-registration facts.
+
+Collection passes `schedule_state` to the existing follower and reads its reduced
+`event-context.json` (parents, activity, exclusions and unreadable-source reasons).
+Set `follower_event_context` only to explicitly select another existing follower's
+context. Active registrations require context no older than120seconds; collection
+failure holds facts instead of guessing ancestry. Claims remain from the fenced catalog.
+
+`event_settle_seconds` defaults to300 (integer0..3600). Event batches settle together;
+while a responsible has a known active turn they wait and coalesce. A newer child start
+converts its old event into a visible `child-resumed` receipt. Pending runs recheck this
+before delivery. Unknown activity permits a wake; no result collection is inferred from
+a title, prose or a completion-only notice. Timed entries remain independent. Old runs
+without saved event IDs are conservative unknowns rather than silently discarded.
+
+The controller durably emits `input_hold` and repeats it in `last_cycle`: `state` is
+`clear`, `holding` or `alert`; `first_held_at` is an epoch or null; `first_blocked_at` also covers preparation
+unavailability before facts arrive; `held_facts`, `sources`
+and `threshold_seconds` explain the incident. Counts describe unread typed turn rows,
+not repeated attempts. `event_hold_alarm_seconds` defaults to900 (integer1..86400).
+A failed registry or preparation snapshot starts one incident; it becomes alert after
+the threshold, including unavailable preparation with zero observed facts, and clears
+after preparation recovers and held input is processed. No notification is sent
+by Mesh and no second alarm loop is added.
+
+A small atomic `controller-alarm-state.json` beside the controller state repeats only
+`last_cycle.at` and `input_hold`, remaining readable under the independent reader's
+size bound even when pending controller data grows. Point the reader's existing
+`state_file` setting at this projection; do not add a monitor or notification transport.
+The independent alarm reader must inspect this field even when `last_cycle.at` is
+fresh, validate its values, treat `state=alert` as the existing controller incident,
+include first-held time/count in its message, and use its existing reminder/recovery
+state. That reader lives outside this repository; its integration remains required
+before activation. No alarm-reader repository or live configuration is changed here.
+
+The anonymized frozen-day fixture and policy replay live under `test/`. They retain
+normalizer-derived intermediate questions, exact ancestry and a per-case accounting.
+Registrations/claims and confirmations are counterfactual. Historical graph state and
+per-result collection receipts were not retained, so usefulness versus already-collected
+noise remains unclassified; do not treat the replay as production or activation proof.

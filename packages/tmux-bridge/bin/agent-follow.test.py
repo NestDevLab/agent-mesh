@@ -31,6 +31,58 @@ class FollowerTest(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_registered_native_children_emit_ends_without_history_or_grants(self):
+        from mesh_follows import change_follow, graph_catalog
+        from mesh_schedule_store import ScheduleStore
+        owner = 'codex:00000000-0000-4000-8000-000000000002'
+        later = 'codex:00000000-0000-4000-8000-000000000003'
+        graph = {'nodes': [
+            {'id': 'owner', 'agent': 'codex', 'runtimeUuid': owner.split(':')[1], 'lastSeenAt': '2999-01-01T00:00:00Z'},
+            {'id': 'child', 'agent': 'codex', 'runtimeUuid': REF.split(':')[1], 'class': 'ephemeral'}],
+            'edges': [], 'links': [], 'roleClaims': [{'id': 'owner-claim', 'role': 'responsible', 'itemRef': 'work:item',
+                'status': 'active', 'session': owner, 'order': 1}]}
+        graph_path = self.root / 'graph.json';graph_path.write_text(json.dumps(graph))
+        store = ScheduleStore(self.root / 'schedules')
+        change_follow(store, graph_catalog(graph), owner, 'work:item', children=True, now=10)
+        def stamp(at):
+            import datetime
+            return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).isoformat()
+        def record(at, kind, **extra):
+            return json.dumps({'timestamp':stamp(at),'type':'event_msg','payload':{'type':kind,**extra}})+'\n'
+        child = self.root / 'child.jsonl'
+        child.write_text(record(0,'task_started')+record(1,'task_complete',last_agent_message='Old')+
+                         record(9,'task_started')+record(11,'task_complete',last_agent_message='New'))
+        parent = self.root / 'parent.jsonl';parent.write_text(record(8,'task_started'))
+        paths = [(owner.split(':')[1],parent),(REF.split(':')[1],child)]
+        metadata = {REF.split(':')[1]: {'native_parents':[owner.split(':')[1]]}}
+        config = {'graphPath':str(graph_path),'registryPath':str(self.root/'absent.json'),'schedule_state':str(store.root),
+                  'follower':{'observeQuestionAndErrorOnly':True}}
+        root = self.root/'follows'
+        with patch.object(follow.watch,'codex_metadata',side_effect=lambda:metadata), patch.object(follow.watch,'bridge_parents',return_value={}), \
+             patch.object(follow.watch,'transcript_candidates',side_effect=lambda agent:paths if agent=='codex' else []), \
+             patch.object(follow.time,'time',return_value=12):
+            follow.tick(root,config,None)
+            replies = [r for r in follow.outbox(root)[0] if r['kind']=='REPLY']
+            self.assertEqual([r['body'] for r in replies],['New'])
+            context=follow.read_json(root/'event-context.json',{})
+            self.assertEqual(context['parents'][REF],[owner])
+            self.assertTrue(context['activity'][owner]['active'])
+            self.assertEqual(follow.load_selection(root)[REF]['mode'],'observe')
+            future=self.root/'future.jsonl';future.write_text(record(15,'task_started')+record(16,'task_complete'))
+            paths.append((later.split(':')[1],future));metadata[later.split(':')[1]]={'native_parents':[owner.split(':')[1]]}
+            follow.tick(root,config,None)
+            self.assertEqual([r['ref'] for r in follow.outbox(root)[0] if r['kind']=='NOREPLY'],[later])
+            with child.open('a') as output:
+                output.write(record(17,'task_started')+record(18,'task_complete',last_agent_message='During outage'))
+            with patch('mesh_follows.registrations',side_effect=follow.sqlite3.OperationalError('unreadable registry')):
+                follow.tick(root,config,None)
+            self.assertIn('During outage',[r['body'] for r in follow.outbox(root)[0] if r['kind']=='REPLY'])
+            self.assertEqual(follow.read_json(root/'event-context.json',{})['activity'],{})
+            graph['roleClaims'][0]['status']='released';graph_path.write_text(json.dumps(graph))
+            follow.tick(root,config,None)
+            self.assertNotIn(REF,follow.load_selection(root));self.assertNotIn(later,follow.load_selection(root))
+        self.assertEqual(graph['edges'],[]);self.assertEqual(graph['links'],[])
+
     def test_formal_question_pending_is_cleared_by_human_or_new_turn(self):
         question = {"source_event_id": "q", "kind": "question", "body": "Choose source", "timestamp": "2026-03-28T12:00:00Z"}
         _, pending = follow.derive(REF, ENTRY, [question], {})
