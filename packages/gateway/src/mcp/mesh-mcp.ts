@@ -1,3 +1,4 @@
+import { MeshReadError } from "./mesh-read-error.js";
 import { isPlexusServicePrincipal, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
 import type { WorkspaceWorkerRouter } from "./workspace-worker.js";
 import { randomUUID } from "crypto";
@@ -393,6 +394,7 @@ export class MeshMcpFacade {
     limit: number;
     archive?: "exclude" | "include" | "only";
     title?: string;
+    includeRevision?: boolean;
   }): Promise<AgentSessionPage> {
     this.assertAllowed("mesh_agent_sessions_list");
     const target = this.allowedTarget(input.targetAgentId);
@@ -402,7 +404,8 @@ export class MeshMcpFacade {
       cursor: input.cursor,
       limit: input.limit,
       archive: input.archive,
-      title: input.title
+      title: input.title,
+      ...(input.includeRevision === true ? { includeRevision: true } : {})
     });
   }
 
@@ -548,7 +551,7 @@ export class MeshMcpFacade {
   private allowedTarget(targetAgentId: string): MeshMcpAgent {
     const target = this.options.agents.find((agent) => agent.id === targetAgentId);
     if (target === undefined || !this.options.principal.allowedAgentIds.includes(target.id)) {
-      throw new Error(`Target agent is not exposed through this MCP bridge: ${targetAgentId}`);
+      throw new MeshReadError("denied", `Target agent is not exposed through this MCP bridge: ${targetAgentId}`);
     }
     return target;
   }
@@ -568,10 +571,10 @@ export class MeshMcpFacade {
   private assertAllowed(tool: MeshMcpTool): void {
     if (isPlexusServicePrincipal(this.options.principal) ||
         !this.options.principal.allowedTools.includes(tool)) {
-      throw new Error(`MCP principal is not allowed to use ${tool}.`);
+      throw new MeshReadError("denied", `MCP principal is not allowed to use ${tool}.`);
     }
     if (!this.options.rateLimiter.consume(this.options.principal.id, tool)) {
-      throw new Error(`Rate limit exceeded for ${tool}.`);
+      throw new MeshReadError("rate_limited", `Rate limit exceeded for ${tool}.`);
     }
   }
 }
@@ -612,7 +615,7 @@ const taskCallInputSchema = taskDispatchInputSchema.extend({
 
 const taskIdSchema = z.object({ task_id: identifierSchema });
 const threadSchema = z.object({ context_id: identifierSchema });
-const agentSessionsListSchema = z.object({
+export const agentSessionsListSchema = z.object({
   archive: z.enum(["exclude", "include", "only"]).optional(),
   title: z.string().min(1).max(512).optional(),
   target_agent_id: identifierSchema,
@@ -625,7 +628,7 @@ const agentSessionCreateSchema = z.object({
   workspace_id: identifierSchema.optional(),
   access_profile: z.enum(["read-only", "full-access"]).default("read-only")
 });
-const agentSessionGetSchema = z.object({
+export const agentSessionGetSchema = z.object({
   target_agent_id: identifierSchema,
   workspace_id: identifierSchema.optional(),
   session_id: identifierSchema
@@ -1142,7 +1145,7 @@ function resolveScope(kind: "workspace" | "domain", supplied: string | undefined
     assertScope(kind, supplied, allowed);
     return supplied;
   }
-  if (allowed.length !== 1) throw new Error(`${kind} must be specified because the MCP principal has multiple allowed scopes.`);
+  if (allowed.length !== 1) throw new MeshReadError(allowed.length === 0 ? "denied" : "invalid_query", `${kind} must be specified because the MCP principal has multiple allowed scopes.`);
   return allowed[0];
 }
 
@@ -1188,7 +1191,7 @@ export function createMeshMcpHandler(options: MeshMcpHttpOptions): McpHttpHandle
 
 function assertScope(kind: string, value: string, allowed: readonly string[]): void {
   if (!allowed.includes(value)) {
-    throw new Error(`${kind} is not allowed for the authenticated MCP principal: ${value}`);
+    throw new MeshReadError("denied", `${kind} is not allowed for the authenticated MCP principal: ${value}`);
   }
 }
 

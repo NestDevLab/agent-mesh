@@ -29,6 +29,7 @@ export interface SessionCatalogMetadata {
 }
 export interface SessionListInput {
   workspaceId: string; cursor?: string; limit: number;
+  includeRevision?: boolean;
   archive?: "exclude" | "include" | "only";
   title?: string;
 }
@@ -46,6 +47,8 @@ export interface AgentSessionPage {
   next_cursor: string | null;
   discovery_truncated?: boolean;
   catalog_available?: boolean;
+  /** Requested by callers that require every page to describe the same result. */
+  result_revision?: string;
 }
 
 export interface AgentTranscriptEvent {
@@ -398,7 +401,12 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
       sessions,
       next_cursor: next < matching.length ? encodeCursor(next) : null,
       discovery_truncated: parsed.discovery_truncated ?? parsed.sessions.length >= this.scanLimit,
-      catalog_available: parsed.metadata_available === true
+      catalog_available: parsed.metadata_available === true,
+      ...(input.includeRevision === true ? {
+        result_revision: createHash("sha256").update(JSON.stringify([
+          matching, parsed.discovery_truncated ?? parsed.sessions.length >= this.scanLimit, parsed.metadata_available === true
+        ])).digest("hex")
+      } : {})
     };
   }
 
