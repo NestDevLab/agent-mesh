@@ -1851,7 +1851,7 @@ function readLedgerViewData() {
 function probeWriter(session) {
   const bin = process.env.MESH_PLEXUS_WRITER_STATUS ||
     join(dirname(fileURLToPath(import.meta.url)), "session-writer-status.mjs");
-  const result = spawnSync(process.execPath, [bin, "--agent", session.harness, "--session", session.nativeId, "--json"], { encoding: "utf8", timeout: 5_000 });
+  const result = spawnSync(process.execPath, [bin, "--agent", session.harness, "--session", session.nativeId, "--json", "--require-complete"], { encoding: "utf8", timeout: 5_000 });
   if (result.status !== 0) return null;
   try {
     return JSON.parse(result.stdout.trim().split("\n").at(-1));

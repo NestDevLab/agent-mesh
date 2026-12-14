@@ -514,3 +514,23 @@ test("items query fails instead of returning a partial list when an adapter brea
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /ledger listing failed/);
 });
+
+test("resume query preserves unknown ownership from the real status helper", async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "plexus-incomplete-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  await seed(state);
+  await ok(state, ["migrate", "--apply"]);
+  const home = join(state, "home");
+  const procRoot = join(state, "proc");
+  const lock = join(home, "thread-writer-locks", `${CODEX}.lock`);
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, "");
+  await mkdir(procRoot);
+  await writeFile(join(procRoot, "locks"), "");
+  const result = await query(state, "resume", { session: `codex:${CODEX}`, scope: scopeA }, {
+    CODEX_HOME: home, AGENT_WRITER_PROC_ROOT: procRoot,
+    MESH_PLEXUS_WRITER_STATUS: join(packageRoot, "bin", "session-writer-status.mjs"),
+  });
+  assert.equal(result.resumable, false);
+  assert.equal(result.writer.state, "unknown");
+});

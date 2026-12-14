@@ -69,7 +69,7 @@ const result = agent === "claude"
 if (values.json) console.log(JSON.stringify(result));
 else for (const writer of writers) console.log(`${writer.kind}\t${writer.pid}`);
 
-if (values["require-complete"] && agent === "codex" && !codexOwnership.complete) {
+if ((values["require-complete"] || values["require-free"]) && agent === "codex" && !codexOwnership.complete) {
   fail(`session ${sessionId} ownership is unknown; writer inventory is incomplete`, 5);
 }
 

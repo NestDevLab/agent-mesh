@@ -306,3 +306,22 @@ c.commit()`,db,id,dbOnly]);
   const get=await run(home,["--agent","codex","inspect",dbOnly,"--json"],env);
   assert.equal(get.code,0,get.stderr); assert.equal(JSON.parse(get.stdout).sessions[0].archived,true);
 });
+
+test("require-free refuses an unheld present Codex lock without changing default JSON", async () => {
+  const home = await mkdtemp(join(tmpdir(), "mesh-codex-unknown-"));
+  const id = "55555555-5555-4555-8555-555555555555";
+  const procRoot = join(home, "proc");
+  const lock = join(home, ".codex", "thread-writer-locks", `${id}.lock`);
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, "");
+  await mkdir(procRoot);
+  await writeFile(join(procRoot, "locks"), "");
+  const args = ["--agent", "codex", "--session", id, "--json"];
+  const env = { AGENT_WRITER_PROC_ROOT: procRoot };
+  const normal = await runWriter(home, args, env);
+  assert.equal(normal.code, 0);
+  assert.deepEqual(JSON.parse(normal.stdout), { agent: "codex", sessionId: id, writers: [] });
+  const strict = await runWriter(home, [...args, "--require-free"], env);
+  assert.equal(strict.code, 5);
+  assert.match(strict.stderr, /ownership is unknown/);
+});

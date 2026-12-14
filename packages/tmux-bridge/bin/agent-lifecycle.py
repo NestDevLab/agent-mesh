@@ -694,7 +694,7 @@ def resume_safe(config, session):
     if code not in (0, 4, 6):
         raise LifecycleError('native thread guard blocks queueing')
     status, writers = run([*command(config, 'writerCommand', ['node', str(BIN / 'session-writer-status.mjs')]),
-                           '--agent', 'codex', '--session', native, '--json'])
+                           '--agent', 'codex', '--session', native, '--json', '--require-complete'])
     if status or not isinstance(writers, dict) or writers.get('sessionId') != native or writers.get('agent') != 'codex' or not isinstance(writers.get('writers'), list):
         raise LifecycleError('writer status unknown')
     current = writers['writers']

@@ -158,7 +158,12 @@ function rolloutPath(f) {
 // turn for every line typed into the pane, so blocked input is observable. Its
 // script file is named app-server when it must look like `codex app-server`.
 const HOLDER = [
-  "import fcntl,json,sys,time",
+  "import fcntl,json,os,signal,sys,time",
+  "def stopped(signum, frame):",
+  "    os.unlink(sys.argv[1])",
+  "    sys.exit(0)",
+  "signal.signal(signal.SIGHUP, stopped)",
+  "signal.signal(signal.SIGTERM, stopped)",
   "h=open(sys.argv[1],'a')",
   "fcntl.flock(h,fcntl.LOCK_EX)",
   "print(sys.argv[2], flush=True)",
@@ -376,3 +381,20 @@ test("release of a Codex target with no known thread asks for the session id", a
   assert.notEqual(tmux("has-session", "-t", target), null);
   tmux("kill-session", "-t", target);
 });
+
+for (const inventory of ["missing-table", "no-holder", "unreadable-holder"]) {
+  test(`resume refuses incomplete kernel ownership: ${inventory}`, async () => {
+    const f = await fixture("79000000-0000-4000-8000-000000000009");
+    await writeRollout(join(f.codex, "sessions"), f.id, f.home);
+    writeThreadsDb(f.codex, [{ id: f.id, source: "cli" }]);
+    const procRoot = await fakeWriter(f, ["codex"]);
+    if (inventory === "missing-table") await rm(join(procRoot, "locks"));
+    if (inventory === "no-holder") await writeFile(join(procRoot, "locks"), "");
+    if (inventory === "unreadable-holder") await rm(join(procRoot, "4242", "cmdline"));
+    const target = `mesh-resume-guard-incomplete-${process.pid}`;
+    const result = await run(f, ["--agent", "codex", "resume", f.id, target], { AGENT_WRITER_PROC_ROOT: procRoot });
+    assert.equal(result.code, 4, result.stderr);
+    assert.match(result.stderr, /ownership is unknown/);
+    assert.equal(tmux("has-session", "-t", target), null);
+  });
+}
