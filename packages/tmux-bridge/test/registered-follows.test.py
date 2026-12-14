@@ -29,27 +29,23 @@ class Follows(unittest.TestCase):
     def register(self, **kw):
         return change_follow(self.b.store, self.b.catalog, self.owner, self.item, now=10, **kw)
 
-    def test_frozen_real_day_accounts_for_every_input_and_cohort_end(self):
-        spec=importlib.util.spec_from_file_location('day_follows',HERE/'follows-day-model.py')
-        model=importlib.util.module_from_spec(spec);spec.loader.exec_module(model)
-        data=json.loads((HERE/'fixtures/registered-follows-day.json').read_text())
-        expected=json.loads((HERE/'fixtures/registered-follows-results.json').read_text())
-        self.assertEqual(len(data['cohort']),51);self.assertEqual(len(data['parents']),28)
-        self.assertTrue(any(f['kind']=='QUESTION' for f in data['facts']))
-        for phase in range(60):
-            for grace in (0,3600):
-                with self.subTest(phase=phase,grace=grace):
-                    result=model.replay(data,phase=phase,grace=grace)
-                    if phase == 0:
-                        self.assertEqual(result['metrics'], expected['scenarios'][str(grace)]['metrics'])
-                        self.assertEqual(result['cohort'], expected['scenarios'][str(grace)]['cohort'])
-                    self.assertEqual(set(result['outcomes']),{f['event_id'] for f in data['facts']})
-                    self.assertEqual(set(result['cohort']),set(data['cohort']))
-                    self.assertFalse(any('missing-normalized-end' in values for values in result['cohort'].values()))
-                    emitted=[identity for wake in result['wakes'] for identity in wake['events']]
-                    self.assertEqual(len(emitted),len(set(emitted)))
-                    self.assertEqual(result['metrics']['known_useless_resumed_wakes'],0)
-                    self.assertEqual(result['metrics']['collection_unclassified_wakes'],len(result['wakes']))
+    def test_synthetic_relation_rules_and_liveness(self):
+        from mesh_follows import result_policy,wake_delay
+        cases=json.loads((HERE/'fixtures/registered-follows-cases.json').read_text())
+        for case in cases:
+            with self.subTest(case=case['case']):
+                owner=case.get('owner','codex:owner');child=case.get('child','codex:child')
+                activity={owner:case['activity'],child:case.get('child_activity',{})}
+                parents={child:[owner]} if case.get('recorded',True) else {}
+                if case.get('ambiguous'):parents[child].append('codex:other')
+                relations={child:{owner:case.get('relation','native')}}
+                event={'source_session':child,'time':100,'observed_at':100,'turn_kind':case.get('turn_kind','REPLY')}
+                now=case.get('now',600)
+                receipt,_=result_policy(event,activity,[owner],parents,relations,now,300,1800)
+                self.assertEqual(receipt,case.get('receipt'))
+                if receipt is None:
+                    events=[{'event':event}]+[{'event':{**event,'time':at,'observed_at':at}} for at in case.get('more',[])]
+                    self.assertEqual(wake_delay(events,activity,[owner],now,300,parents=parents,relations=relations),case.get('delay'))
 
     def test_owner_claim_and_lifecycle_bound_identity(self):
         row = self.register(children=True)
@@ -183,7 +179,7 @@ class Follows(unittest.TestCase):
             return scan_events(config, self.b.store, event_entries(self.b.store), self.b.groups, now, [],
                                lambda ref: self.b.items[ref], catalog=self.b.catalog, activity=activity)
         self.assertEqual(scan(309, {}), [])
-        self.assertEqual(scan(310, {self.owner: {'active': True}}), [])
+        self.assertEqual(scan(310, {self.owner: {'active': True, 'last_growth_at':310}}), [])
         self.assertEqual(len(scan(311, {})), 1)
         event = self.b.events()[0]
         self.b.groups.event_receipt(GroupActor(manage=True), event['event_id'], 'child-resumed')
@@ -197,9 +193,36 @@ class Follows(unittest.TestCase):
         event = self.b.events()[0]
         keys = scan_events(self.b.config, self.b.store, event_entries(self.b.store), self.b.groups, 11, [],
                           lambda ref: self.b.items[ref], catalog=self.b.catalog,
-                          activity={self.child: {'last_started': event['event']['time'] + 1}})
+                          activity={self.child: {'last_started': event['event']['time'] + 1}},parents=self.parents)
         self.assertEqual(keys, [])
         self.assertTrue(self.b.events()[0]['event']['receipt'])
+
+    def test_parent_resume_rechecked_before_delivery_and_receipt_stays_listed(self):
+        self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
+        at=datetime.fromtimestamp(10,timezone.utc).isoformat()
+        observe_turn(self.b.fact(timestamp=at),self.b.catalog,self.b.graph,event_entries(self.b.store),self.b.groups,{},10)
+        self.b.reserve(11)
+        _,config=self.s.config();self.s.context(config,11)
+        path=self.b.root/'event-snapshot.json';snapshot=c.read(path)
+        snapshot.update(parents={self.child:[self.owner]},activity={self.owner:{'last_started':11,'active':True,'last_growth_at':11}})
+        c.save(path,snapshot)
+        with patch('mesh_schedule_dispatch.native_transport',side_effect=AssertionError('unexpected transport')):
+            report=self.s.cycle(config,12)
+        self.assertEqual(report['schedules']['delivery']['status'],'suppressed')
+        listed=self.b.events()
+        self.assertEqual(len(listed),1)
+        self.assertEqual(listed[0]['event']['receipt_reason'],'responsible-resumed')
+        self.assertEqual(self.b.store.show('events')['latest_run']['attempts'],0)
+
+    def test_bridge_end_restarts_settling_in_the_actual_scan(self):
+        self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
+        at=datetime.fromtimestamp(100,timezone.utc).isoformat()
+        observe_turn(self.b.fact(timestamp=at),self.b.catalog,self.b.graph,event_entries(self.b.store),self.b.groups,{},100)
+        def scan(now):
+            return scan_events({**self.b.config,'event_settle_seconds':300},self.b.store,event_entries(self.b.store),self.b.groups,now,[],lambda ref:self.b.items[ref],catalog=self.b.catalog,
+                activity={self.owner:{'last_started':50,'last_completed':400,'active':False}},parents=self.parents,relations={self.child:{self.owner:'bridge'}})
+        self.assertEqual(scan(650),[])
+        self.assertEqual(len(scan(700)),1)
 
     def test_first_controller_cycle_reads_only_post_registration_follow_backlog(self):
         log,config=self.s.config()
@@ -234,6 +257,7 @@ class Follows(unittest.TestCase):
         self.b.observe();self.b.reserve(11)
         _, config = self.s.config();self.s.context(config, 11)
         path = self.b.root/'event-snapshot.json';snapshot=c.read(path)
+        snapshot['parents']={self.child:[self.owner]}
         snapshot['activity']={self.child:{'last_started':self.b.events()[0]['event']['time']+1}}
         c.save(path,snapshot)
         with patch('mesh_schedule_dispatch.native_transport',side_effect=AssertionError('unexpected transport')):
@@ -253,6 +277,20 @@ class Follows(unittest.TestCase):
         self.assertEqual(report['input_hold']['first_held_at'],20)
         self.s.context(config,921);self.s.cycle(config,921,deliver=False)
         self.assertEqual(c.read(config['state'])['input_hold']['state'],'clear')
+
+    def test_first_outage_baseline_preserves_a_later_director_question(self):
+        other='codex:99999999-9999-4999-8999-999999999999'
+        self.b.catalog['sessions'].append({'sessionId':other,'claims':[]})
+        log,config=self.s.config()
+        log.write_text(json.dumps(self.b.fact('history',ref=other,kind='QUESTION'))+'\n')
+        self.s.context(config,10)
+        path=self.b.root/'event-snapshot.json';snapshot=c.read(path);snapshot['error']='down';c.save(path,snapshot)
+        self.s.cycle(config,10,deliver=False)
+        with log.open('a') as output:output.write(json.dumps(self.b.fact('new',ref=other,kind='QUESTION'))+'\n')
+        self.s.context(config,11);self.s.cycle(config,11,deliver=False)
+        pending=c.read(config['state'])['projects']['example']['pending']
+        self.assertEqual(len(pending),1)
+        self.assertEqual(next(iter(pending.values()))['value']['event_id'],'new')
 
     def test_follower_collection_failure_becomes_durable_snapshot_error(self):
         _, config = self.s.config()

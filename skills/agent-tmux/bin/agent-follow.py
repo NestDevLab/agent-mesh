@@ -287,6 +287,7 @@ def derive(ref: str, selected: dict[str, str], events: list[dict[str, Any]], pen
             pending.pop("last_reply", None)
             pending.pop("schedule_run_key", None)
             pending["active"] = False
+            pending["last_completed"] = iso_epoch(event.get("timestamp"))
             pending.pop("turn_id", None)
     return out, pending
 
@@ -489,13 +490,13 @@ def reconcile(root: Path, selected: dict[str, Any], config: dict[str, Any], self
         entry.update(authority(ref, selected, graph, self_ref, sessions.get(ref)))
     from mesh_follows import follower_context, registrations
     from mesh_schedule_store import ScheduleStore
-    catalog, parents = follower_context(graph, {}, {})
+    catalog, parents, relations = follower_context(graph, {}, {}, details=True)
     follows = [r for r in registrations(ScheduleStore(config.get('schedule_state')), catalog, now) if r['active']]
     if follows:
         config['_native_metadata'] = watch.codex_metadata()
         bridge = watch.bridge_parents(exact=True)
         config['_bridge_parents'] = {ref.partition(':')[2] if ':' in ref else ref: next(iter(ps)) if not isinstance(ps, str) and len(ps) == 1 else ps if isinstance(ps, str) else 'unknown' for ref, ps in bridge.items()}
-        catalog, parents = follower_context(graph, config['_native_metadata'], bridge)
+        catalog, parents, relations = follower_context(graph, config['_native_metadata'], bridge, details=True)
     targets = {}
     for row in follows:
         roots = {row['target']} if row['target'] else {row['owner']}
@@ -525,6 +526,7 @@ def reconcile(root: Path, selected: dict[str, Any], config: dict[str, Any], self
                 entry.pop('follow_since', None)
     config['_follow_excluded'] = follow_excluded
     config['_event_parents'] = {ref: sorted(ps) for ref, ps in parents.items()}
+    config['_event_relations'] = relations
     atomic_json(root / "source-state.json", {"generation": int(generation), "source": source, "tombstones": tombstones, "excluded": sorted(excluded)})
     return events, graph, excluded
 
@@ -667,14 +669,14 @@ def tick(root: Path, config: dict[str, Any], self_ref: str | None) -> int:
                 lines.append({"event_id": f"stalled:{ref}:{next_cursor['offset']}", "ref": ref, "kind": "STALLED", "turn_id": next_cursor["pending"].get("turn_id"), "body": "active turn has not grown", "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(), "selection": selection})
             candidates.extend(lines)
             staged.append((cp, next_cursor))
-            activity[ref] = {k: next_cursor['pending'].get(k) for k in ('active', 'last_started')}
+            activity[ref] = {**{k: next_cursor['pending'].get(k) for k in ('active', 'last_started', 'last_completed')}, 'last_growth_at': next_cursor['last_growth_at'], 'stalled_seconds': stalled_seconds}
         fresh = append_outbox(root, candidates)
         save_selection(root, selected)
         atomic_json(root / "discover-cache.json", discovered)
         for path, value in staged:
             atomic_json(path, value)
         atomic_json(root / 'event-context.json', {'created_at': time.time(), 'parents': config.get('_event_parents', {}),
-                    'activity': activity if not degraded else {}, 'excluded': config.get('_follow_excluded', {}),
+                    'relations': config.get('_event_relations', {}), 'activity': activity if not degraded else {}, 'excluded': config.get('_follow_excluded', {}),
                     'unreadable_sources': [ref for ref, row in selected.items() if row.get('registered') and ref not in activity], 'error': 'follower source degraded' if degraded else None})
         atomic_text(root / "last-run", str(time.time()) + "\n")
         return len(fresh)

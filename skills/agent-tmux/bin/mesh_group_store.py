@@ -598,13 +598,15 @@ class GroupStore:
         self._require_manager(actor)
         required = {'event_id', 'type', 'source_session', 'item_ref', 'source_revision',
                     'cause_run_key', 'time', 'payload', 'untrusted', 'receipt'}
-        if set(event) - {'observed_at'} != required or event['type'] != 'session.turn-ended':
+        if set(event) - {'observed_at', 'turn_kind'} != required or event['type'] != 'session.turn-ended':
             raise ValueError('invalid typed event')
         for field in ('event_id', 'item_ref', 'source_revision'):
             _one_line(event[field], 512, field)
         _matched(event['source_session'], _SESSION_ID, 'source session')
         if event['cause_run_key'] is not None:
             _matched(event['cause_run_key'], re.compile('[a-f0-9]{64}'), 'cause run key')
+        if 'turn_kind' in event and event['turn_kind'] not in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}:
+            raise ValueError('invalid turn kind')
         if ('observed_at' in event and (type(event['observed_at']) not in (int, float) or not 0 <= event['observed_at'] < 1e15)):
             raise ValueError('invalid event observation time')
         if (event['untrusted'] is not True or type(event['receipt']) is not bool
@@ -636,7 +638,7 @@ class GroupStore:
 
     def event_receipt(self, actor, event_id, reason):
         self._require_manager(actor)
-        if reason != 'child-resumed':
+        if reason not in {'child-resumed', 'responsible-resumed', 'responsible-turn-completed'}:
             raise ValueError('invalid event receipt reason')
         with self._transaction(write=True) as db:
             self._event_tables(db)

@@ -145,12 +145,12 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     groups.append_event(actor, leads[0]['group_id'], {
         'event_id': event_id, 'type': SOURCE, 'source_session': fact.get('ref'), 'item_ref': ref,
         'source_revision': revision, 'cause_run_key': fact.get('schedule_run_key'), 'time': at,
-        'payload': str(fact.get('body', ''))[:512], 'untrusted': True, 'observed_at': now,
+        'payload': str(fact.get('body', ''))[:512], 'untrusted': True, 'observed_at': now, 'turn_kind': fact['kind'],
         'receipt': bool(fact.get('schedule_run_key') or fact.get('ref') in responsible)})
     return True
 
 
-def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None, blocked_items=None, catalog=None, activity=None):
+def scan_events(config, registry, entries, groups, now, errors, reader, *, deadline=None, blocked_items=None, catalog=None, activity=None, parents=None, relations=None):
     reserved, cache, deadline = [], {}, min(time.monotonic() + 4, deadline if deadline is not None else float('inf'))
     def bounded_reader(ref):
         if ref not in cache:
@@ -172,28 +172,32 @@ def scan_events(config, registry, entries, groups, now, errors, reader, *, deadl
             cursor = bookmark['cursor']
             events = groups.item_events(GroupActor(manage=True), entry['item_ref'], after=cursor)
             pending_count, last_event = groups.event_summary(GroupActor(manage=True), None, entry['item_ref'], cursor)
-            from mesh_follows import wake_delay, child_resumed
+            from mesh_follows import wake_delay, result_policy
             settle = config.get('event_settle_seconds', 300)
             if type(settle) is not int or not 0 <= settle <= 3600:
                 raise ValueError('invalid event_settle_seconds')
+            maximum = config.get('event_max_wait_seconds', 1800)
+            if type(maximum) is not int or not 1 <= maximum <= 86400:
+                raise ValueError('invalid event_max_wait_seconds')
+            owners = [c['session'] for c in active_responsibles(catalog or {'sessions': []}, entry['item_ref'], now)]
             changed = False
             for row in events:
                 event = row['event']
-                if child_resumed(event, activity or {}):
-                    groups.event_receipt(GroupActor(manage=True), event['event_id'], 'child-resumed')
+                receipt, _ = result_policy(event, activity or {}, owners, parents or {}, relations or {}, now, settle, maximum)
+                if receipt:
+                    groups.event_receipt(GroupActor(manage=True), event['event_id'], receipt)
                     event['receipt'] = True
                     changed = True
             if changed:
                 pending_count, last_event = groups.event_summary(GroupActor(manage=True), None, entry['item_ref'], cursor)
             events = [row for row in events if not row['event']['receipt']]
-            owners = [c['session'] for c in active_responsibles(catalog or {'sessions': []}, entry['item_ref'], now)]
             reason = None
             try:
                 if ancestry(entry['item_ref'], bounded_reader):
                     reason = 'paused'
             except (ValueError, KeyError, TypeError) as error:
                 reason = 'undeliverable: ' + str(error)
-            reason = (blocked_items or {}).get(entry['item_ref'], reason) or wake_delay(events, activity or {}, owners, now, settle)
+            reason = (blocked_items or {}).get(entry['item_ref'], reason) or wake_delay(events, activity or {}, owners, now, settle, parents=parents, relations=relations, maximum=maximum)
             key = registry.reserve_events(entry['id'], group, events, now, reason, pending_count=pending_count, last_event=last_event)
             if key:
                 reserved.append(key)

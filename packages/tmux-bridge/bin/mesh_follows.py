@@ -77,10 +77,11 @@ def follow_candidates(ref, rows, parents, at, *, inherited=False):
     return candidates
 
 
-def follower_context(graph, metadata, bridge):
+def follower_context(graph, metadata, bridge, *, details=False):
     from mesh_event_dispatch import identities
     catalog = graph_catalog(graph)
     parents = identities(catalog, graph)
+    relations = {ref: {p: 'recorded' for p in ps} for ref, ps in parents.items()}
     refs = {r['sessionId'] for r in catalog['sessions']} | {'codex:' + sid for sid in metadata}
     aliases = {}
     for ref in refs:
@@ -92,13 +93,16 @@ def follower_context(graph, metadata, bridge):
     for sid, row in metadata.items():
         for parent in row.get('native_parents', []):
             parents.setdefault('codex:' + sid, set()).add('codex:' + parent)
+            relations.setdefault('codex:' + sid, {})['codex:' + parent] = 'native'
     for child, callers in bridge.items():
         children = resolve(child)
         if len(children) != 1:
             continue
         for caller in ([callers] if isinstance(callers, str) else callers):
-            parents.setdefault(next(iter(children)), set()).update(resolve(caller))
-    return catalog, parents
+            child = next(iter(children))
+            parents.setdefault(child, set()).update(resolve(caller))
+            relations.setdefault(child, {}).update({p: 'bridge' for p in resolve(caller)})
+    return (catalog, parents, relations) if details else (catalog, parents)
 
 
 def fact_time(fact):
@@ -116,9 +120,46 @@ def child_resumed(event, activity):
     return type(ended) in (int, float) and math.isfinite(ended) and ended > 0 and type(at) in (int, float) and math.isfinite(at) and at > ended
 
 
-def wake_delay(events, activity, owners, now, settle):
-    if any(activity.get(owner, {}).get('active') is True for owner in owners):
+def working(row, now):
+    import math
+    growth, stalled = row.get('last_growth_at'), row.get('stalled_seconds', 1800)
+    return row.get('active') is True and all(type(v) in (int, float) and math.isfinite(v) for v in (growth, stalled)) and 0 <= now - growth < stalled
+
+
+def result_policy(event, activity, owners, parents, relations, now, settle, maximum):
+    """Return a visible receipt reason and the settling anchor; no state writes."""
+    anchor = event.get('observed_at', event['time'])
+    ps = set(parents.get(event['source_session'], ()))
+    if len(ps) != 1 or not ps.intersection(owners):
+        return None, anchor  # Named/uncertain relations never infer automatic collection.
+    if child_resumed(event, activity):
+        return 'child-resumed', anchor
+    if event['time'] <= 0:
+        return None, anchor
+    parent = next(iter(ps));row = activity.get(parent, {})
+    import math
+    started, ended = row.get('last_started'), row.get('last_completed')
+    if type(started) not in (int, float) or not math.isfinite(started) or not 0 < started <= now:
+        return None, anchor
+    if started > event['time']:
+        return 'responsible-resumed', anchor
+    if type(ended) in (int, float) and math.isfinite(ended) and event['time'] < ended <= now:
+        completed = max(anchor, ended)
+        # Only the Codex native adapter has verified in-turn completion delivery.
+        if (isinstance(relations.get(event['source_session']), dict) and relations[event['source_session']].get(parent) == 'native'
+                and event['source_session'].startswith('codex:') and parent.startswith('codex:')
+                and event.get('turn_kind') in {'REPLY', 'NOREPLY', 'ERROR'}
+                and (now >= completed + settle or now >= anchor + maximum)):
+            return 'responsible-turn-completed', completed
+        return None, completed
+    return None, anchor
+
+
+def wake_delay(events, activity, owners, now, settle, *, parents=None, relations=None, maximum=1800):
+    if any(working(activity.get(owner, {}), now) for owner in owners):
         return 'responsible turn in progress'
-    if any(now < e['event'].get('observed_at', e['event']['time']) + settle for e in events):
+    if events and now >= min(e['event'].get('observed_at', e['event']['time']) for e in events) + maximum:
+        return None
+    if any(now < result_policy(e['event'], activity, owners, parents or {}, relations or {}, now, settle, maximum)[1] + settle for e in events):
         return 'turn result settling'
     return None

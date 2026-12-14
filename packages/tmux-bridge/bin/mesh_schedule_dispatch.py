@@ -136,8 +136,8 @@ def deliver_one(config, registry, catalog, now, *, reader=None, groups=None, tra
     if event_guard is not None and run['origin'] == 'event':
         reason = event_guard(entry, run)
         if reason:
-            registry.pending_reason(key, reason, suppressed=reason == 'all child results resumed')
-            return {'run_key': key, 'status': 'pending' if reason != 'all child results resumed' else 'suppressed', 'reason': reason, 'native_calls': 0}
+            registry.pending_reason(key, reason, suppressed=reason == 'all results receipted')
+            return {'run_key': key, 'status': 'pending' if reason != 'all results receipted' else 'suppressed', 'reason': reason, 'native_calls': 0}
     deadline = time.monotonic() + 4
     if reader is None:
         def reader(ref):

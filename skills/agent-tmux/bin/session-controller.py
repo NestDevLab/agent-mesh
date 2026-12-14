@@ -22,7 +22,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mesh_schedule_store import ScheduleStore
 from mesh_group_store import GroupStore, GroupActor
-from mesh_follows import registrations, fact_time, wake_delay, child_resumed, follow_candidates
+from mesh_follows import registrations, fact_time, wake_delay, result_policy, follow_candidates
 from mesh_event_dispatch import attribution, event_entries, identities, observe_turn, reduced_graph, scan_events
 from mesh_schedule_dispatch import NATIVE_CYCLE_SECONDS, deliver_one, scan_schedules
 
@@ -376,7 +376,9 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         bootstraps = state.setdefault('bootstrap_event_sources', {})
         if cursor is None and (registered_fact is not None or not event_ready):
             cursor = 0
-            bootstraps[filename] = True
+            bootstraps[filename] = len(data)
+        if bootstraps.get(filename) is True:
+            bootstraps[filename] = len(data)  # Old state did not retain the first-sight boundary.
         bootstrap = not retry and filename in bootstraps
         if cursor is not None:
             if not retry:
@@ -410,7 +412,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                     item = json.loads(line)
                     if not isinstance(item, dict):
                         raise ValueError('event fact must be an object')
-                    if bootstrap and (registered_fact is None or not registered_fact(item)):
+                    if bootstrap and offset < bootstraps[filename] and (registered_fact is None or not registered_fact(item)):
                         continue
                     selected_bootstrap = True
                     scope = event_scope(item) if event_scope is not None else None
@@ -528,6 +530,7 @@ def collect(config, now=None):
             if not isinstance(parent_map, dict) or any(not isinstance(ref, str) or not isinstance(ps, list) or not all(isinstance(p, str) for p in ps) for ref, ps in parent_map.items()):
                 raise ValueError('invalid follower parent context')
             snapshot['parents'] = parent_map
+            snapshot['relations'] = context.get('relations', {})
             activity = context.get('activity', {})
             snapshot['activity'] = {ref: row for ref, row in activity.items() if isinstance(row, dict)} if isinstance(activity, dict) else {}
     except Exception as error:
@@ -618,7 +621,7 @@ def step(config, deliver=True, now=None):
         report['errors'].append({'component': 'schedules', 'error': str(error)})
     entries, event_sink, event_scope, groups = [], None, None, None
     event_ready = registry is not None
-    activity, follows = {}, []
+    activity, follows, parents, relations = {}, [], {}, {}
     try:
         entries = event_entries(registry) if registry is not None else []
         follows = registrations(registry, catalog, now) if registry is not None else []
@@ -639,6 +642,7 @@ def step(config, deliver=True, now=None):
             for ref, ps in snapshot.get('parents', {}).items():
                 parents.setdefault(ref, set()).update(ps)
             activity = snapshot.get('activity', {})
+            relations = snapshot.get('relations', {})
             follows = registrations(registry, catalog, now)
             def event_scope(fact):
                 if fact.get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}:
@@ -660,19 +664,23 @@ def step(config, deliver=True, now=None):
     def event_guard(entry, run):
         if groups is None:
             return None  # unavailable activity remains unknown, never an inferred busy state
+        from mesh_schedule_dispatch import active_responsibles
+        owners = [c['session'] for c in active_responsibles(catalog, entry['item_ref'], now)]
+        settle, maximum = config.get('event_settle_seconds', 300), config.get('event_max_wait_seconds', 1800)
+        if type(settle) is not int or not 0 <= settle <= 3600 or type(maximum) is not int or not 1 <= maximum <= 86400:
+            raise ValueError('invalid event wait limits')
         events = []
         for event in groups.event_batch(GroupActor(manage=True), run.get('event_ids', [])):
             identity = event['event_id']
-            if event and child_resumed(event, activity):
-                groups.event_receipt(GroupActor(manage=True), identity, 'child-resumed')
+            receipt, _ = result_policy(event, activity, owners, parents, relations, now, settle, maximum)
+            if receipt:
+                groups.event_receipt(GroupActor(manage=True), identity, receipt)
                 event['receipt'] = True
             if event and not event['receipt']:
                 events.append({'event': event})
         if run.get('event_ids') and not events:
-            return 'all child results resumed'
-        from mesh_schedule_dispatch import active_responsibles
-        owners = [c['session'] for c in active_responsibles(catalog, entry['item_ref'], now)]
-        return wake_delay([], activity, owners, now, 0)
+            return 'all results receipted'
+        return wake_delay(events, activity, owners, now, settle, parents=parents, relations=relations, maximum=maximum)
     if deliver and registry is not None:
         try:
             report['schedules']['delivery'] = deliver_one(config, registry, catalog, now, pause_states=pause_states, cycle_budget=cycle_budget, blocked_event_items=blocked_items, event_guard=event_guard)
@@ -753,7 +761,7 @@ def step(config, deliver=True, now=None):
             return read_item(config['mesh_bin'], ref, min(2, max(0.1, cycle_budget['deadline'] - time.monotonic() - 1)))
         blocked_items = {ref: 'event retry overflow: ' + info['reason'] for ps in state['projects'].values()
                          for ref, info in ps.get('blocked_event_items', {}).items()}
-        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items, catalog=catalog, activity=activity),
+        report['events'] = {**report.get('events', {}), 'blocked_items': blocked_items, 'reserved': scan_events(config, registry, entries, groups, now, report['errors'], event_reader, deadline=cycle_budget['deadline'] - 1, blocked_items=blocked_items, catalog=catalog, activity=activity, parents=parents, relations=relations),
                             'diagnostics': state.get('event_diagnostics', {})}
     held = {}
     for ps in state['projects'].values():

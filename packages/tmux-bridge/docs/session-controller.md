@@ -505,26 +505,38 @@ ends even when ordinary observation is question-only. Domain filters remain in f
 Completed child transcripts can supply their final post-registration fact; this does
 not keep a closed owner active or replay facts before registration. Activity can be
 reconstructed from older records without emitting those records. The controller's
-first-cycle backlog admits only currently registered post-registration facts.
+first-cycle history admits only currently registered post-registration facts. Its
+first-sight EOF boundary is durable even during preparation failure; later rows,
+including Director questions, remain live input after recovery.
 
 Collection passes `schedule_state` to the existing follower and reads its reduced
 `event-context.json` (parents, activity, exclusions and unreadable-source reasons).
 Set `follower_event_context` only to explicitly select another existing follower's
-context. Active registrations require context no older than120seconds; collection
+context. Active registrations require context no older than 120 seconds; collection
 failure holds facts instead of guessing ancestry. Claims remain from the fenced catalog.
 
-`event_settle_seconds` defaults to300 (integer0..3600). Event batches settle together;
-while a responsible has a known active turn they wait and coalesce. A newer child start
-converts its old event into a visible `child-resumed` receipt. Pending runs recheck this
-before delivery. Unknown activity permits a wake; no result collection is inferred from
-a title, prose or a completion-only notice. Timed entries remain independent. Old runs
-without saved event IDs are conservative unknowns rather than silently discarded.
+`event_settle_seconds` defaults to 300 (integer 0..3600). A recorded child's later
+start leaves a `child-resumed` receipt. A parent start after the result instead leaves
+`responsible-resumed`. If the parent was running at the result, settling restarts at
+its completion. Verified Codex-native turn ends then leave `responsible-turn-completed`;
+bridge children wake. Native Claude delivery is unverified and conservatively wakes.
+Questions and old events without a known turn kind do not infer native completion.
+Named non-child targets always wake after settling; they infer no parent receipts.
+Pending runs recheck these decisions before delivery. Receipts stay listed and unread;
+no group acknowledgement or event deletion occurs.
+
+An active owner without transcript growth for the existing follower stalled limit is
+unknown, so it cannot block forever. `event_max_wait_seconds` defaults to 1800 (integer
+1..86400), bounding settling from the oldest unread observation even if newer results
+keep arriving; an owner with a genuinely active, growing transcript still waits and
+coalesces. Unknown activity permits a wake. Timed entries remain independent. Old runs
+without saved event IDs remain conservative unknowns rather than silently discarded.
 
 The controller durably emits `input_hold` and repeats it in `last_cycle`: `state` is
 `clear`, `holding` or `alert`; `first_held_at` is an epoch or null; `first_blocked_at` also covers preparation
 unavailability before facts arrive; `held_facts`, `sources`
 and `threshold_seconds` explain the incident. Counts describe unread typed turn rows,
-not repeated attempts. `event_hold_alarm_seconds` defaults to900 (integer1..86400).
+not repeated attempts. `event_hold_alarm_seconds` defaults to 900 (integer 1..86400).
 A failed registry or preparation snapshot starts one incident; it becomes alert after
 the threshold, including unavailable preparation with zero observed facts, and clears
 after preparation recovers and held input is processed. No notification is sent
@@ -540,8 +552,8 @@ include first-held time/count in its message, and use its existing reminder/reco
 state. That reader lives outside this repository; its integration remains required
 before activation. No alarm-reader repository or live configuration is changed here.
 
-The anonymized frozen-day fixture and policy replay live under `test/`. They retain
-normalizer-derived intermediate questions, exact ancestry and a per-case accounting.
-Registrations/claims and confirmations are counterfactual. Historical graph state and
-per-result collection receipts were not retained, so usefulness versus already-collected
-noise remains unclassified; do not treat the replay as production or activation proof.
+Only small synthetic policy cases are committed under `test/`. Real-day sources,
+relations, timings, results and replay models remain private. Replay is a prediction,
+not measured usefulness. In a separately authorized observe-only period and pilot,
+each wake must record whether the responsible acted or had nothing to do. No
+activation, installation or alarm-reader integration is part of this source change.
