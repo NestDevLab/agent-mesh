@@ -268,6 +268,15 @@ if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
         exit 66
     fi
 fi
+# The reply is later read from this thread, after this point of its rollout.
+REPLY_CURSOR=""
+if [[ "$AGENT_NAME" == codex && "$SUBMIT_ONLY" != true ]]; then
+    PANE_PID="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
+    if [[ "$PANE_PID" =~ ^[1-9][0-9]*$ ]]; then
+        REPLY_CURSOR="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply-cursor \
+            --pane-pid "$PANE_PID")" || REPLY_CURSOR=""
+    fi
+fi
 TMPFILE=$(mktemp)
 BUFFER_NAME="_agent_send_$$"
 trap 'rm -f "$TMPFILE"; mtmux delete-buffer -b "$BUFFER_NAME" 2>/dev/null || true; _comms_abort' EXIT
@@ -409,8 +418,28 @@ collector_stage="scrollback"
 trap 'collector_rc=$?; trap - ERR; echo "COLLECTOR-ERROR: stage=$collector_stage exit=$collector_rc" >&2; exit 67' ERR
 PROMPT_HEAD="$PROMPT_MATCH_HEAD"
 FULL_OUTPUT="$(mtmux capture-pane -t "$TARGET" -p -S - 2>/dev/null || true)"
+_warn_reply_from_pane() {
+    echo "REPLY-FROM-PANE: no recorded reply was proven for '$TARGET'; the pane text may be incomplete" >&2
+}
+# Codex keeps no scrollback and pins the prompt above a scrolled reply, so a
+# long reply looks complete in the pane. The thread's rollout has all of it.
+RECORDED=""
+if [[ -n "$REPLY_CURSOR" ]]; then
+    RECORDED="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply \
+        --pane-pid "$PANE_PID" --cursor "$REPLY_CURSOR" <<<"$PROMPT")" || RECORDED=""
+    if [[ -n "$RECORDED" && -z "$RESULT_TOKEN" ]]; then
+        printf '%s\n' "$RECORDED"
+        exit 0
+    fi
+fi
 if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
+    if [[ -n "$RECORDED" ]] \
+        && RECOVERED="$(mesh_result_codex_anchorless "$RESULT_BEGIN" "$RESULT_END" <<<"• $RECORDED")"; then
+        printf '%s\n' "$RECOVERED"
+        exit 0
+    fi
     if RECOVERED="$(mesh_result_codex_anchorless "$RESULT_BEGIN" "$RESULT_END" <<<"$FULL_OUTPUT")"; then
+        _warn_reply_from_pane
         printf '%s\n' "$RECOVERED"
         exit 0
     fi
@@ -467,7 +496,9 @@ if REPLY_SEGMENT="$(mesh_result_reply "$PROMPT" "$AGENT_PROMPT_CHAR" <<<"$FULL_O
     SEGMENT="$REPLY_SEGMENT"
 fi
 if [[ -z "${SEGMENT//[[:space:]]/}" ]]; then
-    echo "REPLY-NOT-EXTRACTED: the turn finished, but its prompt is no longer visible in '$TARGET' or no text followed it. Do not resend; use agent-read.sh --agent $AGENT_NAME $TARGET --full" >&2
+    echo "REPLY-NOT-EXTRACTED: the turn finished, but its prompt is no longer visible in '$TARGET' or no text followed it. Do not resend; agent-read.sh --full shows only the visible screen" >&2
+elif [[ "$AGENT_NAME" == codex ]]; then
+    _warn_reply_from_pane
 fi
 echo "$SEGMENT" \
     | sed 's/^[[:space:]]*//' \
