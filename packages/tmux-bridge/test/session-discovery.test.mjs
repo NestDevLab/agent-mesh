@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { addKernelHolder } from "./fixtures/codex-writer-inventory.mjs";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -78,6 +79,8 @@ test("Codex writer status identifies the process that owns the thread lock", asy
   await mkdir(join(procRoot, "4242", "fd"), { recursive: true });
   await writeFile(join(procRoot, "4242", "cmdline"), "/usr/local/bin/codex\0app-server\0");
   await symlink(lock, join(procRoot, "4242", "fd", "7"));
+  await symlink("/opt/mesh-bin/codex", join(procRoot, "4242", "exe"));
+  await addKernelHolder(procRoot, lock, 4242, { argv: ["codex", "app-server"] });
 
   const status = await run(home, ["--agent", "codex", "writer-status", id, "--json"], {
     AGENT_WRITER_PROC_ROOT: procRoot
@@ -302,4 +305,22 @@ c.commit()`,db,id,dbOnly]);
   assert.ok(rows.every(row=>row.archived===true && row.archive_source==='native'));
   const get=await run(home,["--agent","codex","inspect",dbOnly,"--json"],env);
   assert.equal(get.code,0,get.stderr); assert.equal(JSON.parse(get.stdout).sessions[0].archived,true);
+});
+
+test("require-free accepts an unheld present Codex lock without changing default JSON", async () => {
+  const home = await mkdtemp(join(tmpdir(), "mesh-codex-unknown-"));
+  const id = "55555555-5555-4555-8555-555555555555";
+  const procRoot = join(home, "proc");
+  const lock = join(home, ".codex", "thread-writer-locks", `${id}.lock`);
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, "");
+  await mkdir(procRoot);
+  await writeFile(join(procRoot, "locks"), "");
+  const args = ["--agent", "codex", "--session", id, "--json"];
+  const env = { AGENT_WRITER_PROC_ROOT: procRoot };
+  const normal = await runWriter(home, args, env);
+  assert.equal(normal.code, 0);
+  assert.deepEqual(JSON.parse(normal.stdout), { agent: "codex", sessionId: id, writers: [] });
+  const strict = await runWriter(home, [...args, "--require-free"], env);
+  assert.equal(strict.code, 0, strict.stderr);
 });

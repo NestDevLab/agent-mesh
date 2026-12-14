@@ -9,7 +9,7 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const [CONTINUATION, TEXT, CLOSE, PING, PONG] = [0, 1, 8, 9, 10];
 
 function codexSocket() {
-  if (process.env.CODEX_NO_REMOTE === "1") throw new Error("CODEX_NO_REMOTE disables app-server calls");
+  if (process.env.CODEX_NO_REMOTE === "1" && !process.env.CODEX_REMOTE_SOCK) throw new Error("CODEX_NO_REMOTE disables app-server calls");
   if (process.env.CODEX_REMOTE_SOCK !== undefined) {
     if (!process.env.CODEX_REMOTE_SOCK) throw new Error("CODEX_REMOTE_SOCK is empty; no app-server selected");
     return process.env.CODEX_REMOTE_SOCK;

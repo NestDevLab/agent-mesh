@@ -29,6 +29,7 @@ async function fixture(t, { queueDelay = 0, inventoryDelay = 0, descendants = fa
   const root = await mkdtemp(join(tmpdir(), 'mesh-native-budget-'));
   const sessions = join(root, 'sessions'), proc = join(root, 'proc'), inbox = join(root, 'inbox');
   for (const dir of [sessions, proc, inbox]) await mkdir(dir);
+  await writeFile(join(proc, 'locks'), '');
   await writeFile(join(sessions, `rollout-${session}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: session } }) + '\n');
   const inboxFile = join(inbox, session + '.jsonl');
   await writeFile(inboxFile, '');

@@ -31,6 +31,9 @@ test('goal decision reactivates only what the sender asked for', () => {
 async function fixture(t, { goal, turn = 'completed', goalError = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'mesh-goal-send-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const procRoot = join(root, 'proc');
+  await mkdir(procRoot);
+  await writeFile(join(procRoot, 'locks'), '');
   const sessions = join(root, 'sessions');
   await mkdir(sessions);
   await writeFile(join(sessions, `rollout-${session}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: session } }) + '\n');
@@ -57,7 +60,7 @@ async function fixture(t, { goal, turn = 'completed', goalError = false } = {}) 
   await new Promise(resolve => server.listen(sock, resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
   const env = { ...process.env, HOME: root, CODEX_HOME: join(root, '.codex'), CODEX_SESSION_ROOT: sessions,
-    CODEX_BIN: codex, CODEX_REMOTE_SOCK: sock, CODEX_NO_REMOTE: '', MESH_COMMS_STATE: join(root, 'comms'),
+    AGENT_WRITER_PROC_ROOT: procRoot, CODEX_BIN: codex, CODEX_REMOTE_SOCK: sock, CODEX_NO_REMOTE: '', MESH_COMMS_STATE: join(root, 'comms'),
     AGENT_FALLBACK_STATE: join(root, 'fallback'), AGENT_STEER_TIMEOUT_MS: '3000', AGENT_GOAL_TIMEOUT_MS: '3000',
     CODEX_GOALS_DB: join(root, 'goals.sqlite') };
   delete env.MESH_COMMS_REPLAY_FD;

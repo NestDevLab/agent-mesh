@@ -68,7 +68,7 @@ def rollout_files(root: Path, session: str, recursive: bool) -> list[Path]:
 
 def writers(session: str) -> list[dict]:
     result = subprocess.run(
-        ["node", str(SCRIPT_DIR / "session-writer-status.mjs"), "--agent", "codex", "--session", session, "--json"],
+        ["node", str(SCRIPT_DIR / "session-writer-status.mjs"), "--agent", "codex", "--session", session, "--json", "--require-complete"],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode != 0:

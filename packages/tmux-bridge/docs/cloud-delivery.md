@@ -88,7 +88,10 @@ Use a distinct stable correlation for each response and bind it to the verified
 recipient UUID. This option composes the existing `agent-steer` adapter and native
 Codex queue. It steers an active turn; only exit 3 from that adapter, proving no
 active turn and no send, permits queue fallback. `--resume` explicitly requests
-activation after queueing an idle session. Other steer errors, missing or malformed
+activation after queueing an idle session. Exits 80 (live standalone CLI owner)
+and 81 (unknown ownership) send nothing and propagate without queue or resume;
+wait for the existing pane to become idle or use the interruption procedure in
+the agent-tmux guide. Other steer errors, missing or malformed
 acknowledgement, and timeout retain uncertainty and never fall back to queue.
 
 Both choices share one admission lease, payload deduplication and durable replay.

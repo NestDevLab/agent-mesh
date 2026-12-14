@@ -354,6 +354,20 @@ class LifecycleEngine(unittest.TestCase):
         self.assertEqual(result[0]['phase'], 'failure')
         self.assertEqual(result[0]['reason'], 'writer status unknown')
 
+    def test_incomplete_inventory_never_reaches_queue(self):
+        runner = self.runner
+        def incomplete(argv, *args, **kwargs):
+            if argv[0] == 'writers':
+                self.assertIn('--require-complete', argv)
+                return 5, {'agent': 'codex', 'sessionId': self.row()['nativeId'],
+                           'writers': [], 'discovery': {'complete': False}}
+            return runner(argv, *args, **kwargs)
+        inventory = self.inventory()
+        with patch.object(engine, 'run', side_effect=incomplete), patch.object(engine, 'query', side_effect=self.query), patch.object(engine, 'collect', return_value=inventory):
+            result = engine.apply_plan(engine.build_plan(inventory, self.config), inventory, self.config, self.run_dir)
+        self.assertEqual(result[0]['reason'], 'writer status unknown')
+        self.assertFalse(any(isinstance(c[0], list) and c[0][0] == 'native' for c in self.calls))
+
     def test_exact_legacy_writer_refusal_recovers_only_before_mutation(self):
         record = {'kind': 'resume', 'session': self.row()['sessionId'], 'fingerprint': 'fixture', 'phase': 'failure',
                   'at': '2026-01-01T12:00:00Z', 'reason': 'concurrent CLI or unknown writer blocks queueing'}
