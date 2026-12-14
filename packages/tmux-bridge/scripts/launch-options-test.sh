@@ -134,8 +134,8 @@ PY_REMOTE
 
     CODEX_NO_REMOTE=1
     source "$AGENTS_DIR/codex.conf"
-    [[ -z "${AGENT_LAUNCH_WARNING:-}" ]] \
-        || { echo "FAIL: explicit Codex standalone mode should not warn" >&2; exit 1; }
+    [[ "${AGENT_LAUNCH_WARNING:-}" == *"CODEX_NO_REMOTE"* ]] \
+        || { echo "FAIL: explicit Codex standalone mode needs a warning" >&2; exit 1; }
 )
 
 cat > "$FAKE_CLI" <<'CLI'
