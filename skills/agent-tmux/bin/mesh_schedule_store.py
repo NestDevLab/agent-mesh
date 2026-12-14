@@ -238,7 +238,7 @@ class ScheduleStore:
                     due = db.execute('SELECT next_run FROM cursors WHERE entry_id=?', (identity,)).fetchone()[0]
                     self._scan_entry(db, row, value, due, now)
                 if action == 'pause':
-                    db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending'", (identity,))
+                    db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending' AND origin!='event'", (identity,))
                 value['paused'] = action == 'pause'
                 db.execute('UPDATE entries SET definition=? WHERE id=?', (json.dumps(value, sort_keys=True), identity))
             else:
@@ -390,7 +390,7 @@ class ScheduleStore:
             if db is None:
                 return []
             rows = db.execute("""SELECT e.id,e.definition FROM entries e JOIN cursors c ON c.entry_id=e.id
-                WHERE e.retired=0 AND (c.next_run<=? OR EXISTS
+                WHERE e.retired=0 AND (json_extract(e.definition,'$.trigger.kind')='event' OR c.next_run<=? OR EXISTS
                 (SELECT 1 FROM runs r WHERE r.entry_id=e.id AND r.state='pending')) ORDER BY e.id""", (now,)).fetchall()
             has_cursor = db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_cursor'").fetchone()
             cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone() if has_cursor else None
@@ -414,7 +414,7 @@ class ScheduleStore:
             except (ValueError, KeyError, TypeError):
                 continue
             if state is True:
-                db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending'", (row['id'],))
+                db.execute("UPDATE runs SET state='suppressed',outcome='suppressed: paused',next_attempt=NULL WHERE entry_id=? AND state='pending' AND origin!='event'", (row['id'],))
             elif isinstance(state, str):
                 db.execute("UPDATE runs SET outcome=? WHERE entry_id=? AND state='pending'", (state, row['id']))
 
@@ -561,6 +561,10 @@ class ScheduleStore:
                   'attention': latest['attention'] if latest else None}
         due = db.execute("SELECT * FROM runs WHERE entry_id=? AND origin='timed' AND state NOT IN ('suppressed','superseded') ORDER BY occurrence DESC LIMIT 1", (row['id'],)).fetchone()
         result['late'] = bool(due and due['last_verified_success'] is None and now > due['occurrence'] + value.get('grace_seconds', 3600))
+        if value['trigger']['kind'] == 'event':
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='event_batches'").fetchone()
+            event = db.execute('SELECT * FROM event_batches WHERE entry_id=?', (row['id'],)).fetchone() if exists else None
+            result['events'] = dict(event) if event else {'pending': 0, 'last_event': None, 'reason': None}
         if limit is not None:
             recent = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT ?',
                                 (row['id'], limit)).fetchall()
@@ -584,3 +588,44 @@ class ScheduleStore:
             if row is None:
                 raise ValueError('schedule not found')
             return self._project_entry(db, row, limit)
+
+    def reserve_events(self, identity, group_id, events, now, reason=None, *, pending_count=None, last_event=None):
+        """Only bookmarks live here; typed payload history belongs to the group."""
+        with self.transaction(True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS event_batches (
+                entry_id TEXT PRIMARY KEY REFERENCES entries(id), group_id TEXT NOT NULL,
+                cursor INTEGER NOT NULL, wakes INTEGER NOT NULL, pending INTEGER NOT NULL,
+                last_event TEXT, reason TEXT)""")
+            row, value = self._entry(db, identity)
+            old = db.execute('SELECT * FROM event_batches WHERE entry_id=?', (identity,)).fetchone()
+            cursor, wakes = (old['cursor'], old['wakes']) if old and old['group_id'] == group_id else (0, 0)
+            events = [event for event in events if event['event']['item_ref'] == value['item_ref']]
+            pending = [event for event in events if event['seq'] > cursor and not event['event']['receipt']
+                       and event['event']['item_ref'] == value['item_ref']]
+            opened = db.execute("SELECT 1 FROM runs WHERE entry_id=? AND origin='event' AND state IN ('pending','dispatching','unknown','delivered')", (identity,)).fetchone()
+            if row['retired'] or not value['enabled'] or value['kind'] != 'managed':
+                reason = 'inactive entry'
+            elif value['paused']:
+                reason = 'paused'
+            elif opened and not reason:
+                reason = 'waiting for open run confirmation or reconciliation'
+            elif wakes >= 5 and not reason:
+                reason = 'event wake limit: explicit reset required'
+            key = None
+            remaining = len(pending) if pending_count is None else pending_count
+            if pending and not reason:
+                end = pending[-1]['seq']
+                key = self._create_run(db, value, now, ['event', group_id, cursor, end], now)
+                db.execute("UPDATE runs SET origin='event' WHERE run_key=?", (key,))
+                cursor, wakes, remaining = end, wakes + 1, remaining - len(pending)
+            last = last_event or (json.dumps(events[-1]['event'], sort_keys=True) if events else (old['last_event'] if old else None))
+            db.execute('INSERT INTO event_batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor,wakes=excluded.wakes,pending=excluded.pending,last_event=excluded.last_event,reason=excluded.reason',
+                       (identity, group_id, cursor, wakes, remaining, last, reason))
+            return key
+
+    def reset_event_limit(self, identity):
+        with self.transaction(True) as db:
+            self._entry(db, identity)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_batches'").fetchone():
+                db.execute('UPDATE event_batches SET wakes=0,reason=NULL WHERE entry_id=?', (identity,))
+        return self.show(identity)

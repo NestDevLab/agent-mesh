@@ -208,6 +208,12 @@ def parser():
     history.add_argument("--after", type=int, default=0)
     history.add_argument("--limit", type=int, default=50)
 
+    for name in ('unread-events', 'ack-events'):
+        event = sub.add_parser(name, parents=[common])
+        event.add_argument('group_id')
+        if name == 'ack-events':
+            event.add_argument('seq', type=int)
+
     graph = sub.add_parser("import-graph", parents=[common], help="Preview an explicit legacy graph snapshot import")
     graph.add_argument("--snapshot", required=True, type=Path)
     graph.add_argument("--source", required=True, help="Stable name for the source graph")
@@ -252,6 +258,10 @@ def dispatch(args):
         if actor.session_id is None:
             raise ValueError("append requires --as-session")
         return store.append_message(actor, args.group_id, sys.stdin.read(32_001), message_id=args.message_id)
+    if args.command == 'unread-events':
+        return {'events': store.events(actor, args.group_id, unread=True)}
+    if args.command == 'ack-events':
+        return store.acknowledge(actor, args.group_id, args.seq)
     if args.command == "history":
         return store.history(actor, args.group_id, after=args.after, limit=args.limit)
     if args.command == "import-graph":

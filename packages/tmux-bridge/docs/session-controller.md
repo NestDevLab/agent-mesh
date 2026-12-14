@@ -389,3 +389,50 @@ observations. Entry errors include the schedule ID; an entry savepoint preserves
 other entries and their reservations. A registry-wide error is reported with
 component `schedules`. Read-only callers receive explicit errors for invalid state;
 no error is silently treated as a successful cycle.
+
+### Item turn events
+
+An enabled managed entry with `trigger: {"kind":"event","source":"session.turn-ended"}`
+consumes follower REPLY, NOREPLY, QUESTION and ERROR facts before Director exclusions.
+The existing controller observes and reserves; its next cycle uses `deliver_one` with
+one responsible and the existing pre-enqueue fallback and unknown-outcome fence.
+No entry means no event path or group writes. Other trigger sources remain inert.
+
+Attribution uses an active exact item claim, otherwise an open exact item link under a
+configured ledger scheme, otherwise the recorded parent's direct evidence (one level).
+Multiple candidates select exactly one configured event item or remain ambiguous.
+Titles, directories and group membership convey no attribution. Ambiguous/unattributed
+facts remain bounded untrusted payloads in the existing controller state and are counted
+in `last_cycle.events.diagnostics`; they never wake anyone. This does not add follower
+coverage. Native Desktop children without Mesh parent evidence remain unattributed;
+the existing native spawn-edge source used by `mesh-groups.py` could supply that evidence
+in a separate change, rather than a new collector here.
+
+Typed events have their own additive group tables, never parsed from chat messages.
+Their source revision is the SHA256 of the canonical follower fact; missing source time
+is represented as zero (unknown), not a newly invented timestamp on replay. The controller
+management actor attests local authority: private owned state protects against other OS
+users, but the same OS user can impersonate an actor or edit state. This is not signed
+process authorship and event payloads grant no authority.
+
+Per-entry batch bookmarks and reservations share the schedule transaction. Group payloads
+remain canonical. Replay after append is idempotent; reservation precedes native delivery;
+a dispatching/unknown run fences subsequent batches until reconciliation. Delivered runs
+remain open until explicit completion confirmation. Events arriving during an open run
+wait. Pause retains events and pending event runs; resume coalesces the waiting events.
+Broken ancestry retains them with a reason. Five successive event batches exhaust a
+persistent per-entry wake limit, including chains that lose their run key; further events
+stay unread/pending. After investigating, a trusted local administrator can explicitly run
+`agent-mesh schedule reset-event-limit <entry>`; confirmations and acknowledgments do not
+reset it. Run-key turns and the responsible's own turns are non-waking receipts.
+
+Read with `agent-mesh group unread-events <group> --as-session <recipient>`; after processing,
+use `agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
+recipient-bound, restart-safe, and separate from schedule confirmation. Delivery is not
+read; read is not completion. The local CLI attestation has the same same-user limitation.
+Schedule list/show includes event source, pending count, last event, last run and block reason
+(the event view reflects the last controller scan).
+
+Rollback keeps group user_version 1 and schedule user_version 3, using only additive tables.
+The previous schedule reader can still open/list. A runtime without schedule support leaves
+the schedule file unused; rollback does not erase pending events or acknowledgments.

@@ -16,7 +16,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest='command', required=True)
     commands.add_parser('list', parents=[common])
-    for name in ('show', 'pause', 'resume', 'remove', 'run'):
+    for name in ('show', 'pause', 'resume', 'remove', 'run', 'reset-event-limit'):
         sub = commands.add_parser(name, parents=[common])
         sub.add_argument('id')
         if name == 'show':
@@ -46,6 +46,8 @@ def main():
         result = store.add(json.loads(raw))
     elif args.command == 'confirm':
         result = store.confirm(args.run_key, args.session, args.evidence)
+    elif args.command == 'reset-event-limit':
+        result = store.reset_event_limit(args.id)
     elif args.command == 'run':
         result = {'run_key': store.run(args.id, args.request_id)}
     else:

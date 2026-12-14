@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -578,3 +579,94 @@ class GroupStore:
             messages = rows[:limit]
             return {"messages": messages, "next_after": messages[-1]["seq"] if messages else after,
                     "has_more": len(rows) > limit}
+
+    @staticmethod
+    def _event_tables(db):
+        # Additive only: installed v1 readers still read and append messages.
+        db.execute("""CREATE TABLE IF NOT EXISTS typed_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL REFERENCES groups(group_id),
+            event_id TEXT NOT NULL UNIQUE, envelope TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS event_reads (
+            group_id TEXT NOT NULL, session TEXT NOT NULL, seq INTEGER NOT NULL,
+            PRIMARY KEY(group_id,session))""")
+
+    def append_event(self, actor, group_id, event):
+        """Trusted controller API; plain message text can never create this type.
+
+        Local same-user actors attest authority; this is not process authentication.
+        """
+        self._require_manager(actor)
+        required = {'event_id', 'type', 'source_session', 'item_ref', 'source_revision',
+                    'cause_run_key', 'time', 'payload', 'untrusted', 'receipt'}
+        if set(event) != required or event['type'] != 'session.turn-ended':
+            raise ValueError('invalid typed event')
+        for field in ('event_id', 'item_ref', 'source_revision'):
+            _one_line(event[field], 512, field)
+        _matched(event['source_session'], _SESSION_ID, 'source session')
+        if event['cause_run_key'] is not None:
+            _matched(event['cause_run_key'], re.compile('[a-f0-9]{64}'), 'cause run key')
+        if (event['untrusted'] is not True or type(event['receipt']) is not bool
+                or type(event['time']) not in (int, float) or not 0 <= event['time'] < 1e15
+                or not isinstance(event['payload'], str) or len(event['payload']) > 512):
+            raise ValueError('invalid event data')
+        encoded = json.dumps(event, sort_keys=True)
+        with self._transaction(write=True) as db:
+            self._require_group(db, group_id, actor)
+            lead = self._ledger_lead(db, event['item_ref'])
+            if lead is None or lead[0] != group_id:
+                raise ValueError('event requires the exact item lead group')
+            self._event_tables(db)
+            old = db.execute('SELECT * FROM typed_events WHERE event_id=?', (event['event_id'],)).fetchone()
+            if old:
+                if old['group_id'] != group_id or old['envelope'] != encoded:
+                    raise GroupConflictError('typed event id conflict')
+                return dict(old)
+            db.execute('INSERT INTO typed_events(group_id,event_id,envelope) VALUES (?,?,?)',
+                       (group_id, event['event_id'], encoded))
+            return dict(db.execute('SELECT * FROM typed_events WHERE event_id=?', (event['event_id'],)).fetchone())
+
+    def events(self, actor, group_id, *, after=0, unread=False, limit=100, item_ref=None, waking_only=False):
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('invalid event cursor or limit')
+        with self._transaction() as db:
+            self._require_group(db, group_id, actor, conversation=not actor.manage)
+            if unread and not actor.session_id:
+                raise GroupAccessError('unread requires the authenticated session')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return []
+            if unread:
+                row = db.execute('SELECT seq FROM event_reads WHERE group_id=? AND session=?',
+                                 (group_id, actor.session_id)).fetchone()
+                after = max(after, row[0] if row else 0)
+            condition = (" AND json_extract(envelope,'$.item_ref')=?" if item_ref else '')
+            condition += " AND json_extract(envelope,'$.receipt')=0" if waking_only else ''
+            args = (group_id, after, *([item_ref] if item_ref else []), limit)
+            return [{**dict(row), 'event': json.loads(row['envelope'])} for row in db.execute(
+                'SELECT * FROM typed_events WHERE group_id=? AND seq>?' + condition + ' ORDER BY seq LIMIT ?', args)]
+
+    def acknowledge(self, actor, group_id, seq):
+        if not actor.session_id or actor.manage or type(seq) is not int or seq < 0:
+            raise GroupAccessError('acknowledgment requires the recipient session and sequence')
+        with self._transaction(write=True) as db:
+            self._require_group(db, group_id, actor, conversation=True)
+            self._event_tables(db)
+            old = db.execute('SELECT seq FROM event_reads WHERE group_id=? AND session=?',
+                             (group_id, actor.session_id)).fetchone()
+            if seq < (old[0] if old else 0) or (seq and not db.execute(
+                    'SELECT 1 FROM typed_events WHERE group_id=? AND seq=?', (group_id, seq)).fetchone()):
+                raise ValueError('acknowledgment cannot move backwards or beyond a group event')
+            db.execute('INSERT INTO event_reads VALUES (?,?,?) ON CONFLICT(group_id,session) DO UPDATE SET seq=excluded.seq',
+                       (group_id, actor.session_id, seq))
+            return {'group_id': group_id, 'session': actor.session_id, 'acknowledged': seq}
+
+    def event_summary(self, actor, group_id, item_ref, after):
+        with self._transaction() as db:
+            self._require_group(db, group_id, actor, conversation=not actor.manage)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return 0, None
+            condition = "group_id=? AND json_extract(envelope,'$.item_ref')=?"
+            pending = db.execute("SELECT count(*) FROM typed_events WHERE " + condition +
+                                 " AND seq>? AND json_extract(envelope,'$.receipt')=0", (group_id, item_ref, after)).fetchone()[0]
+            last = db.execute('SELECT envelope FROM typed_events WHERE ' + condition + ' ORDER BY seq DESC LIMIT 1',
+                              (group_id, item_ref)).fetchone()
+            return pending, last[0] if last else None
