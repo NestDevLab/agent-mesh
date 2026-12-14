@@ -5,14 +5,13 @@ import { tmpdir, homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import "./ts-extension-resolver.mjs";
-const { WorkspaceWorkerRouter, validateWorkerRoute } = await import("../src/mcp/workspace-worker.ts");
-const { sandboxArguments, canonicalDirectory } = await import("../src/mcp/workspace-sandbox.ts");
-const { startIsolatedWorker } = await import("../src/mcp/workspace-worker-server.ts");
-const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
-const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
-const { MeshMcpFacade, createMeshMcpHandler } = await import("../src/mcp/mesh-mcp.ts");
-const { ShellAgentSessionProvider } = await import("../src/adapters/agent-session-provider.ts");
+import { WorkspaceWorkerRouter, validateWorkerRoute } from "../dist/mcp/workspace-worker.js";
+import { sandboxArguments, canonicalDirectory } from "../dist/mcp/workspace-sandbox.js";
+import { startIsolatedWorker } from "../dist/mcp/workspace-worker-server.js";
+import { MeshTaskStore } from "../dist/mcp/mesh-task-store.js";
+import { MeshTaskCoordinator } from "../dist/mcp/mesh-task-coordinator.js";
+import { MeshMcpFacade, createMeshMcpHandler } from "../dist/mcp/mesh-mcp.js";
+import { ShellAgentSessionProvider } from "../dist/adapters/agent-session-provider.js";
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const nativeId = "22222222-2222-4222-8222-222222222222";
 const route = { id: "worker.test", principalId: "owner", agentId: "agent.codex", workspaceId: "workspace.repo", accessMode: "workspace-write", socketPath: "/tmp/worker-test.sock" };
@@ -62,7 +61,13 @@ for (const mode of ["read-only", "workspace-write"]) test(`OS sandbox ${mode}: r
 
 test("worker RPC is correlated, idempotent, principal scoped and restart safe", async (t) => {
   const { config } = await fixture(t); let sends = 0;
-  const provider = { send: async () => { sends++; return { ok: true, reply: "changed and tested", session_id: nativeId }; } };
+  const journalPath = join(config.control, "worker-events.ndjson");
+  let firstDispatchJournal;
+  const provider = { send: async () => {
+    sends++;
+    if (sends === 1) firstDispatchJournal = await readFile(journalPath, "utf8");
+    return { ok: true, reply: "changed and tested", session_id: nativeId };
+  } };
   let server = await startIsolatedWorker(config, provider);
   const close = async () => { await new Promise((ok) => server.close(ok)); await rm(config.socketPath, { force: true }); };
   t.after(close);
@@ -70,12 +75,17 @@ test("worker RPC is correlated, idempotent, principal scoped and restart safe", 
   const request = task();
   assert.equal((await router.execute(request, { bindSession: async (id) => { bound = id; } })).text, "changed and tested");
   assert.equal(bound, nativeId);
+  const started = JSON.parse(firstDispatchJournal);
+  assert.equal(started.taskId, request.task_id);
+  assert.equal(started.status, "started");
   await router.execute({ ...request, updated_at: "2026-10-19T00:00:00Z" }, { bindSession: async () => {} }); assert.equal(sends, 1);
   await assert.rejects(router.execute(task({ principal_id: "intruder" }), { bindSession: async () => {} }), /denied/);
   await close(); server = await startIsolatedWorker(config, provider);
   await router.execute({ ...request, updated_at: "2026-10-19T00:00:00Z" }, { bindSession: async () => {} }); assert.equal(sends, 1);
   await router.execute(task({ task_id: "followup", session_mode: undefined, session_id: nativeId }), { bindSession: async () => {} }); assert.equal(sends, 2);
-  const journal = await readFile(join(config.control, "worker-events.ndjson"), "utf8");
+  const journal = await readFile(journalPath, "utf8");
+  const entries = journal.trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(entries.filter((entry) => entry.taskId === request.task_id).map((entry) => entry.status), ["started", "finished"]);
   assert.match(journal, /"principalId":"owner"/); assert.match(journal, /"accessMode":"workspace-write"/); assert.doesNotMatch(journal, /"message":"Test"/);
 });
 
@@ -189,9 +199,9 @@ test("an existing read-only session cannot be upgraded and revoked workers never
 });
 
 test("legacy Codex native session ID binds before a transport failure is reported", async () => {
-  const { executeMeshTask } = await import("../src/mcp/mesh-mcp.ts");
-  const { AgentSessionTransportAdapter } = await import("../src/adapters/agent-session-transport-adapter.ts");
-  const { AgentSessionRegistry } = await import("../src/adapters/agent-session-provider.ts");
+  const { executeMeshTask } = await import("../dist/mcp/mesh-mcp.js");
+  const { AgentSessionTransportAdapter } = await import("../dist/adapters/agent-session-transport-adapter.js");
+  const { AgentSessionRegistry } = await import("../dist/adapters/agent-session-provider.js");
   const registry = new AgentSessionRegistry([{ agentId: "agent.codex", send: async () => ({ ok: false, error: "send failed", session_id: nativeId }) }]);
   const adapter = new AgentSessionTransportAdapter(registry);
   let delivery; let bound;
