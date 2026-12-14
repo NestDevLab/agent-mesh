@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { addKernelHolder } from "./fixtures/codex-writer-inventory.mjs";
 import { mkdtemp, mkdir, writeFile, symlink, rm, unlink, readFile, readdir, chmod } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -282,6 +283,7 @@ test("bound thread writer-status remains exact when the same pane holds a subage
   const f = await fixture(t);
   await f.lock(12, second, "8");
   assert.throws(() => discoverOwnedCodexThread(f.options));
+  await addKernelHolder(f.procRoot, join(f.codexHome, "thread-writer-locks", id + ".lock"), 12);
   const status = fileURLToPath(new URL("../bin/session-writer-status.mjs", import.meta.url));
   const response = spawnSync(process.execPath, [status, "--agent", "codex", "--session", id, "--json"], {
     encoding: "utf8", env: { ...process.env, AGENT_WRITER_PROC_ROOT: f.procRoot, CODEX_HOME: f.codexHome }

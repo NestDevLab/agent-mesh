@@ -619,9 +619,9 @@ confirm in the transcript. Claude sessions have no steer.
 
 | Exit | Meaning | Next action |
 | --- | --- | --- |
-| 3 | No active server turn and no live local CLI owner; nothing sent | Use `codex queue --thread <id> --message <text> --resume` |
-| 80 | Live standalone Codex CLI owns the thread; nothing sent | Send when idle, or interrupt as below |
-| 81 | Local ownership is unknown; nothing sent | Inspect writer discovery before retrying |
+| 3 | No active server turn; absent lock file or recognized app-server holder; nothing sent | Use `codex queue --thread <id> --message <text> --resume` |
+| 80 | A live non-app-server holder owns the thread lock; nothing sent | Send when idle, or interrupt as below |
+| 81 | Local ownership is unknown; nothing sent | Check that no Codex still has the session open, then resume it |
 | 124 | Outcome unknown | Inspect before retrying |
 
 A standalone launch emits one stderr warning with its reason and consequences:
@@ -634,15 +634,25 @@ an empty value that disables attachment.
 For an existing session, use `agent-session.sh --agent codex writer-status
 <SESSION_ID> --json` to inspect the local owner. For a completeness check, use
 `node "$BIN/session-writer-status.mjs" --agent codex --session <SESSION_ID>
---json --require-complete`; incomplete discovery exits 5. Positive CLI owner
-proof takes precedence over incomplete discovery: steer still exits 80 and sends
-nothing. Protected executable links use only argv[0] to identify a candidate;
-a readable non-Codex executable is excluded, and Codex appearing in wrapper
-arguments does not make the wrapper an owner. Children are inspected separately.
-Unreadable native Codex processes are excluded only when verified lock or ancestor
-permissions deny access, including group membership and ACL uncertainty. A real
-root Codex process, or one with effective capabilities, remains a possible owner
-when descriptors are unreadable; no DAC-based exclusion is allowed for it. A CLI writer plus steer exit 80
+--json --require-complete`; incomplete discovery exits 5. Ownership comes from
+`/proc/locks`, matched to the selected lock file's device and inode after following
+symlinks. Blocked waiters (`->`) are ignored. Current file permissions, credentials,
+wrapper arguments and descriptor enumeration are not absence evidence. Any holder
+other than a recognized Codex app-server is a live owner (exit 80); an unreadable
+holder command, including an exited PID whose inherited flock persists, is unknown
+(exit 81). A missing lock file means no owner. A present file without a visible holder is
+unknown (exit 81), even when the file is actually free.
+A missing/unreadable/unparseable lock table or unexpected stat error is unknown.
+A crashed session may leave a file behind. For exit 81, check that no Codex process
+still has the session open, then resume it. Never delete a lock file to bypass this
+check. The bridge performs no flock probe on real files.
+
+The kernel table lists holders visible in this host's PID namespace only; a holder
+in another PID namespace is not listed. This check covers sessions in the host's
+namespace, not cross-namespace ownership. An inherited flock may also disappear
+from this table after its original process exits while a child still holds it;
+this is why an existing file without a visible holder stays unknown. Positive live owner proof takes precedence
+over another unreadable holder. A live holder plus steer exit 80
 identifies the standalone case; persisted `interrupted` history alone does not
 prove it is idle. `--steer-or-queue` propagates exits 80 and 81 without a queue,
 resume, second writer, or delivery receipt. Wait for the existing pane to become

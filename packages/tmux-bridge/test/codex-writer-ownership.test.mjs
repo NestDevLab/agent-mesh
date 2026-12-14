@@ -1,135 +1,163 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inspectCodexWriters } from '../bin/codex-writer-ownership.mjs';
-import { writeCodexProcess } from './fixtures/codex-writer-inventory.mjs';
+import { addKernelHolder, kernelLockLine, holdRealFlock, assertStillLocked } from './fixtures/codex-writer-inventory.mjs';
 
 const session = '11111111-1111-4111-8111-111111111111';
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'mesh-writer-users-'));
+  const root = await mkdtemp(join(tmpdir(), 'mesh-kernel-lock-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await chmod(root, 0o755);
-  const procRoot = join(root, 'proc'), codexHome = join(root, 'home'), lockRoot = join(codexHome, 'thread-writer-locks');
-  await mkdir(procRoot); await mkdir(lockRoot, { recursive: true });
-  await chmod(codexHome, 0o755); await chmod(lockRoot, 0o755);
-  const lock = join(lockRoot, `${session}.lock`);
-  await writeFile(lock, ''); await chmod(lock, 0o666);
-  const owner = await stat(lock);
-  const foreign = owner.uid === 1001 ? 1002 : 1001;
-  const foreignGroup = owner.gid === 1001 ? 1002 : 1001;
-  const hidden = new Set();
-  const readdir = fs.readdirSync;
-  const mock = t.mock.method(fs, 'readdirSync', (path, ...args) => {
-    if (hidden.has(String(path))) throw Object.assign(new Error('fixture descriptors denied'), { code: 'EACCES' });
-    return readdir(path, ...args);
-  });
-  syncBuiltinESMExports();
+  const home = join(root, 'store/home'), proc = join(root, 'proc');
+  const lock = join(home, 'thread-writer-locks', `${session}.lock`);
+  await mkdir(dirname(lock), { recursive: true }); await mkdir(proc);
+  await writeFile(lock, ''); await writeFile(join(proc, 'locks'), '');
+  return { root, home, proc, lock, inspect: (options = {}) => inspectCodexWriters(session, { codexHome: home, procRoot: proc, ...options }) };
+}
+
+function mockFs(t, method, replacement) {
+  const mock = t.mock.method(fs, method, replacement); syncBuiltinESMExports();
   t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  return { root, procRoot, codexHome, lockRoot, lock, owner, foreign, foreignGroup,
-    inspect: options => inspectCodexWriters(session, { procRoot, codexHome, ...options }),
-    process: async (pid, options = {}) => {
-      const path = await writeCodexProcess(procRoot, pid, { uids: Array(4).fill(foreign), gids: Array(4).fill(foreignGroup), ...options });
-      if (options.hidden !== false) hidden.add(join(path, 'fd'));
-      return path;
-    },
-  };
 }
 
-for (const gate of ['private lock', 'private directory', 'private ancestor', 'foreign group directory']) {
-  test(`several foreign non-root users are excluded by a verified ${gate}`, async t => {
-    const f = await fixture(t);
-    if (gate === 'private lock') await chmod(f.lock, 0o600);
-    if (gate === 'private directory') await chmod(f.lockRoot, 0o700);
-    if (gate === 'private ancestor') await chmod(f.codexHome, 0o700);
-    if (gate === 'foreign group directory') await chmod(f.codexHome, 0o750);
-    for (let i = 0; i < 3; i++) await f.process(100 + i, { uids: Array(4).fill(f.foreign + i) });
-    assert.deepEqual(f.inspect(), { writers: [], complete: true });
+for (const variant of ['direct', 'home symlink', 'ancestor symlink', 'lock symlink']) {
+  test(`real flock is found by device/inode through ${variant}`, async t => {
+    const f = await fixture(t), holder = await holdRealFlock(t, f.lock);
+    let home = f.home;
+    if (variant === 'home symlink') { home = join(f.root, 'alias'); await symlink(f.home, home); }
+    if (variant === 'ancestor symlink') { const alias = join(f.root, 'ancestor'); await symlink(dirname(f.home), alias); home = join(alias, 'home'); }
+    if (variant === 'lock symlink') { const actual = join(f.root, 'actual.lock'); await rename(f.lock, actual); await symlink(actual, f.lock); }
+    assert.deepEqual(f.inspect({ codexHome: home, procRoot: '/proc' }), { writers: [{ pid: holder.pid, kind: 'codex', role: 'cli' }], complete: true });
   });
 }
 
-for (const scenario of ['world-readable lock', 'world-writable lock', 'matching primary group', 'matching supplementary group', 'matching saved group', 'extended ACL', 'ACL unavailable', 'malformed ACL', 'missing credentials', 'privileged capability']) {
-  test(`unreadable Codex remains unknown: ${scenario}`, async t => {
+test('tightening permissions after a real flock never proves absence', async t => {
+  const f = await fixture(t);
+  await chmod(f.lock, 0o666);
+  const holder = await holdRealFlock(t, f.lock);
+  await chmod(f.lock, 0o600); await chmod(f.home, 0o700);
+  assertStillLocked(f.lock);
+  assert.equal(f.inspect({ procRoot: '/proc' }).writers[0].pid, holder.pid);
+  const read = fs.readFileSync;
+  mockFs(t, 'readFileSync', (path, ...args) => {
+    if (path === `/proc/${holder.pid}/cmdline`) throw Object.assign(new Error('fixture command inaccessible'), { code: 'EACCES' });
+    return read(path, ...args);
+  });
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+});
+
+test('an inherited real flock with its listed process gone stays unknown', async t => {
+  const f = await fixture(t), holder = await holdRealFlock(t, f.lock);
+  await holder.inherit();
+  assertStillLocked(f.lock);
+  await assert.rejects(readFile(`/proc/${holder.pid}/cmdline`), { code: 'ENOENT' });
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+});
+
+test('a replacement lock file does not inherit the previous inode owner', async t => {
+  const f = await fixture(t), holder = await holdRealFlock(t, f.lock);
+  assert.equal(f.inspect({ procRoot: '/proc' }).writers[0].pid, holder.pid);
+  const previous = join(f.root, 'previous.lock');
+  await rename(f.lock, previous); await writeFile(f.lock, '');
+  assertStillLocked(previous);
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
+});
+
+test('waiters alone are not owners and unrelated processes do not matter', async t => {
+  const f = await fixture(t);
+  await addKernelHolder(f.proc, f.lock, 200, { waiting: true, unreadable: true });
+  await mkdir(join(f.proc, '300'));
+  assert.deepEqual(f.inspect(), { writers: [], complete: false });
+});
+
+test('a held entry wins over its blocked waiter and preserves app-server role', async t => {
+  const f = await fixture(t);
+  await addKernelHolder(f.proc, f.lock, 100, { argv: ['codex', '-m', 'fixture', 'app-server'] });
+  await addKernelHolder(f.proc, f.lock, 200, { waiting: true, unreadable: true });
+  assert.deepEqual(f.inspect(), { writers: [{ pid: 100, kind: 'codex', role: 'app-server' }], complete: true });
+});
+
+for (const argv of [['worker', 'codex', 'app-server'], ['python3', 'holder.py'], ['codex', 'resume']]) {
+  test(`every other kernel holder is a live owner (${argv[0]})`, async t => {
     const f = await fixture(t);
-    await chmod(f.codexHome, 0o750);
-    const options = {};
-    let readAcl;
-    if (scenario.startsWith('world-')) {
-      await chmod(f.codexHome, 0o755);
-      await chmod(f.lock, scenario === 'world-readable lock' ? 0o644 : 0o622);
-    }
-    if (scenario === 'matching primary group') options.gids = Array(4).fill(f.owner.gid);
-    if (scenario === 'matching supplementary group') options.groups = [f.owner.gid];
-    if (scenario === 'matching saved group') options.gids = [f.foreignGroup, f.foreignGroup, f.owner.gid, f.foreignGroup];
-    if (scenario === 'extended ACL') readAcl = () => `user::rwx\nuser:${f.foreign}:r-x\ngroup::r-x\nmask::r-x\nother::---\n`;
-    if (scenario === 'ACL unavailable') readAcl = () => { throw new Error('fixture ACL unavailable'); };
-    if (scenario === 'malformed ACL') readAcl = () => 'user::rwx\ngroup::rwx\nother::---\n';
-    if (scenario === 'privileged capability') options.caps = '2';
-    const path = await f.process(100, options);
-    if (scenario === 'missing credentials') await writeFile(join(path, 'status'), 'Uid:\t1\t1\t1\t1\n');
-    assert.deepEqual(f.inspect(readAcl ? { readAcl } : {}), { writers: [], complete: false });
+    await addKernelHolder(f.proc, f.lock, 100, { argv });
+    assert.deepEqual(f.inspect(), { writers: [{ pid: 100, kind: 'codex', role: 'cli' }], complete: true });
   });
 }
 
-for (let slot = 0; slot < 4; slot++) {
-  test(`real root Codex in UID slot ${slot} remains unknown despite private permissions`, async t => {
+for (const content of [null, '', 'not terminated']) {
+  test(`unreadable or invalid holder command stays unknown (${content === null ? 'absent' : content || 'empty'})`, async t => {
     const f = await fixture(t);
-    await chmod(f.codexHome, 0o700); await chmod(f.lock, 0o600);
-    const uids = Array(4).fill(f.foreign); uids[slot] = 0;
-    await f.process(100, { uids });
+    await addKernelHolder(f.proc, f.lock, 100, { unreadable: true });
+    if (content !== null) await writeFile(join(f.proc, '100/cmdline'), content);
     assert.deepEqual(f.inspect(), { writers: [], complete: false });
   });
 }
 
-for (const executable of ['/usr/bin/runuser', null, '/usr/bin/python3']) {
-  test(`wrapper arguments never identify a writer (${executable ?? 'protected exe'})`, async t => {
-    const f = await fixture(t);
-    await f.process(100, { executable, argv: ['runuser', '-u', 'example', '--', 'codex'], uids: [0, 0, 0, 0], lock: f.lock });
-    await f.process(200, { hidden: false, lock: f.lock });
-    assert.deepEqual(f.inspect(), { writers: [{ pid: 200, kind: 'codex', role: 'cli' }], complete: true });
-  });
-}
-
-test('a readable non-Codex executable is excluded even with forged Codex argv zero', async t => {
+test('positive live owner survives another unreadable holder', async t => {
   const f = await fixture(t);
-  await f.process(100, { executable: '/usr/bin/python3', argv: ['codex'], uids: [0, 0, 0, 0], lock: f.lock });
-  assert.deepEqual(f.inspect(), { writers: [], complete: true });
-});
-
-test('positive CLI owner survives an incomplete inventory containing real root Codex', async t => {
-  const f = await fixture(t);
-  await f.process(100, { hidden: false, lock: f.lock });
-  await f.process(200, { uids: [0, 0, 0, 0] });
+  await addKernelHolder(f.proc, f.lock, 100);
+  await addKernelHolder(f.proc, f.lock, 200, { unreadable: true });
   assert.deepEqual(f.inspect(), { writers: [{ pid: 100, kind: 'codex', role: 'cli' }], complete: false });
 });
 
-for (const kind of ['unrelated named user', 'unrelated named group', 'named user denial']) {
-  test(`extended ACL can prove foreign access denied: ${kind}`, async t => {
-    const f = await fixture(t);
-    await chmod(f.codexHome, 0o750);
-    await f.process(100);
-    const entry = kind === 'named user denial' ? `user:${f.foreign}:---` : kind === 'unrelated named user' ? `user:${f.foreign + 100}:r-x` : `group:${f.foreignGroup + 100}:r-x`;
-    assert.deepEqual(f.inspect({ readAcl: () => `user::rwx\n${entry}\ngroup::r-x\nmask::r-x\nother::---\n` }), { writers: [], complete: true });
+for (const failure of ['missing table', 'unreadable table', 'malformed table', 'truncated entry', 'invalid device', 'invalid inode', 'unparseable tail']) {
+  test(`kernel lock evidence fails closed: ${failure}`, async t => {
+    const f = await fixture(t), table = join(f.proc, 'locks');
+    if (failure === 'missing table') await rm(table);
+    if (failure === 'unreadable table') {
+      const read = fs.readFileSync;
+      mockFs(t, 'readFileSync', (path, ...args) => { if (path === table) throw Object.assign(new Error('fixture denied'), { code: 'EACCES' }); return read(path, ...args); });
+    }
+    if (failure === 'malformed table') await writeFile(table, 'broken\n');
+    if (failure === 'truncated entry') await writeFile(table, '1: FLOCK ADVISORY WRITE 100\n');
+    if (failure === 'invalid device') await writeFile(table, '1: FLOCK ADVISORY WRITE 100 zz:00:123 0 EOF\n');
+    if (failure === 'invalid inode') await writeFile(table, '1: FLOCK ADVISORY WRITE 100 00:01:no 0 EOF\n');
+    if (failure === 'unparseable tail') await writeFile(table, await kernelLockLine(f.lock, 100) + 'broken\n');
+    assert.deepEqual(f.inspect(), { writers: [], complete: false });
   });
 }
 
-test('an unidentified process with fully observable empty descriptors cannot hold the lock', async t => {
+for (const code of ['EACCES', 'ELOOP', 'ENOTDIR', 'EIO']) {
+  test(`unexpected lock stat error ${code} stays unknown`, async t => {
+    const f = await fixture(t), original = fs.statSync;
+    mockFs(t, 'statSync', (path, ...args) => { if (path === f.lock) throw Object.assign(new Error('fixture stat failure'), { code }); return original(path, ...args); });
+    assert.deepEqual(f.inspect(), { writers: [], complete: false });
+  });
+}
+
+test('an unheld present file stays unknown; an absent file is free even without a lock table', async t => {
   const f = await fixture(t);
-  await f.process(100, { executable: null, argv: [], hidden: false });
+  assert.deepEqual(f.inspect(), { writers: [], complete: false });
+  await rm(f.lock); await rm(join(f.proc, 'locks'));
   assert.deepEqual(f.inspect(), { writers: [], complete: true });
 });
 
-for (const [name, entry, mask, expected] of [
-  ['named group grant', f => `group:${f.foreignGroup}:r-x`, 'r-x', false],
-  ['matching named user takes precedence over a group grant', f => `user:${f.foreign}:---\ngroup:${f.foreignGroup}:r-x`, 'r-x', true],
-]) {
-  test(`extended ACL evaluation: ${name}`, async t => {
+test('a directory in place of a lock file is unknown', async t => {
+  const f = await fixture(t);
+  await rm(f.lock); await mkdir(f.lock);
+  assert.deepEqual(f.inspect(), { writers: [], complete: false });
+});
+
+test('replacement during inspection makes the observation unknown', async t => {
+  const f = await fixture(t), original = fs.statSync;
+  let calls = 0;
+  mockFs(t, 'statSync', (path, ...args) => {
+    const result = original(path, ...args);
+    if (path === f.lock && ++calls > 1) return { ...result, ino: result.ino + 1n };
+    return result;
+  });
+  assert.deepEqual(f.inspect(), { writers: [], complete: false });
+});
+
+for (const [type, access] of [['POSIX', 'WRITE'], ['FLOCK', 'READ']]) {
+  test(`app-server queue admission requires an exclusive flock (${type} ${access})`, async t => {
     const f = await fixture(t);
-    await chmod(f.codexHome, 0o750);
-    await f.process(100);
-    assert.equal(f.inspect({ readAcl: () => `user::rwx\n${entry(f)}\ngroup::r-x\nmask::${mask}\nother::---\n` }).complete, expected);
+    await addKernelHolder(f.proc, f.lock, 100, { argv: ['codex', 'app-server'], type, access });
+    assert.deepEqual(f.inspect(), { writers: [{ pid: 100, kind: 'codex', role: 'cli' }], complete: true });
   });
 }

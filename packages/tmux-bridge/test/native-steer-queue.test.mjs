@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createAppServer } from './fixtures/fake-app-server.mjs';
-import { writeCodexProcess } from './fixtures/codex-writer-inventory.mjs';
+import { addKernelHolder, holdRealFlock } from './fixtures/codex-writer-inventory.mjs';
 
 const exec = promisify(execFile);
 const bin = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin');
@@ -16,34 +16,33 @@ const session = '33333333-3333-4333-8333-333333333333';
 async function fixture(t, mode = 'active') {
   const root = await mkdtemp(join(tmpdir(), 'mesh-steer-queue-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const procRoot = join(root, 'proc');
-  if (mode !== 'unknown-owner') await mkdir(procRoot);
-  if (mode === 'standalone' || mode === 'cli-incomplete') {
-    const locks = join(root, '.codex/thread-writer-locks');
-    await mkdir(locks, { recursive: true });
-    const lock = join(locks, `${session}.lock`);
+  let procRoot = join(root, 'proc');
+  await mkdir(procRoot);
+  await writeFile(join(procRoot, 'locks'), '');
+  let codexHome = join(root, '.codex');
+  const locks = join(codexHome, 'thread-writer-locks');
+  await mkdir(locks, { recursive: true });
+  const lock = join(locks, `${session}.lock`);
+  if (['standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'no-holder', 'waiter-only', 'replaced-lock'].includes(mode)) {
     await writeFile(lock, '');
-    await mkdir(join(procRoot, '123/fd'), { recursive: true });
-    await writeFile(join(procRoot, '123/cmdline'), ['codex', 'resume', session, ''].join('\0'));
-    await symlink(lock, join(procRoot, '123/fd/7'));
-    await symlink('/opt/mesh-bin/codex', join(procRoot, '123/exe'));
+    if (['symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner'].includes(mode)) {
+      const holder = await holdRealFlock(t, lock);
+      if (mode === 'inherited-owner') await holder.inherit();
+      procRoot = '/proc';
+      if (mode === 'symlink-home') { const link = join(root, 'alias'); await symlink(codexHome, link); codexHome = link; }
+      if (mode === 'symlink-ancestor') { const link = join(root, 'ancestor'); await symlink(root, link); codexHome = join(link, '.codex'); }
+      if (mode === 'permissions-changed') { await chmod(lock, 0o600); await chmod(root, 0o700); }
+    } else if (['standalone', 'partial-owner', 'replaced-lock'].includes(mode)) {
+      await addKernelHolder(procRoot, lock, 123);
+      if (mode === 'partial-owner') await addKernelHolder(procRoot, lock, 800, { unreadable: true });
+      if (mode === 'replaced-lock') { await rename(lock, join(root, 'old.lock')); await writeFile(lock, ''); }
+    } else if (mode === 'unknown-owner') await rm(join(procRoot, 'locks'));
+    else if (mode === 'unreadable-owner') await addKernelHolder(procRoot, lock, 800, { unreadable: true });
+    else if (mode === 'waiter-only') await addKernelHolder(procRoot, lock, 800, { waiting: true, unreadable: true });
+    else if (mode === 'malformed-locks') await writeFile(join(procRoot, 'locks'), 'broken\n');
+    else if (mode === 'stat-error') { await rm(lock); await symlink(lock, lock); }
   }
-  if (['foreign-idle', 'wrapper-idle', 'root-unknown', 'cli-incomplete'].includes(mode)) {
-    const locks = join(root, '.codex/thread-writer-locks');
-    await mkdir(locks, { recursive: true });
-    const lock = join(locks, `${session}.lock`);
-    await writeFile(lock, '');
-    await chmod(root, 0o750);
-    if (mode === 'foreign-idle') {
-      for (const [pid, uid] of [[800, 2001], [801, 2002]]) await writeCodexProcess(procRoot, pid, {
-        observable: false, uids: Array(4).fill(uid), gids: Array(4).fill(2003),
-      });
-    } else if (mode === 'wrapper-idle') {
-      await writeCodexProcess(procRoot, 800, { observable: false, executable: null, argv: ['runuser', '--', 'codex'], uids: [0, 0, 0, 0] });
-    } else {
-      await writeCodexProcess(procRoot, 800, { observable: false, uids: [0, 0, 0, 0] });
-    }
-  }
+  if (mode === 'absent-lock-no-table') await rm(join(procRoot, 'locks'));
   const sessions = join(root, 'sessions');
   await mkdir(sessions);
   await writeFile(join(sessions, `rollout-${session}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: session } }) + '\n');
@@ -59,7 +58,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
     requests.push(message);
     if (!message.id) return;
     if (message.method === 'thread/turns/list') {
-      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'unknown-owner', 'foreign-idle', 'wrapper-idle', 'root-unknown', 'cli-incomplete'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
+      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'no-holder', 'waiter-only', 'replaced-lock', 'absent-lock', 'absent-lock-no-table'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
     } else if (message.method === 'turn/steer') {
       if (mode === 'timeout') return;
       if (mode === 'error') peer.send({ id: message.id, error: { code: -32600, message: 'synthetic steer failure' } });
@@ -87,7 +86,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
   const sock = join(root, 'server.sock');
   await new Promise(resolve => server.listen(sock, resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
-  const env = { ...process.env, HOME: root, CODEX_HOME: join(root, '.codex'), CODEX_SESSION_ROOT: sessions,
+  const env = { ...process.env, HOME: root, CODEX_HOME: codexHome, CODEX_SESSION_ROOT: sessions,
     CODEX_BIN: codex, SYNTHETIC_QUEUE_CALLS: calls, CODEX_REMOTE_SOCK: sock, CODEX_NO_REMOTE: '',
     PYTHONDONTWRITEBYTECODE: '1', AGENT_WRITER_PROC_ROOT: procRoot, MESH_COMMS_STATE: join(root, 'comms'), AGENT_FALLBACK_STATE: join(root, 'fallback'), AGENT_STEER_TIMEOUT_MS: mode === 'timeout' ? '300' : '3000' };
   delete env.MESH_COMMS_REPLAY_FD;
@@ -199,7 +198,7 @@ for (const mode of ['active', 'reply-no-anchor', 'reply-stale-only']) {
   });
 }
 
-for (const [mode, code] of [['standalone', 80], ['cli-incomplete', 80], ['unknown-owner', 81], ['root-unknown', 81]]) {
+for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink-home', 80], ['symlink-ancestor', 80], ['permissions-changed', 80], ['unknown-owner', 81], ['unreadable-owner', 81], ['malformed-locks', 81], ['stat-error', 81], ['no-holder', 81], ['waiter-only', 81], ['replaced-lock', 81], ['inherited-owner', 81]]) {
   for (const flags of [['--steer-or-queue', '--delivery-only', '--resume'], ['--steer-or-queue']]) {
     test(`${mode} refuses composed delivery (${flags.join(' ')}) without queue or receipt`, async t => {
       const f = await fixture(t, mode);
@@ -207,6 +206,7 @@ for (const [mode, code] of [['standalone', 80], ['cli-incomplete', 80], ['unknow
       assert.equal(result.code, code, result.stderr);
       assert.equal(result.stdout, '');
       assert.doesNotMatch(result.stderr, /--resume/);
+      if (code === 81) assert.match(result.stderr, /check that no Codex process still has this session open, then resume it/);
       assert.deepEqual(await f.queueCalls(), []);
       assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
     });
@@ -226,8 +226,8 @@ for (const [mode, code] of [['standalone', 80], ['cli-incomplete', 80], ['unknow
   });
 }
 
-for (const mode of ['foreign-idle', 'wrapper-idle']) {
-  test(`${mode} retains queue fallback with an existing lock and unrelated unreadable processes`, async t => {
+for (const mode of ['absent-lock', 'absent-lock-no-table']) {
+  test(`${mode} retains queue fallback only with an absent lock file`, async t => {
     const f = await fixture(t, mode);
     const result = await f.invoke({ extra: ['--resume'] });
     assert.equal(result.code, 0, result.stderr);

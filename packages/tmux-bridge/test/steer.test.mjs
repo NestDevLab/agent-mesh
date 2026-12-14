@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { addKernelHolder } from "./fixtures/codex-writer-inventory.mjs";
 import { createAppServer } from "./fixtures/fake-app-server.mjs";
 
 const session = "22222222-2222-4222-8222-222222222222";
@@ -15,6 +16,7 @@ async function fixture(t, respond, onPong) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const procRoot = join(root, "proc");
   await mkdir(procRoot);
+  await writeFile(join(procRoot, "locks"), "");
   const sock = join(root, "server.sock");
   const requests = [];
   const server = createAppServer((message, peer) => {
@@ -123,26 +125,19 @@ for (const owner of ['cli', 'cli-stale-active', 'cli-incomplete', 'none', 'stale
         ? { data: [{ id: 'old-turn', status: owner === 'cli-stale-active' ? 'inProgress' : 'interrupted' }] }
         : message.method === 'thread/read' ? { thread: { status: { type: 'notLoaded' } } } : {} });
     });
-    if (owner === 'unknown') await rm(f.procRoot, { recursive: true });
-    if (['cli', 'cli-stale-active', 'cli-incomplete', 'incomplete', 'stale-lock', 'app-server'].includes(owner)) {
+    if (owner !== 'none') {
       const locks = join(f.root, '.codex/thread-writer-locks');
       await mkdir(locks, { recursive: true });
       const lock = join(locks, `${session}.lock`);
       await writeFile(lock, '');
-      await mkdir(join(f.procRoot, '123/fd'), { recursive: true });
-      await writeFile(join(f.procRoot, '123/cmdline'), ['codex', owner === 'app-server' ? 'app-server' : 'resume', session, ''].join('\0'));
-      await symlink(lock, join(f.procRoot, '123/fd/7'));
-      await symlink('/opt/mesh-bin/codex', join(f.procRoot, '123/exe'));
-      if (owner === 'cli-incomplete') {
-        await mkdir(join(f.procRoot, '999'));
-        await writeFile(join(f.procRoot, '999/cmdline'), 'codex\0');
-        await symlink('/opt/mesh-bin/codex', join(f.procRoot, '999/exe'));
+      if (owner === 'unknown') await rm(join(f.procRoot, 'locks'));
+      else if (owner !== 'stale-lock') {
+        await addKernelHolder(f.procRoot, lock, 123, { argv: ['codex', owner === 'app-server' ? 'app-server' : 'resume', session], unreadable: owner === 'incomplete' });
+        if (owner === 'cli-incomplete') await addKernelHolder(f.procRoot, lock, 999, { unreadable: true });
       }
-      if (owner === 'incomplete') await rm(join(f.procRoot, '123/fd'), { recursive: true });
-      if (owner === 'stale-lock') await rm(join(f.procRoot, '123'), { recursive: true });
     }
     const result = await f.run('codex', [session, '--message', 'Synthetic prompt']);
-    assert.equal(result.code, owner.startsWith('cli') ? 80 : ['unknown', 'incomplete'].includes(owner) ? 81 : 3, result.stderr);
+    assert.equal(result.code, owner.startsWith('cli') ? 80 : ['unknown', 'incomplete', 'stale-lock'].includes(owner) ? 81 : 3, result.stderr);
     assert.equal(result.stdout, '');
     assert.equal(f.requests.some(r => r.method === 'turn/steer'), false);
     if (owner.startsWith('cli')) {
@@ -150,9 +145,18 @@ for (const owner of ['cli', 'cli-stale-active', 'cli-incomplete', 'none', 'stale
       assert.match(result.stderr, /idle.*interrupt/);
       assert.doesNotMatch(result.stderr, /--resume|no active turn/);
     }
-    if (['unknown', 'incomplete'].includes(owner)) {
+    if (['unknown', 'incomplete', 'stale-lock'].includes(owner)) {
       assert.match(result.stderr, /ownership.*unknown/);
+      assert.match(result.stderr, /check that no Codex process still has this session open, then resume it/);
+      assert.doesNotMatch(result.stderr, /delete|unlink|rm /);
       assert.doesNotMatch(result.stderr, /--resume|no active turn/);
     }
   });
 }
+
+test('explicit non-empty app-server socket wins over the disable flag', async t => {
+  const f = await fixture(t, activeTurn);
+  const result = await f.run('codex', [session, '--message', 'Synthetic prompt'], { CODEX_NO_REMOTE: '1' });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(f.requests.filter(r => r.method === 'turn/steer').length, 1);
+});

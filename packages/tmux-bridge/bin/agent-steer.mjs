@@ -63,10 +63,10 @@ async function steerCodex(threadId, text, timeout) {
         }
       }
       if (Array.isArray(ownership?.writers) && ownership.writers.some(writer => writer.role === "cli")) {
-        throw Object.assign(new Error("standalone session owned by a live local Codex CLI; nothing was sent; send with agent-send.sh when idle, or interrupt with Escape as the agent-tmux guide explains"), { exitCode: STANDALONE_SESSION });
+        throw Object.assign(new Error("standalone session has a live local thread-lock owner; nothing was sent; send with agent-send.sh when idle, or interrupt with Escape as the agent-tmux guide explains"), { exitCode: STANDALONE_SESSION });
       }
       if (!Array.isArray(ownership?.writers) || ownership.discovery?.complete !== true) {
-        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
+        throw Object.assign(new Error("session ownership is unknown; nothing was sent; a present lock file may outlive a crashed session; check that no Codex process still has this session open, then resume it"), { exitCode: OWNERSHIP_UNKNOWN });
       }
       throw Object.assign(new Error(`thread ${threadId} has no active turn; nothing was sent, use codex queue --thread ${threadId} --message <text> --resume`), { exitCode: NO_ACTIVE_TURN });
     }

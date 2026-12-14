@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { addKernelHolder } from "./fixtures/codex-writer-inventory.mjs";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -79,6 +80,7 @@ test("Codex writer status identifies the process that owns the thread lock", asy
   await writeFile(join(procRoot, "4242", "cmdline"), "/usr/local/bin/codex\0app-server\0");
   await symlink(lock, join(procRoot, "4242", "fd", "7"));
   await symlink("/opt/mesh-bin/codex", join(procRoot, "4242", "exe"));
+  await addKernelHolder(procRoot, lock, 4242, { argv: ["codex", "app-server"] });
 
   const status = await run(home, ["--agent", "codex", "writer-status", id, "--json"], {
     AGENT_WRITER_PROC_ROOT: procRoot
