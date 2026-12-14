@@ -335,6 +335,14 @@ _codex_trust_dialog_default() {
     [[ "$selected" =~ $first_option_pattern ]]
 }
 
+# Codex draws its composer before it has loaded the folder. Until then only the
+# shortcuts hint is below it, and a trust dialog can still replace it.
+_codex_still_loading() {
+    local tail
+    tail="$(printf '%s\n' "$1" | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -n 2)"
+    [[ "$tail" == *─$'\n''  ? for shortcuts' ]]
+}
+
 _claude_trust_dialog_visible() {
     local output="$1"
     [[ "$output" == *"Quick safety check: Is this a project you created or one you trust?"* \
@@ -366,6 +374,7 @@ _wait_for_ready() {
     local target="$1" max_wait="${2:-30}" elapsed=0 out selection verified
     local claude_trust_confirmed="false"
     local claude_trust_unrecognized="false"
+    local loading=0
     while [[ $elapsed -lt $max_wait ]]; do
         sleep 1; elapsed=$(( elapsed + 1 ))
         out=$(mtmux capture-pane -t "$target" -p 2>/dev/null)
@@ -403,12 +412,21 @@ _wait_for_ready() {
         # Codex's current dialog is auto-confirmed only while its default first
         # option is visibly selected.
         if [[ "${AGENT_TRUST_DIALOG_KIND:-}" == "codex" ]] && _codex_trust_dialog_default "$out"; then
+            if [[ "$loading" -gt 0 ]]; then
+                echo "ERROR: Codex asked to trust the folder of '$target' after showing its prompt; nothing was confirmed. Open Codex in that folder, answer the question, then launch again" >&2
+                return 2
+            fi
             mtmux send-keys -t "$target" "" Enter
             continue
         fi
         mesh_pane_not_conversation "$out" && continue
         # Idle prompt visible → ready
         if echo "$out" | grep -qE "$AGENT_IDLE_PATTERN|${AGENT_PROMPT_CHAR}"; then
+            # Bounded, because a custom status line can leave only the hint for good.
+            if [[ "${AGENT_TRUST_DIALOG_KIND:-}" == "codex" && "$loading" -lt 5 ]] && _codex_still_loading "$out"; then
+                loading=$(( loading + 1 ))
+                continue
+            fi
             return 0
         fi
     done

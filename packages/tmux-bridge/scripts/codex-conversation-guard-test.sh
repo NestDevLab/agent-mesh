@@ -72,7 +72,9 @@ def record(prompt, reply):
 
 
 def draw(working=False):
-    if view == "trust":
+    if view in ("late", "loading", "hint"):
+        rows = ["─" * 70, "› Ask Codex to do anything", "─" * 70, "  ? for shortcuts"]
+    elif view == "trust":
         rows = ["  Folder access", "", "  Trust this folder? Codex can read, edit, and run files here.", "",
                 "› 1. Trust and continue", "  2. Back to Agent Command Center", "",
                 "  enter continue · esc back · ^c quit"]
@@ -124,6 +126,12 @@ if view in ("own", "other"):
 tty.setraw(0)
 sys.stdout.write("\033[?1049h\033[?2004h")
 draw()
+if view in ("late", "loading"):
+    time.sleep(2.5)
+    view = "trust" if view == "late" else "own"
+    if view == "own":
+        hold(0)
+    draw()
 while True:
     select.select([0], [], [])
     data = os.read(0, 65536).decode()
@@ -170,6 +178,20 @@ set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$output" != *"echo wraps"* ]] || fail "prompt echo leaked into the reply"
 set +e; output="$(send "$target" "Second prompt" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$status" -eq 0 && "$output" == *"RECORDED REPLY"* ]] || fail "second send to the same conversation exited $status: $(cat "$WORKDIR/err")"
+
+# Codex draws its prompt before it has loaded the folder. A trust dialog that
+# follows fails the launch and is left unanswered.
+set +e
+FAKE_CODEX_VIEW=late "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-late >"$WORKDIR/out" 2>"$WORKDIR/err"; status=$?
+set -e
+[[ "$status" -eq 2 && ! -s "$WORKDIR/out" && "$(cat "$WORKDIR/err")" == *"asked to trust the folder"*"nothing was confirmed"* ]] \
+    || fail "late trust dialog exited $status with '$(cat "$WORKDIR/out")': $(cat "$WORKDIR/err")"
+tmux -L "$MESH_TMUX_SOCKET" has-session -t "=guard-late" 2>/dev/null && fail "launch with a late trust dialog left its target"
+fresh="$(FAKE_CODEX_VIEW=loading "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-loading 2>/dev/null)"
+[[ "$(pane "$fresh")" == *"gpt-test"* ]] || fail "launch was ready before Codex had loaded the folder"
+fresh="$(FAKE_CODEX_VIEW=hint "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-hint 2>"$WORKDIR/err")"
+[[ "$fresh" == guard-hint && "$(cat "$WORKDIR/err")" != *"may not be fully ready"* ]] \
+    || fail "a prompt without a status line was never ready: $(cat "$WORKDIR/err")"
 
 # A multi-line brief is one message, and its rendered list stays out of the reply.
 : > "$OWN_LOG"
