@@ -92,20 +92,83 @@ class EventSafety(unittest.TestCase):
 
     def test_invalid_utf8_fact_is_lossless_retry_not_a_file_block(self):
         b = self.b
-        log, project = b.observation_fixture()
-        state = {}
-        c.observe(project, state, 10, b.catalog, {}, event_sink=b.sink)
+        log, config = self.config()
+        self.context(config)
         invalid = b'{"event_id":"bad","body":"\xff"}\n'
-        log.write_bytes(invalid + (json.dumps(b.fact('healthy')) + '\n').encode())
-        c.observe(project, state, 11, b.catalog, {}, event_sink=b.sink)
-        row = next(iter(state['pending_event_facts'].values()))
-        self.assertEqual(row['raw'].encode('utf-8', 'surrogateescape'), invalid)
-        self.assertEqual(len(b.events()), 1)
-        self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
-        state = json.loads(json.dumps(state))
-        c.observe(project, state, 12, b.catalog, {}, event_sink=b.sink)
+        with patch.object(c, 'command', return_value=json.dumps(b.catalog)), patch(
+                'mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]):
+            c.step(config, deliver=False, now=10)
+            log.write_bytes(invalid + (json.dumps(b.fact('healthy')) + '\n').encode())
+            c.step(config, deliver=False, now=11)
+            state = c.read(config['state'])['projects']['example']
+            row = next(iter(state['pending_event_facts'].values()))
+            self.assertEqual(row['raw'].encode('utf-8', 'surrogateescape'), invalid)
+            self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
+            c.step(config, deliver=False, now=12)
+        state = c.read(config['state'])['projects']['example']
         self.assertEqual(len(state['pending_event_facts']), 1)
         self.assertEqual(len(b.events()), 1)
+
+    def test_earlier_reattributed_retry_expands_overflow_span(self):
+        b = self.b
+        log, project = b.observation_fixture()
+        state = {}
+        scope = lambda fact: fact.get('item_ref')
+        def fail(fact):
+            raise ValueError('broken')
+        c.observe(project, state, 10, b.catalog, {}, event_sink=fail, event_scope=scope)
+        facts = [b.fact('early')] + [b.fact(str(i), item_ref='work:a') for i in range(90)]
+        log.write_text(''.join(json.dumps(f) + '\n' for f in facts))
+        c.observe(project, state, 11, b.catalog, {}, event_sink=fail, event_scope=scope)
+        c.observe(project, state, 12, b.catalog, {}, event_sink=fail, event_scope=lambda fact: 'work:a')
+        span = state['blocked_event_items']['work:a']['sources'][str(log)]
+        self.assertEqual(span['start'], 0)
+        # Rotate the diagnostic ID tail; source spans still retain the early ID.
+        with log.open('a') as out:
+            out.writelines(json.dumps(b.fact('later-' + str(i), item_ref='work:a')) + '\n' for i in range(20))
+        c.observe(project, state, 13, b.catalog, {}, event_sink=fail, event_scope=lambda fact: 'work:a')
+        self.assertNotIn('early', span['recent_ids'])
+        recovered = [json.loads(row)['event_id'] for row in log.read_bytes()[span['start']:span['through']].splitlines()]
+        self.assertIn('early', recovered)
+
+    def test_retry_rotation_survives_real_step_save_and_reload(self):
+        b = self.b
+        log, config = self.config()
+        self.context(config)
+        original = c.observe
+        for same_item in (False, True):
+            with self.subTest(same_item=same_item):
+                c.save(config['state'], {'projects': {}, 'version': 1})
+                accepted = []
+                facts = [b.fact(str(i), item_ref='work:a' if same_item else 'work:' + str(i).zfill(2)) for i in range(17)]
+                healthy = max(facts, key=lambda f: c.key([str(log), json.dumps(f) + '\n']))['event_id']
+                repaired = False
+                def sink(fact):
+                    if repaired and fact['event_id'] == healthy:
+                        accepted.append(healthy)
+                        return True
+                    raise ValueError('broken')
+                def observe(*args, **kwargs):
+                    kwargs.update(event_sink=sink, event_scope=lambda f: f['item_ref'])
+                    return original(*args, **kwargs)
+                log.write_text('')
+                with patch.object(c, 'observe', side_effect=observe), patch.object(c, 'command', return_value=json.dumps(b.catalog)), patch(
+                        'mesh_schedule_dispatch.read_item', side_effect=lambda mesh, ref, remaining: b.items[ref]):
+                    c.step(config, deliver=False, now=10)
+                    log.write_text(''.join(json.dumps(f) + '\n' for f in facts))
+                    c.step(config, deliver=False, now=11)
+                    repaired = True
+                    for at in (12, 13, 14):
+                        c.step(config, deliver=False, now=at)
+                self.assertEqual(accepted, [healthy])
+
+    def test_source_group_prompt_reports_omitted_groups(self):
+        from mesh_schedule_dispatch import message
+        text = message({'id': 'events', 'item_ref': 'work:item', 'name': 'Events', 'purpose': 'Read'},
+                       {'occurrence': 1, 'run_key': 'key', 'origin': 'event', 'event_group': 'lead',
+                        'source_groups': ['group-' + str(i) for i in range(20)]})
+        self.assertIn('Omitted source groups: 4', text)
+        self.assertIn('agent-mesh schedule show events', text)
 
     def test_event_add_without_lead_is_atomic_refusal(self):
         b = self.b
@@ -120,15 +183,16 @@ class EventSafety(unittest.TestCase):
         b = self.b
         _, config = self.config()
         b.graph.update(roleClaims=[{'secret': 'never snapshot'}], ignored='untrusted data')
+        b.graph['edges'] = [{'type': 'spawned-by', 'from': 'child', 'to': 'parent', 'payload': 'edge-secret', 'title': 'edge-title'}]
         b.graph['nodes'] = [{'id': 'child', 'agent': 'codex', 'runtimeUuid': fixture.WORKER.split(':')[1],
-                             'title': 'not needed', 'launches': [{'kind': 'spawn', 'caller': fixture.FIRST}]}]
+                             'title': 'not needed', 'cloudIdentity': {'provider': 'codex', 'nativeId': 'native', 'payload': 'cloud-secret', 'claims': ['forbidden']}, 'launches': [{'kind': 'spawn', 'caller': fixture.FIRST}]}]
         def command(argv, **kwargs):
             return json.dumps(b.graph if 'show' in argv else {'adapters': [{'scheme': 'work', 'command': ['private']} ]})
         with patch.object(c, 'command', side_effect=command):
             c.collect(config, now=10)
         saved = json.loads((b.root / 'event-snapshot.json').read_text())
         encoded = json.dumps(saved)
-        for unwanted in ('roleClaims', 'secret', 'title', 'ignored', 'private'):
+        for unwanted in ('roleClaims', 'secret', 'title', 'ignored', 'private', 'edge-secret', 'cloud-secret', 'claims', 'payload'):
             self.assertNotIn(unwanted, encoded)
         self.assertEqual(saved['created_at'], 10)
         self.assertEqual(saved['graph']['links'], b.graph['links'])

@@ -456,3 +456,5 @@ with source-group references persisted and exposed in list/show and the wake mes
 Delivery still resolves the current lead and current responsible. Group acknowledgments
 and ACLs stay per group: a wake grants no membership; inaccessible source context must
 be reported as blocked, never represented as read or completed.
+
+Retry scheduling persists per-item and per-fact rotation cursors across controller saves, so repeated failures cannot monopolize the bounded retry cycle. Invalid UTF-8 source bytes use lossless JSON escapes in saved state. Overflow spans expand in both directions when an earlier retry is reattributed; diagnostic ID tails are bounded, but the original source span remains the recovery authority.

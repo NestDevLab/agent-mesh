@@ -18,14 +18,18 @@ def event_entries(registry):
 
 
 def reduced_graph(graph, schemes):
-    edges = [e for e in graph.get('edges', []) if e.get('type') == 'spawned-by' and not e.get('until') and not e.get('endedAt')]
+    edges = [{k: e[k] for k in ('type', 'from', 'to')} for e in graph.get('edges', [])
+             if e.get('type') == 'spawned-by' and not e.get('until') and not e.get('endedAt')]
     needed = {e[k] for e in edges for k in ('from', 'to')}
     nodes = []
     for node in graph.get('nodes', []):
         launches = [{'kind': 'spawn', 'caller': launch['caller']} for launch in node.get('launches', [])
                     if launch.get('kind') == 'spawn' and launch.get('caller')]
         if node['id'] in needed or launches:
-            nodes.append({**{k: node[k] for k in ('id', 'agent', 'runtimeUuid', 'cloudIdentity') if k in node}, 'launches': launches})
+            reduced = {k: node[k] for k in ('id', 'agent', 'runtimeUuid') if k in node}
+            if isinstance(node.get('cloudIdentity'), dict):
+                reduced['cloudIdentity'] = {k: node['cloudIdentity'][k] for k in ('provider', 'accountScope', 'nativeId') if k in node['cloudIdentity']}
+            nodes.append({**reduced, 'launches': launches})
     links = [{'session': link['session'], 'ref': link['ref'], 'until': None} for link in graph.get('links', [])
              if link.get('until') is None and link.get('ref', '').split(':', 1)[0] in schemes]
     return {'nodes': nodes, 'edges': edges, 'links': links}

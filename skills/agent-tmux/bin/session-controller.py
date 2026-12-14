@@ -33,7 +33,7 @@ def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name)
     with os.fdopen(fd, 'w') as out:
-        json.dump(value, out, sort_keys=True, ensure_ascii=False)
+        json.dump(value, out, sort_keys=True, ensure_ascii=True)
         out.write('\n')
         out.flush()
         os.fsync(out.fileno())
@@ -165,6 +165,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
     def overflow(raw, source, offset, scope, reason):
         item = blocked.setdefault(scope, {'reason': reason, 'sources': {}})
         span = item['sources'].setdefault(source, {'start': offset, 'through': offset, 'count': 0, 'recent_ids': []})
+        span['start'] = min(span['start'], offset)
         span['through'] = max(span['through'], offset + len(raw.encode('utf-8', 'surrogateescape')))
         span['count'] += 1
         try:
@@ -202,16 +203,23 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 paths[filename] = {'known': previous['known'] or known,
                                    'shared': previous['shared'] or scope == 'shared'}
             patterns[identity] = True
-    selected, remaining = [], list(retries.items())
-    while remaining and len(selected) < 16:
-        scopes, later = set(), []
-        for identity, row in remaining:
-            scope = row.get('item_ref', 'unresolved')
-            if scope not in scopes and len(selected) < 16:
-                selected.append((identity, row)); scopes.add(scope)
-            else:
-                later.append((identity, row))
-        remaining = later
+    buckets = {}
+    for identity, row in sorted(retries.items()):
+        buckets.setdefault(row.get('item_ref', 'unresolved'), []).append((identity, row))
+    cursors = state.setdefault('event_retry_cursors', {})
+    state['event_retry_cursors'] = cursors = {k: v for k, v in cursors.items() if k in buckets}
+    cursor, selected = state.get('event_retry_item', ''), []
+    while buckets and len(selected) < 16:
+        names = sorted(buckets)
+        scope = next((name for name in names if name > cursor), names[0])
+        rows = buckets[scope]
+        pair = next((pair for pair in rows if pair[0] > cursors.get(scope, '')), rows[0])
+        selected.append(pair)
+        rows.remove(pair)
+        cursors[scope], cursor = pair[0], scope
+        if not rows:
+            del buckets[scope]
+    state['event_retry_item'] = cursor
     inputs = [(r['source'], {**r, 'retry': identity}) for identity, r in selected] + list(paths.items())
     for filename, pattern_state in inputs:
         path = Path(filename)
