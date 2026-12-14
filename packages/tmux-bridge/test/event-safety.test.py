@@ -184,7 +184,7 @@ class EventSafety(unittest.TestCase):
         b.catalog['sessions'].append({'sessionId': other, 'claims': []})
         self.context(config)
         self.cycle(config, 10, deliver=False)
-        log.write_text(''.join(json.dumps(b.fact('q' + str(i), ref=other, kind='QUESTION')) + '\n' for i in range(100)))
+        log.write_text(json.dumps({'kind': [], 'ref': fixture.WORKER}) + '\n' + ''.join(json.dumps(b.fact('q' + str(i), ref=other, kind='QUESTION')) + '\n' for i in range(100)))
         c.save(b.root / 'event-snapshot.json', {'schema': 'agent-mesh.event-context.v1', 'created_at': 11, 'error': 'outage'})
         (b.root / 'director.json').write_text(json.dumps({'threads': {'due': {'wait': {'until': 1}}}}))
         report = self.cycle(config, 11, deliver=False)
@@ -357,7 +357,11 @@ class EventSafety(unittest.TestCase):
         self.cycle(config, 10, deliver=False)
         b.catalog['sessions'][1]['claims'][0]['order'] = 7
         facts = [(json.dumps(b.fact('mixed-' + str(i))) + '\n').encode() for i in range(70)]
-        malformed = [b'\n', b'{bad}\n', b'{"body":"\xff"}\n', b'[]\n']
+        malformed = [b'\n', b'{bad}\n', b'{"body":"\xff"}\n', b'[]\n'] + [
+            (json.dumps(row) + '\n').encode() for row in (
+                {'event_id': 'bad-ref', 'kind': 'QUESTION', 'ref': []},
+                {'event_id': 'bad-kind', 'kind': [], 'ref': fixture.WORKER},
+                {'event_id': 'bad-ref-object', 'kind': 'QUESTION', 'ref': {}})]
         log.write_bytes(b''.join(facts[:65] + malformed + facts[65:]))
         self.cycle(config, 11, deliver=False)
         b.catalog['sessions'][1]['claims'][0]['order'] = 1
@@ -366,7 +370,7 @@ class EventSafety(unittest.TestCase):
         ps = c.read(config['state'])['projects']['example']
         self.assertEqual(len(b.events()), 70)
         self.assertNotIn(fixture.ITEM, ps['blocked_event_items'])
-        self.assertEqual(len(ps['pending_event_facts']), 4)
+        self.assertEqual(len(ps['pending_event_facts']), 7)
         self.assertEqual({r['item_ref'] for r in ps['pending_event_facts'].values()}, {'unresolved'})
 
     def test_replayed_schedule_observations_use_durable_receipt_retry_path(self):
@@ -423,6 +427,39 @@ class EventSafety(unittest.TestCase):
         self.assertLessEqual(sum(call.args[1] for call in reads.call_args_list), 2 * c.SOURCE_CHUNK)
         self.assertTrue(all(call.args[2] >= len(prefix.encode()) for call in reads.call_args_list))
         self.assertEqual(len(b.events()), 6)
+
+    def test_missing_source_retains_retry_reattributed_into_full_item(self):
+        b = self.b
+        log, project = b.observation_fixture()
+        missing = b.root / 'removed-source.jsonl'
+        missing.write_text('')
+        project['event_files'].append(str(missing))
+        state, errors, accepted = {}, [], []
+        def fail(fact):
+            if fact.get('item_ref') == 'work:healthy':
+                accepted.append(fact['event_id'])
+                return True
+            raise ValueError('item misconfigured')
+        scope = lambda fact: fact.get('item_ref')
+        c.observe(project, state, 10, b.catalog, {}, event_sink=fail, event_scope=scope)
+        missing.write_text(json.dumps(b.fact('early')) + '\n')
+        log.write_text(''.join(json.dumps(b.fact(str(i), item_ref='work:a')) + '\n' for i in range(64)))
+        c.observe(project, state, 11, b.catalog, {}, event_sink=fail, event_scope=scope)
+        original = next(row for row in state['pending_event_facts'].values() if row['source'] == str(missing))
+        missing.unlink()
+        with log.open('a') as out:
+            out.write(json.dumps(b.fact('healthy', item_ref='work:healthy')) + '\n')
+        scope = lambda fact: fact.get('item_ref') or 'work:a'
+        c.observe(project, state, 12, b.catalog, {}, event_sink=fail, event_scope=scope, errors=errors)
+        c.save(b.root / 'retained.json', state)
+        state = c.read(b.root / 'retained.json')
+        self.assertIn(original, state['pending_event_facts'].values())
+        self.assertEqual(len(state['pending_event_facts']), 65)
+        self.assertEqual(accepted, ['healthy'])
+        block = state['blocked_event_items']['work:a']
+        self.assertIn('early', block['sources'][str(missing)]['recent_ids'])
+        self.assertTrue(block['source_error'])
+        self.assertIn('retained_retry', str(errors))
 
     def test_event_fault_does_not_block_same_item_timed_delivery(self):
         import mesh_schedule_dispatch as d

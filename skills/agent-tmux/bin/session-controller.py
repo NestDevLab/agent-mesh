@@ -153,8 +153,8 @@ def replay_event_spans(state, event_sink, event_scope, errors, project='<project
                         bytes_left = max(0, bytes_left - len(raw))
                         try:
                             fact = json.loads(raw)
-                            if not isinstance(fact, dict):
-                                raise ValueError('not an object')
+                            if not isinstance(fact, dict) or not isinstance(fact.get('ref'), str) or not isinstance(fact.get('kind'), str):
+                                raise ValueError('malformed attribution fields')
                         except ValueError:
                             if scope == 'unresolved':
                                 raise
@@ -280,9 +280,17 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         span = item['sources'].setdefault(source, {'start': offset, 'through': offset, 'count': 0, 'recent_ids': []})
         if not span['count']:
             fresh_spans.add((scope, source))
-        data, _ = source_data(source)
+        try:
+            data, _ = source_data(source)
+        except OSError as error:
+            item['source_error'] = item['reason'] = str(error)
+            if errors is not None:
+                errors.append({'component': 'events', 'item_ref': scope, 'error': str(error), 'retained_retry': bool(retry)})
+            data = None
         encoded = raw.encode('utf-8', 'surrogateescape')
-        if data[offset:offset + len(encoded)] != encoded:
+        if data is None:
+            invalid_spans.add((scope, source))
+        elif data[offset:offset + len(encoded)] != encoded:
             item['source_error'] = 'source changed before overflow checkpoint'
             invalid_spans.add((scope, source))
         else:
@@ -297,15 +305,17 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         except (ValueError, AttributeError):
             event_id = key(raw)
         span['recent_ids'] = (span['recent_ids'] + [event_id])[-16:]
+        return (scope, source) not in invalid_spans
 
     def retry_fact(raw, source, shared, offset, scope, error):
         scope = scope or 'unresolved'
-        own = [r for r in retries.values() if r.get('item_ref', 'unresolved') == scope]
+        own = [r for identity, r in retries.items() if identity != retry and r.get('item_ref', 'unresolved') == scope]
         full = len(own) >= 64 or sum(len(r['raw'].encode('utf-8', 'surrogateescape')) for r in own) + len(raw.encode('utf-8', 'surrogateescape')) > 1048576
         if errors is not None:
             errors.append({'component': 'events', 'item_ref': scope, 'error': str(error)[:512], 'retry_full': full})
         if full:
-            overflow(raw, source, offset, scope, str(error)[:512])
+            if overflow(raw, source, offset, scope, str(error)[:512]) and retry:
+                retries.pop(retry, None)
         else:
             retries[key([source, raw])] = {'raw': raw, 'source': source, 'shared': shared,
                 'reason': str(error)[:512], 'item_ref': scope, 'offset': offset}
@@ -348,9 +358,12 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
     for filename, pattern_state in inputs:
         path = Path(filename)
         retry = pattern_state.get('retry')
-        if retry:
-            retries.pop(retry)
-        data = pattern_state['raw'].encode('utf-8', 'surrogateescape') if retry else source_data(filename)[0]
+        try:
+            data = pattern_state['raw'].encode('utf-8', 'surrogateescape') if retry else source_data(filename)[0]
+        except OSError as error:
+            if errors is not None:
+                errors.append({'component': 'events', 'source': filename, 'delay': str(error)})
+            continue
         end = data.rfind(b'\n') + 1
         cursor = 0 if retry else state.setdefault('cursors', {}).get(str(path), 0 if pattern_state['known'] else None)
         if cursor is not None:
@@ -365,7 +378,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 if not event_ready:
                     try:
                         turn = json.loads(line).get('kind') in {'REPLY', 'NOREPLY', 'QUESTION', 'ERROR'}
-                    except (ValueError, AttributeError):
+                    except (ValueError, AttributeError, TypeError):
                         turn = True
                     if turn:
                         if errors is not None:
@@ -396,6 +409,8 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                 except Exception as error:
                     retry_fact(line.decode('utf-8', 'surrogateescape'), str(path), pattern_state['shared'], offset, scope, error)
                     continue
+                if retry:
+                    retries.pop(retry, None)
                 turn_receipt(item)
                 if consumed:
                     continue
@@ -424,7 +439,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
         span = block['sources'][filename]
         try:
             if (scope, filename) in invalid_spans:
-                raise EventSourceError('source changed before overflow checkpoint')
+                raise EventSourceError(block.get('source_error', 'source changed before overflow checkpoint'))
             if 'proof' not in span and (scope, filename) not in fresh_spans:
                 raise EventSourceError('source lacks a verifiable proof')
             data, identity = source_data(filename)
