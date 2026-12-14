@@ -385,6 +385,24 @@ test('a lock kept for a surviving process is taken over only after that process 
   await assert.rejects(stat(lock), { code: 'ENOENT' });
 });
 
+test('a surviving process whose main thread has ended still keeps the lock', async t => {
+  const { pid, result, write, lock } = await guardedRun(t, [
+    'import ctypes,threading,time',
+    "threading.Thread(target=lambda: (time.sleep(.2), print('ready',flush=True), time.sleep(60))).start()",
+    'ctypes.CDLL(None).pthread_exit(None)',
+  ].join('\n'), ignoreGroupKill);
+  assert.equal(await running(pid), false, 'the fixture must look like a zombie');
+  const { code, stderr } = await result;
+  assert.equal(code, 1);
+  assert.match(stderr, /processes did not end; graph lock kept/);
+  await age(lock);
+  await assert.rejects(write(), /graph is busy/);
+  process.kill(pid, 'SIGKILL');
+  while (await stat(`/proc/${pid}/task`).then(entry => entry.nlink > 3, () => false)) await pause(5);
+  await age(lock);
+  await write();
+});
+
 test('a kept lock ignores a later process that reuses the pid of a survivor', async t => {
   const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
   await result;

@@ -1394,13 +1394,15 @@ function withLock(statePath, callback) {
 }
 
 // A killed process keeps its files and locks open until the kernel has ended it.
-// Zombies hold neither, and an orphan may stay one until init reaps it.
+// Zombies hold neither, and an orphan may stay one until init reaps it. A zombie
+// with more than one thread is not over: only its main thread has ended.
 function processStat(pid) {
   let stat;
   try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); }
   catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) return null; throw error; }
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return ["Z", "X"].includes(fields[0]) ? null : { pid: Number(pid), group: Number(fields[2]), start: fields[19] };
+  const ended = fields[0] === "X" || (fields[0] === "Z" && Number(fields[17]) <= 1);
+  return ended ? null : { pid: Number(pid), group: Number(fields[2]), start: fields[19] };
 }
 
 // The start time tells a process from a later one with the same pid.
