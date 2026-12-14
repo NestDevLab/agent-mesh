@@ -176,7 +176,7 @@ try {
           const budget = checked.role === "responsible" && checked.expiresAt == null ? 30000 : Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
           if (budget <= 0) throw new Error("claim expired before guarded execution");
           result = await runGuardedChild(input, values["claim-id"], budget, stateDir);
-        } finally { release(); }
+        } finally { if (!result?.survivors) release(); }
         if (result.stdout) process.stdout.write(result.stdout);
         if (result.stderr) process.stderr.write(result.stderr);
         if (result.error) throw result.error;
@@ -1376,7 +1376,7 @@ function acquireLock(statePath) {
       break;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
-      const stale = Date.now() - statSync(lock).mtimeMs > 60_000;
+      const stale = Date.now() - statSync(lock).mtimeMs > 60_000 && !lockSurvivors(lock).some(processRunning);
       if (stale) {
         rmSync(lock, { recursive: true, force: true });
         continue;
@@ -1393,6 +1393,50 @@ function withLock(statePath, callback) {
   try { return callback(); } finally { release(); }
 }
 
+// A killed process keeps its files and locks open until the kernel has ended it.
+// Zombies hold neither, and an orphan may stay one until init reaps it.
+function processStat(pid) {
+  let stat;
+  try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); }
+  catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) return null; throw error; }
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return ["Z", "X"].includes(fields[0]) ? null : { pid: Number(pid), group: Number(fields[2]), start: fields[19] };
+}
+
+// The start time tells a process from a later one with the same pid.
+function processRunning({ pid, start }) {
+  return processStat(pid)?.start === start;
+}
+
+// Call it once the group's leader is gone and the group was killed, so nothing can
+// join it. A process with the leader's pid then belongs to a new, unrelated group.
+function groupSurvivors(group) {
+  if (process.platform !== "linux") return [];
+  const members = readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(processStat).filter(found => found?.group === group);
+  return members.some(({ pid }) => pid === group) ? [] : members.map(({ pid, start }) => ({ pid, start }));
+}
+
+function lockSurvivors(lock) {
+  const path = join(lock, "survivors.json");
+  let text, survivors;
+  try { text = readFileSync(path, "utf8"); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  try { survivors = JSON.parse(text); } catch { /* Refused below. */ }
+  const valid = Array.isArray(survivors) && survivors.length > 0
+    && survivors.every(entry => Number.isSafeInteger(entry?.pid) && entry.pid > 1 && /^\d+$/.test(typeof entry.start === "string" ? entry.start : ""));
+  if (!valid) throw new Error(`invalid survivor record: ${path}; make sure that no process of the last \`role run\` is left, then remove ${lock} (see "Recover an invalid survivor record" in session-catalog.md)`);
+  return survivors;
+}
+
+async function allEnded(processes, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (processes.some(processRunning)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise(wake => setTimeout(wake, 10));
+  }
+  return true;
+}
+
 function runGuardedChild(input, claimId, budget, statePath) {
   const token = randomUUID();
   const start = process.platform === 'linux' ? readFileSync(`/proc/${process.pid}/stat`, 'utf8').split(') ').slice(1).join(') ').split(' ')[19] : null;
@@ -1402,7 +1446,7 @@ function runGuardedChild(input, claimId, budget, statePath) {
   return new Promise((resolveResult, reject) => {
     const child = spawn(input.argv[0], input.argv.slice(1), { detached: true, stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, PROJECT_DIRECTOR_GUARD_PID: String(process.pid), PROJECT_DIRECTOR_GUARD_CLAIM: claimId, MESH_COMMS_GUARD_TOKEN: token } });
-    let stdout = "", stderr = "", timedOut = false, failed = false;
+    let stdout = "", stderr = "", timedOut = false, failed = false, remaining = [];
     const killGroup = () => { if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch (e) { if (e.code !== "ESRCH") throw e; } } };
     const timer = setTimeout(() => { timedOut = true; killGroup(); }, budget);
     const output = (channel, data) => {
@@ -1414,11 +1458,20 @@ function runGuardedChild(input, claimId, budget, statePath) {
     child.stdin.on("error", () => {}); // Early child exit may close stdin.
     child.on("error", error => { clearTimeout(timer); reject(error); });
     // Kill remaining descendants before releasing the graph lock, including on successful exit.
-    child.on("exit", killGroup);
-    child.on("close", status => {
+    child.on("exit", () => {
+      killGroup();
+      remaining = groupSurvivors(child.pid);
+      // Recorded before the wait, so the lock stays protected if this guard dies too.
+      if (remaining.length) writeAtomic(join(statePath, "graph.lock", "survivors.json"), JSON.stringify(remaining));
+    });
+    child.on("close", async status => {
       clearTimeout(timer);
       rmSync(proofPath, { force: true });
-      resolveResult({ stdout, stderr: stderr + (timedOut ? "guarded writer deadline exceeded\n" : failed ? "guarded writer output limit exceeded\n" : ""), status: timedOut || failed ? 1 : status });
+      // The caller keeps the lock when survivors remain; acquireLock takes it over once they ended.
+      // Callers allow 35 s in all and the budget takes up to 30.
+      const survivors = !(await allEnded(remaining, 4_000));
+      if (survivors) stderr += "guarded writer processes did not end; graph lock kept\n";
+      resolveResult({ survivors, stdout, stderr: stderr + (timedOut ? "guarded writer deadline exceeded\n" : failed ? "guarded writer output limit exceeded\n" : ""), status: timedOut || failed || survivors ? 1 : status });
     });
     child.stdin.end(input.stdin || "");
   });
