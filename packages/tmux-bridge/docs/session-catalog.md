@@ -53,8 +53,11 @@ A local consumer can execute a bounded state command while holding the same grap
 holds the lock until the child exits (30 second timeout). The child receives guard PID and claim
 markers. This local operator primitive is never exposed by the gateway. Only short state commands
 belong here; the attention loop itself must not hold the graph lock.
-The lock is released only after every process in the command's group has ended. If one is still there
-4 seconds after the command exits, `role run` fails and leaves the lock to expire as stale.
+On Linux the lock is released only after every process in the command's group has ended. If one is
+still there 4 seconds after the command exits, `role run` fails and keeps the lock, with the pid and
+start time of each remaining process in `graph.lock/survivors.json`. Other commands then report
+`graph is busy`. The lock can be taken over once it is older than 60 seconds and none of those
+processes exists any more. Age alone is enough only for a lock without that file.
 
 A session holds one outstanding role claim at a time. Release it before changing role or project;
 the holder may release an expired claim with its exact token. This prevents a partial takeover from

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -332,7 +332,8 @@ test('real role-run expiry kills the inherited Python native transport subtree b
 
 async function guardedRun(t, body, env = {}) {
   const root = await mkdtemp(join(tmpdir(), 'mesh-role-run-')), state = join(root, 'graph'), pidPath = join(root, 'pid');
-  const graph = (...args) => exec(process.execPath, [join(bin, 'mesh-graph.mjs'), '--state', state, '--json', ...args], { env: { ...process.env, ...env } });
+  const run = (extra, args) => exec(process.execPath, [join(bin, 'mesh-graph.mjs'), '--state', state, '--json', ...args], { env: { ...process.env, ...extra } });
+  const graph = (...args) => run(env, args);
   let pid;
   t.after(async () => {
     if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ }
@@ -353,7 +354,8 @@ async function guardedRun(t, body, env = {}) {
     .then(value => ({ code: 0, ...value }), error => ({ code: error.code, stderr: error.stderr }));
   for (let tries = 0; !pid && tries < 2000; tries++) { pid = Number(await readFile(pidPath, 'utf8').catch(() => 0)); await pause(2); }
   assert.ok(pid, 'the descendant must start');
-  return { pid, result, lock: join(state, 'graph.lock') };
+  const write = () => run({}, ['add', '--agent', 'codex', '--tmux-target', 'fixture-next-writer']);
+  return { pid, result, write, lock: join(state, 'graph.lock') };
 }
 
 test('role run holds the graph lock until a slow descendant has ended', async t => {
@@ -364,13 +366,46 @@ test('role run holds the graph lock until a slow descendant has ended', async t 
   assert.equal((await result).code, 0);
 });
 
-test('role run keeps the graph lock and fails when a descendant does not end', async t => {
-  const ignoreGroupKill = "const kill=process.kill.bind(process);process.kill=(pid,signal)=>pid<0&&signal==='SIGKILL'||kill(pid,signal)";
-  const { pid, result, lock } = await guardedRun(t, "import time; print('ready',flush=True); time.sleep(60)",
-    { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(ignoreGroupKill)}` });
+const preload = code => ({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(code)}` });
+const ignoreGroupKill = preload("const kill=process.kill.bind(process);process.kill=(pid,signal)=>pid<0&&signal==='SIGKILL'||kill(pid,signal)");
+async function age(lock) { const old = Date.now() / 1000 - 65; await utimes(lock, old, old); }
+
+test('a lock kept for a surviving process is taken over only after that process has ended', async t => {
+  const { pid, result, write, lock } = await guardedRun(t, "import time; print('ready',flush=True); time.sleep(60)", ignoreGroupKill);
   const { code, stderr } = await result;
   assert.equal(code, 1);
   assert.match(stderr, /processes did not end; graph lock kept/);
+  await age(lock);
+  await assert.rejects(write(), /graph is busy/, 'an old lock must not admit a writer beside the survivor');
   assert.equal(await running(pid), true);
-  await stat(lock);
+  process.kill(pid, 'SIGKILL');
+  while (await running(pid)) await pause(5);
+  await age(lock);
+  await write();
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
+});
+
+test('a kept lock ignores a later process that reuses the pid of a survivor', async t => {
+  const { result, write, lock } = await guardedRun(t, "print('ready',flush=True)");
+  await result;
+  await mkdir(lock);
+  const start = (await readFile(`/proc/${process.pid}/stat`, 'utf8')).split(') ').pop().split(' ')[19];
+  const keep = async value => { await writeFile(join(lock, 'survivors.json'), JSON.stringify([{ pid: process.pid, start: value }])); await age(lock); };
+  await keep(start);
+  await assert.rejects(write(), /graph is busy/);
+  await keep(String(Number(start) - 1));
+  await write();
+});
+
+test('role run ignores an unrelated group that reuses its group id', async t => {
+  const reuse = preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const kill = process.kill.bind(process), read = fs.readFileSync, list = fs.readdirSync; let group;
+    process.kill = (pid, signal) => { if (pid < 0 && signal === 'SIGKILL') group = -pid; return signal === 0 && pid === -group || kill(pid, signal); };
+    fs.readdirSync = (path, ...rest) => group && path === '/proc' ? [String(group), String(group + 1)] : list(path, ...rest);
+    fs.readFileSync = (path, ...rest) => { const pid = group && [group, group + 1].find(id => path === '/proc/' + id + '/stat');
+      return pid ? pid + ' (later group) S 1 ' + group + ' ' + '0 '.repeat(16) + '9999999999 0' : read(path, ...rest); };
+    syncBuiltinESMExports();`);
+  const { result, lock } = await guardedRun(t, "print('ready',flush=True)", reuse);
+  assert.equal((await result).code, 0);
+  await assert.rejects(stat(lock), { code: 'ENOENT' });
 });
