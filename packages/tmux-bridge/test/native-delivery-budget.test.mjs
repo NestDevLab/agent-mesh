@@ -329,3 +329,48 @@ test('real role-run expiry kills the inherited Python native transport subtree b
   assert.match(result.stderr, /guarded writer deadline exceeded/);
   assert.equal((await f.calls()).length, 1);
 });
+
+async function guardedRun(t, body, env = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'mesh-role-run-')), state = join(root, 'graph'), pidPath = join(root, 'pid');
+  const graph = (...args) => exec(process.execPath, [join(bin, 'mesh-graph.mjs'), '--state', state, '--json', ...args], { env: { ...process.env, ...env } });
+  let pid;
+  t.after(async () => {
+    if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ }
+    await rm(root, { recursive: true, force: true });
+  });
+  await graph('add', '--agent', 'codex', '--runtime-uuid', session, '--tmux-target', 'fixture-role-run', '--cwd', root);
+  const role = ['--session', 'codex:' + session, '--role', 'global-controller', '--project', 'example'];
+  const claim = JSON.parse((await graph('role', 'claim', ...role, '--ttl', '60')).stdout).claim;
+  // The descendant has its own output, so closed pipes say nothing about it.
+  const driver = [
+    'import os,subprocess,sys',
+    `child=subprocess.Popen([sys.executable,'-c',${JSON.stringify(body)}],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)`,
+    'child.stdout.readline()',
+    "open(sys.argv[1]+'.new','w').write(str(child.pid))",
+    "os.rename(sys.argv[1]+'.new',sys.argv[1])",
+  ].join('\n');
+  const result = graph('role', 'run', ...role, '--claim-id', claim.id, '--input', JSON.stringify({ argv: ['python3', '-c', driver, pidPath] }))
+    .then(value => ({ code: 0, ...value }), error => ({ code: error.code, stderr: error.stderr }));
+  for (let tries = 0; !pid && tries < 2000; tries++) { pid = Number(await readFile(pidPath, 'utf8').catch(() => 0)); await pause(2); }
+  assert.ok(pid, 'the descendant must start');
+  return { pid, result, lock: join(state, 'graph.lock') };
+}
+
+test('role run holds the graph lock until a slow descendant has ended', async t => {
+  // Freeing this memory takes the kernel long enough to expose an early release.
+  const { pid, result, lock } = await guardedRun(t, "import time; data=b'x'*200_000_000; print('ready',flush=True); time.sleep(60)");
+  while (await stat(lock).catch(() => null)) await pause(1);
+  assert.equal(await running(pid), false, 'the lock was released while a descendant was still ending');
+  assert.equal((await result).code, 0);
+});
+
+test('role run keeps the graph lock and fails when a descendant does not end', async t => {
+  const ignoreGroupKill = "const kill=process.kill.bind(process);process.kill=(pid,signal)=>pid<0&&signal==='SIGKILL'||kill(pid,signal)";
+  const { pid, result, lock } = await guardedRun(t, "import time; print('ready',flush=True); time.sleep(60)",
+    { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(ignoreGroupKill)}` });
+  const { code, stderr } = await result;
+  assert.equal(code, 1);
+  assert.match(stderr, /processes did not end; graph lock kept/);
+  assert.equal(await running(pid), true);
+  await stat(lock);
+});

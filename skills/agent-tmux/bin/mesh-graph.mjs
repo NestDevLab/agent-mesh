@@ -176,7 +176,7 @@ try {
           const budget = checked.role === "responsible" && checked.expiresAt == null ? 30000 : Math.min(30000, Date.parse(checked.expiresAt) - Date.now());
           if (budget <= 0) throw new Error("claim expired before guarded execution");
           result = await runGuardedChild(input, values["claim-id"], budget, stateDir);
-        } finally { release(); }
+        } finally { if (!result?.survivors) release(); }
         if (result.stdout) process.stdout.write(result.stdout);
         if (result.stderr) process.stderr.write(result.stderr);
         if (result.error) throw result.error;
@@ -1393,6 +1393,29 @@ function withLock(statePath, callback) {
   try { return callback(); } finally { release(); }
 }
 
+// A killed process keeps its files and locks open until the kernel has ended it.
+// Zombies hold neither, and an orphan may stay one until init reaps it.
+function groupAlive(pgid) {
+  try { process.kill(-pgid, 0); } catch (error) { if (error.code === "ESRCH") return false; }
+  if (process.platform !== "linux") return true;
+  return readdirSync("/proc").some(pid => {
+    if (!/^\d+$/.test(pid)) return false;
+    let stat;
+    try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return false; }
+    const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return Number(group) === pgid && !["Z", "X"].includes(state);
+  });
+}
+
+async function groupEnded(pgid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (groupAlive(pgid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise(wake => setTimeout(wake, 10));
+  }
+  return true;
+}
+
 function runGuardedChild(input, claimId, budget, statePath) {
   const token = randomUUID();
   const start = process.platform === 'linux' ? readFileSync(`/proc/${process.pid}/stat`, 'utf8').split(') ').slice(1).join(') ').split(' ')[19] : null;
@@ -1415,10 +1438,14 @@ function runGuardedChild(input, claimId, budget, statePath) {
     child.on("error", error => { clearTimeout(timer); reject(error); });
     // Kill remaining descendants before releasing the graph lock, including on successful exit.
     child.on("exit", killGroup);
-    child.on("close", status => {
+    child.on("close", async status => {
       clearTimeout(timer);
       rmSync(proofPath, { force: true });
-      resolveResult({ stdout, stderr: stderr + (timedOut ? "guarded writer deadline exceeded\n" : failed ? "guarded writer output limit exceeded\n" : ""), status: timedOut || failed ? 1 : status });
+      // The caller keeps the lock when survivors remain; it then expires as stale.
+      // Callers allow 35 s in all and the budget takes up to 30.
+      const survivors = !(await groupEnded(child.pid, 4_000));
+      if (survivors) stderr += "guarded writer processes did not end; graph lock kept\n";
+      resolveResult({ survivors, stdout, stderr: stderr + (timedOut ? "guarded writer deadline exceeded\n" : failed ? "guarded writer output limit exceeded\n" : ""), status: timedOut || failed || survivors ? 1 : status });
     });
     child.stdin.end(input.stdin || "");
   });
