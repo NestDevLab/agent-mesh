@@ -127,7 +127,11 @@ pane() { tmux -L "$MESH_TMUX_SOCKET" capture-pane -p -t "$1"; }
 
 # An untrusted folder: the launch settles the dialog, the prompt stays in its own
 # conversation, and the reply is collected although the echoed prompt wraps.
-target="$("$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-untrusted 2>/dev/null)"
+target="$("$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" guard-untrusted 2>"$WORKDIR/launch.err")"
+[[ "$target" == "guard-untrusted" ]] || fail "launch stdout was not target-only"
+[[ "$(grep -c '^WARN:' "$WORKDIR/launch.err")" -eq 1 ]] || fail "standalone trust launch did not warn exactly once"
+grep -q 'CODEX_NO_REMOTE.*no steer, not visible in Desktop' "$WORKDIR/launch.err" \
+    || fail "standalone trust launch lost its reason or consequences"
 set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ ! -s "$OTHER_LOG" ]] || fail "prompt was written into another conversation"
 [[ "$status" -eq 0 ]] || fail "send after a trust dialog exited $status: $(cat "$WORKDIR/err")"

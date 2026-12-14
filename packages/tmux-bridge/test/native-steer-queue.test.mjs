@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createAppServer } from './fixtures/fake-app-server.mjs';
-import { addKernelHolder, holdRealFlock, holdRealAppServer, lifecycleResumeArgs } from './fixtures/codex-writer-inventory.mjs';
+import { addKernelHolder, kernelLockLine, holdRealFlock, holdRealAppServer, lifecycleResumeArgs } from './fixtures/codex-writer-inventory.mjs';
 
 const exec = promisify(execFile);
 const bin = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin');
@@ -23,12 +23,11 @@ async function fixture(t, mode = 'active') {
   const locks = join(codexHome, 'thread-writer-locks');
   await mkdir(locks, { recursive: true });
   const lock = join(locks, `${session}.lock`);
-  if (['standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock'].includes(mode)) {
+  if (['standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'inherited-dead-listed', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock'].includes(mode)) {
     await writeFile(lock, '');
     if (mode === 'closed-app-server') { const holder = await holdRealAppServer(t, lock); await holder.handoff(); procRoot = '/proc'; }
-    else if (['symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner'].includes(mode)) {
+    else if (['symlink-home', 'symlink-ancestor', 'permissions-changed'].includes(mode)) {
       const holder = await holdRealFlock(t, lock);
-      if (mode === 'inherited-owner') await holder.inherit();
       procRoot = '/proc';
       if (mode === 'symlink-home') { const link = join(root, 'alias'); await symlink(codexHome, link); codexHome = link; }
       if (mode === 'symlink-ancestor') { const link = join(root, 'ancestor'); await symlink(root, link); codexHome = join(link, '.codex'); }
@@ -37,7 +36,8 @@ async function fixture(t, mode = 'active') {
       await addKernelHolder(procRoot, lock, 123);
       if (mode === 'partial-owner') await addKernelHolder(procRoot, lock, 800, { unreadable: true });
       if (mode === 'replaced-lock') { await rename(lock, join(root, 'old.lock')); await writeFile(lock, ''); }
-    } else if (mode === 'unknown-owner') await rm(join(procRoot, 'locks'));
+    } else if (mode === 'inherited-dead-listed') await writeFile(join(procRoot, 'locks'), await kernelLockLine(lock, 800));
+    else if (mode === 'unknown-owner') await rm(join(procRoot, 'locks'));
     else if (mode === 'unreadable-owner') await addKernelHolder(procRoot, lock, 800, { unreadable: true });
     else if (mode === 'waiter-only') await addKernelHolder(procRoot, lock, 800, { waiting: true, unreadable: true });
     else if (mode === 'malformed-locks') await writeFile(join(procRoot, 'locks'), 'broken\n');
@@ -59,7 +59,7 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
     requests.push(message);
     if (!message.id) return;
     if (message.method === 'thread/turns/list') {
-      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock', 'absent-lock', 'absent-lock-no-table'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
+      peer.send({ id: message.id, result: { data: [{ id: 'turn-test', status: ['idle', 'standalone', 'partial-owner', 'unknown-owner', 'unreadable-owner', 'malformed-locks', 'stat-error', 'symlink-home', 'symlink-ancestor', 'permissions-changed', 'inherited-owner', 'inherited-dead-listed', 'closed-app-server', 'no-holder', 'waiter-only', 'replaced-lock', 'absent-lock', 'absent-lock-no-table'].includes(mode) ? 'interrupted' : 'inProgress' }] } });
     } else if (message.method === 'turn/steer') {
       if (mode === 'timeout') return;
       if (mode === 'error') peer.send({ id: message.id, error: { code: -32600, message: 'synthetic steer failure' } });
@@ -200,7 +200,7 @@ for (const mode of ['active', 'reply-no-anchor', 'reply-stale-only']) {
   });
 }
 
-for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink-home', 80], ['symlink-ancestor', 80], ['permissions-changed', 80], ['unknown-owner', 81], ['unreadable-owner', 81], ['malformed-locks', 81], ['stat-error', 81], ['closed-app-server', 81], ['absent-lock-no-table', 81]]) {
+for (const [mode, code] of [['standalone', 80], ['partial-owner', 80], ['symlink-home', 80], ['symlink-ancestor', 80], ['permissions-changed', 80], ['unknown-owner', 81], ['unreadable-owner', 81], ['malformed-locks', 81], ['stat-error', 81], ['closed-app-server', 81], ['inherited-dead-listed', 81], ['absent-lock-no-table', 81]]) {
   for (const flags of [['--steer-or-queue', '--delivery-only', '--resume'], ['--steer-or-queue']]) {
     test(`${mode} refuses composed delivery (${flags.join(' ')}) without queue or receipt`, async t => {
       const f = await fixture(t, mode);

@@ -662,9 +662,10 @@ performs no flock probe.
 
 The kernel table lists holders visible in this host's PID namespace only; a holder
 in another PID namespace is not listed. This check covers sessions in the host's
-namespace, not cross-namespace ownership. An inherited flock may also disappear
-from this table after its original process exits while a child still holds it.
-That unlisted case permits queue fallback; Codex's own lock is the final guard
+namespace, not cross-namespace ownership. An inherited flock may remain listed with its original, now-dead PID, or disappear
+from this table after that process exits while a child still holds it. Both kernel
+views occur: a listed dead PID gives unknown (exit 81); an unlisted holder gives a
+complete no-owner inventory (exit 3). That unlisted case permits queue fallback; Codex's own lock is the final guard
 against a second writer at resume time. Codex may open the conversation read-only
 rather than accept an operation. Bridge queue acceptance alone does not prove a
 resumed writer or execution. Positive live owner proof takes precedence over

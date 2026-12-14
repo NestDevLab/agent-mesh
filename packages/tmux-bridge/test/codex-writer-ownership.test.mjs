@@ -50,12 +50,30 @@ test('tightening permissions after a real flock never proves absence', async t =
   assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: false });
 });
 
-test('an unlisted inherited real flock defers to the native Codex lock', async t => {
+for (const listed of [false, true]) {
+  test(`inherited lock with a reaped holder is ${listed ? 'unknown when listed' : 'free when unlisted'}`, async t => {
+    const f = await fixture(t);
+    if (listed) await writeFile(join(f.proc, 'locks'), await kernelLockLine(f.lock, 100));
+    // No process directory: the original holder has been reaped in both views.
+    assert.deepEqual(f.inspect(), { writers: [], complete: !listed });
+  });
+}
+
+test('real inherited flock follows the observed kernel view without skipping', async t => {
   const f = await fixture(t), holder = await holdRealFlock(t, f.lock);
   await holder.inherit();
   assertStillLocked(f.lock);
   await assert.rejects(readFile(`/proc/${holder.pid}/cmdline`), { code: 'ENOENT' });
-  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: true });
+  const table = await readFile('/proc/locks', 'utf8');
+  const expected = (await kernelLockLine(f.lock, holder.pid)).trim().split(/\s+/);
+  const listed = table.split('\n').some(line => {
+    const fields = line.trim().split(/\s+/);
+    return fields[1] === 'FLOCK' && fields[3] === 'WRITE' && fields[4] === String(holder.pid)
+      && fields[5].split(':').every((part, i) => BigInt(i < 2 ? `0x${part}` : part)
+        === BigInt(i < 2 ? `0x${expected[5].split(':')[i]}` : expected[5].split(':')[i]));
+  });
+  t.diagnostic(`reaped holder kernel entry: ${listed ? 'present' : 'absent'}`);
+  assert.deepEqual(f.inspect({ procRoot: '/proc' }), { writers: [], complete: !listed });
 });
 
 test('a replacement lock file does not inherit the previous inode owner', async t => {
