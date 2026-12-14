@@ -400,17 +400,14 @@ and membership confer no attribution. Unattributed/ambiguous facts keep the exis
 Director path; diagnostics retain per-reason counts and sixteen recent IDs, without payload.
 Existing follower coverage is unchanged; native spawn edges can improve it in a later PR.
 
-Each project retains up to 64 failed facts / 1 MiB raw UTF-8 data plus bounded error metadata,
-with sixteen retries per cycle. Cursors advance past staged failures; retry capacity causes
-backpressure before the unstored row, never discard or replay of earlier processed rows.
-Graph/adapter preparation failure defers turn facts to this queue, not the Director.
-Preparation shares two seconds; reads, ancestry and native calls share the 28-second fence.
-Native calls are admitted only when they fit the remaining budget. Full verification runs
-in CI; observation, reservation and delivery remain in the existing controller.
+Retries and overflow are isolated per item as described below. Event preparation uses
+saved collection context; stale/failed context defers turn facts rather than using the
+Director as a substitute. Native calls share the 28-second fence and require enough budget.
+Full verification runs in CI; observation and delivery remain in the existing controller.
 
-New entries baseline at the current group end (CLI add, or the first observation when no
-group was supplied). Old history stays readable. Only additive tables are used: group v1
-and schedule v3 readers still open/list; an installation without schedules ignores the file.
+New managed event entries require one lead group and baseline at the global typed-event
+end. Old history stays readable. Only additive tables are used: group v1 and schedule v3
+readers still open/list; an installation without schedules ignores the file.
 Typed events cannot come from plain chat. Local actors attest same-user authority, not
 signed process authorship. Source revision hashes the canonical follower fact; absent time
 is zero/unknown. All payloads are untrusted and confer no permission.
@@ -428,3 +425,56 @@ there is no manual reset. Schedule list/show exposes pending count, last event/r
 Use `agent-mesh group unread-events <group> --as-session <recipient>` and, after processing,
 `agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
 recipient-bound and restart-safe. Delivery is not read; read is not run completion.
+
+### Event activation safety
+
+The existing `collect()` phase writes `event-snapshot.json` before the guarded step.
+It retains only open item links and recorded parent evidence, never claims, titles or
+payloads. Run collection before guarded event processing. The step reads this reduced
+context, reports its age, and rejects missing, future, failed or stale snapshots.
+`event_snapshot_max_age` defaults to 120 seconds (strict integer 5..3600). Claims and
+responsible sessions always come from the fenced catalog. No graph/adapter process
+runs inside the event step; collection failures still leave timed schedules usable.
+
+Retries are limited to 64 facts / 1 MiB raw data **per item** (unknown attribution uses
+an explicit unresolved bucket). Sixteen retries rotate across item buckets each cycle.
+At capacity, the item is blocked with its error and source byte spans/counts/recent
+IDs. Its source cursor advances so other items in the same file continue. Future facts
+for that blocked item remain in the append-only source, without payload copies in
+overflow metadata. Once the cause is repaired and retained retries drain, the controller
+automatically replays at most sixteen source rows per cycle, stopping after 1 MiB
+(one indivisible fact may exceed that byte threshold), filters by item,
+checkpoints progress, and lifts the block when all spans drain. Typed event IDs make
+replay idempotent. Recorded-range chunk hashes and file identities detect missing, truncated, replaced
+or changed source ranges; those items stay blocked with a visible source error. Retain source
+files until recovery completes. Event faults block only event entries; timed entries of
+the same item keep running.
+
+A global preparation failure holds turn facts unread at the file cursor, reports the
+delay, and retries with the next valid snapshot. It never uses the item retry/quarantine
+quota. Ledger, deadline and PR inputs continue. An unreadable schedule registry is
+reported in the collection snapshot instead of ending the controller loop.
+
+Only an explicit operator decision may discard unrecoverable source spans:
+`session-controller.py --config <config> --accept-event-loss <project> --item <item-ref> --reason <reason>`.
+This uses the existing controller lock and guarded role-run path. It requires a recorded
+source error and nonempty reason, records the item, source metadata, operator session,
+reason and time in `accepted_event_losses`, then removes that block. Retained retries
+are preserved. Accepting source loss resets its affected file cursors to zero regardless of current length; the
+reset is recorded, so replacement files longer than the old offset also preserve new unrelated rows.
+Typed event IDs suppress duplicates; surviving legacy Director rows can be observed again.
+This command grants no authority to accept loss or activate anything.
+
+Managed event creation requires exactly one existing lead group and starts at the
+global typed-event end. Its cursor follows the item across every source group; moving
+the lead does not rebaseline it. Old/new group events coalesce into one durable run,
+with source-group references persisted and exposed in list/show and the wake message.
+Delivery still resolves the current lead and current responsible. Group acknowledgments
+and ACLs stay per group: a wake grants no membership; inaccessible source context must
+be reported as blocked, never represented as read or completed.
+
+Retry scheduling persists per-item and per-fact rotation cursors across controller saves, so repeated failures cannot monopolize the bounded retry cycle. Invalid UTF-8 source bytes use lossless JSON escapes in saved state. Overflow spans expand in both directions when an earlier retry is reattributed; diagnostic ID tails are bounded, but the original source span remains the recovery authority.
+
+Replay verifies and caches only the 64 KiB source chunks it consumes, with no reads after its shared replay budget is exhausted. Overflow proof construction reuses each observed file snapshot once per cycle and retains prior chunk evidence; it does not rehash a whole prefix for each row. Malformed interleaved rows retain their independent unresolved retries and do not block another item. Replayed QUESTION/ERROR schedule observations share normal ingestion's durable receipt/retry path.
+
+A retained retry is removed only after successful ingestion or a successful overflow checkpoint. Missing/unreadable source data leaves the original retry intact, records its source error/span/ID, and does not stop independent files or other controller inputs. Replay validates attribution field types before filtering malformed objects.

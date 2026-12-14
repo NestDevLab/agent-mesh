@@ -163,18 +163,21 @@ class TurnEvents(unittest.TestCase):
                 delivery, 'read_item', side_effect=lambda mesh, ref, remaining: self.items[ref]), patch.object(
                 delivery, 'native_transport', side_effect=lambda destination, correlation, prompt, **kw:
                     self.transport(destination, correlation, prompt)):
+            controller.collect(config, now=10)
             controller.step(config, deliver=False, now=10)
             log.write_text(json.dumps(self.fact('during-timeout')) + '\n')
             fail[0] = True
+            controller.collect(config, now=60)
             result = controller.step(config, now=60)
         saved = json.loads((self.root / 'controller.json').read_text())
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(result['schedules']['delivery']['status'], 'accepted')
         self.assertTrue(any(e['component'] == 'events' for e in result['errors']))
         project_state = saved['projects']['example']
-        self.assertEqual(len(project_state['pending_event_facts']), 1)
+        self.assertEqual(len(project_state['pending_event_facts']), 0)
+        self.assertEqual(project_state['cursors'][str(log)], 0)
         self.assertEqual(project_state.get('pending', {}), {})
-        self.assertEqual(project_state['cursors'][str(log)], len(log.read_bytes()))
+        self.assertEqual(project_state['cursors'][str(log)], 0)
 
     def test_retry_capacity_backpressures_only_unstored_row_and_survives_restart(self):
         log, project = self.observation_fixture()
@@ -184,7 +187,7 @@ class TurnEvents(unittest.TestCase):
         log.write_text(''.join(json.dumps(self.fact('bad-' + str(i))) + '\n' for i in range(65)))
         controller.observe(project, state, 11, self.catalog, {}, event_sink=self.sink, errors=errors)
         self.assertEqual(len(state['pending_event_facts']), 64)
-        self.assertLess(state['cursors'][str(log)], len(log.read_bytes()))
+        self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
         self.assertTrue(any(error.get('retry_full') for error in errors))
         state = json.loads(json.dumps(state))
         self.catalog['sessions'][1]['claims'][0]['order'] = 1
@@ -192,7 +195,8 @@ class TurnEvents(unittest.TestCase):
             controller.observe(project, state, now, self.catalog, {}, event_sink=self.sink, errors=errors)
         self.assertEqual(state['pending_event_facts'], {})
         self.assertEqual(state['cursors'][str(log)], len(log.read_bytes()))
-        self.assertEqual(len(self.events()), 65)
+        self.assertEqual(len(self.events()), 64)
+        self.assertEqual(state['blocked_event_items']['unresolved']['sources'][str(log)]['count'], 1)
 
     def test_missing_lead_and_invalid_timestamp_retry_then_repair(self):
         log, project = self.observation_fixture()
@@ -308,10 +312,12 @@ class TurnEvents(unittest.TestCase):
                 controller, 'command', side_effect=command), patch.object(
                 delivery, 'read_item', side_effect=lambda mesh, ref, remaining: self.items[ref]), patch.object(
                 delivery, 'native_transport', side_effect=transport):
+            controller.collect(config, now=60)
+            collected_reads = list(reads)
             result = controller.step(config, now=60)
         self.assertEqual(result['schedules']['delivery']['native_calls'], 2)
         self.assertLessEqual(clock[0], 28)
-        self.assertLessEqual(sum(reads), 2)
+        self.assertEqual(reads, collected_reads)
 
     def test_question_does_not_release_until_actual_correlated_end(self):
         self.observe()
@@ -618,6 +624,7 @@ class TurnEvents(unittest.TestCase):
                 delivery, 'read_item', side_effect=lambda mesh, ref, remaining: self.items[ref]), patch.object(
                 delivery, 'native_transport', side_effect=lambda destination, correlation, prompt, **kw:
                     self.transport(destination, correlation, prompt)):
+            controller.collect(config, now=10)
             controller.step(config, now=10)
             log.write_text(json.dumps(self.fact()) + '\n')
             observed = controller.step(config, now=11)

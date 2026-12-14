@@ -217,11 +217,17 @@ class ScheduleStore:
         now = time.time() if now is None else finite(now, 'clock')
         value = definition(raw, now)
         baseline = None
-        if value['trigger']['kind'] == 'event' and groups is not None:
+        if value['trigger']['kind'] == 'event' and value['kind'] == 'managed':
+            if groups is None:
+                raise ValueError('event entry requires exactly one lead group')
             from mesh_group_store import GroupActor
-            for group in groups.list_groups(GroupActor(manage=True), ledger_ref=value['item_ref']):
-                if any(link['ref'] == value['item_ref'] and link['lead'] for link in group['ledger_links']):
-                    baseline = (group['group_id'], groups.event_tail(GroupActor(manage=True), group['group_id']))
+            leads = [group for group in groups.list_groups(GroupActor(manage=True), ledger_ref=value['item_ref'])
+                     if any(link['ref'] == value['item_ref'] and link['lead'] for link in group['ledger_links'])]
+            if len(leads) != 1:
+                raise ValueError('event entry requires exactly one lead group')
+            baseline = (leads[0]['group_id'], groups.event_tail(GroupActor(manage=True)))
+        if value['trigger']['kind'] == 'event' and value['kind'] == 'managed' and baseline is None:
+            raise ValueError('event entry requires exactly one lead group')
         with self.transaction(True) as db:
             db.execute('INSERT INTO entries VALUES (?, ?, 0)', (value['id'], json.dumps(value, sort_keys=True)))
             db.execute('INSERT INTO cursors VALUES (?, ?)', (value['id'], first_due(value, now)))
@@ -436,7 +442,7 @@ class ScheduleStore:
         with self.transaction(True) as db:
             self._apply_item_states(db, states)
 
-    def pending_cycle(self, now):
+    def pending_cycle(self, now, *, excluded_entries=()):
         """One entry per step, round-robin by ID; never a priority decision."""
         if not self.path.exists():
             return None
@@ -449,7 +455,9 @@ class ScheduleStore:
             if not entries:
                 return None
             cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone()
-            names = [entry['id'] for entry in entries]
+            names = [entry['id'] for entry in entries if entry['id'] not in excluded_entries]
+            if not names:
+                return None
             identity = next((name for name in names if cursor and name > cursor[0]), names[0])
             db.execute('INSERT INTO dispatch_cursor VALUES (1,?) ON CONFLICT(id) DO UPDATE SET last_entry=excluded.last_entry', (identity,))
             raw = db.execute('SELECT definition FROM entries WHERE id=?', (identity,)).fetchone()[0]
@@ -458,6 +466,9 @@ class ScheduleStore:
                 (SELECT 1 FROM runs n WHERE n.entry_id=r.entry_id AND n.origin='timed' AND n.occurrence>r.occurrence))
                 ORDER BY created_at,run_key LIMIT 1""", (identity, now)).fetchone()
             run = dict(row)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_run_sources'").fetchone():
+                sources = db.execute('SELECT groups_json FROM event_run_sources WHERE run_key=?', (run['run_key'],)).fetchone()
+                run['source_groups'] = json.loads(sources[0]) if sources else []
         return definition(json.loads(raw), now), run
 
     def pending_reason(self, key, reason, *, suppressed=False):
@@ -550,6 +561,9 @@ class ScheduleStore:
         has_observations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone() is not None
         def present(run):
             value = dict(run)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_run_sources'").fetchone():
+                sources = db.execute('SELECT groups_json FROM event_run_sources WHERE run_key=?', (value['run_key'],)).fetchone()
+                value['source_groups'] = json.loads(sources[0]) if sources else []
             row = db.execute('SELECT * FROM confirmations WHERE run_key=?', (value['run_key'],)).fetchone() if has_confirmations else None
             value['confirmation'] = dict(row) if row else None
             observation = db.execute('SELECT * FROM observations WHERE run_key=? ORDER BY observed_at DESC,received_at DESC,event_id DESC LIMIT 1',
@@ -607,12 +621,13 @@ class ScheduleStore:
             entry_id TEXT PRIMARY KEY REFERENCES entries(id), group_id TEXT NOT NULL,
             cursor INTEGER NOT NULL, wakes INTEGER NOT NULL, pending INTEGER NOT NULL,
             last_event TEXT, reason TEXT)""")
+        db.execute("CREATE TABLE IF NOT EXISTS event_run_sources (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), groups_json TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS event_turn_ends (run_key TEXT PRIMARY KEY REFERENCES runs(run_key), event_id TEXT NOT NULL, observed_at REAL NOT NULL)")
 
     def baseline_events(self, identity, group_id, tail):
         with self.transaction(True) as db:
             self._event_tables(db)
-            db.execute('INSERT INTO event_batches VALUES (?,?,?,0,0,NULL,NULL) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor WHERE event_batches.group_id!=excluded.group_id', (identity, group_id, tail))
+            db.execute('INSERT INTO event_batches VALUES (?,?,?,0,0,NULL,NULL) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id WHERE event_batches.group_id!=excluded.group_id', (identity, group_id, tail))
 
     def record_event_end(self, key, session, event_id, now):
         with self.transaction(True) as db:
@@ -627,7 +642,7 @@ class ScheduleStore:
             self._event_tables(db)
             row, value = self._entry(db, identity)
             old = db.execute('SELECT * FROM event_batches WHERE entry_id=?', (identity,)).fetchone()
-            cursor = old['cursor'] if old and old['group_id'] == group_id else 0
+            cursor = old['cursor'] if old else 0
             window = value.get('event_window_seconds', 3600)
             wakes, first = db.execute("SELECT count(*),min(created_at) FROM runs WHERE entry_id=? AND origin='event' AND created_at>?", (identity, now - window)).fetchone()
             events = [event for event in events if event['event']['item_ref'] == value['item_ref']]
@@ -651,6 +666,7 @@ class ScheduleStore:
                 end = pending[-1]['seq']
                 key = self._create_run(db, value, now, ['event', group_id, cursor, end], now)
                 db.execute("UPDATE runs SET origin='event' WHERE run_key=?", (key,))
+                db.execute('INSERT OR IGNORE INTO event_run_sources VALUES (?,?)', (key, json.dumps(sorted({e['group_id'] for e in pending}))))
                 cursor, wakes, remaining = end, wakes + 1, remaining - len(pending)
             last = last_event or (json.dumps(events[-1]['event'], sort_keys=True) if events else (old['last_event'] if old else None))
             db.execute('INSERT INTO event_batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor,wakes=excluded.wakes,pending=excluded.pending,last_event=excluded.last_event,reason=excluded.reason',

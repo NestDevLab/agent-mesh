@@ -68,6 +68,7 @@ python3 test/session-controller.test.py
 python3 test/mesh-schedules.test.py
 python3 test/mesh-schedule-delivery.test.py
 python3 test/turn-events.test.py
+python3 test/event-safety.test.py
 python3 test/owner-notify.test.py
 python3 test/agent-watch-search.test.py
 scripts/socket-isolation-test.sh
