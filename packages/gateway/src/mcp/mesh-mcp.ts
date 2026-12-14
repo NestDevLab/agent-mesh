@@ -1,5 +1,6 @@
+import { taskOutcome, type TaskOutcome } from "./task-outcome.js";
 import { SessionSelectorError } from "../adapters/agent-session-provider.js";
-import { sessionDelivery, isSessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
+import { type SessionDelivery } from "../schema/session-delivery.js";
 import { MeshReadError } from "./mesh-read-error.js";
 import { isPlexusServicePrincipal, PLEXUS_GRAPH_TOOLS, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
 import type { PlexusReadAccess } from "./plexus-access.js";
@@ -1052,157 +1053,51 @@ export async function executeMeshTask(
   const transportAdapterId = task.session_id === undefined ? "tmux-transport" : "agent-session-transport";
   const transport = [...submitted.deliveries].reverse()
     .find((delivery) => delivery.adapter_id === transportAdapterId);
-  if (task.session_mode === "fresh" && options.bindSession !== undefined) {
-    for (const event of await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id })) {
-      const details = event.details.adapter_details as Record<string, unknown> | undefined;
-      if (event.details.adapter_id === transportAdapterId && details?.correlation_id === task.task_id && typeof details.resolved_session_id === "string") await options.bindSession(details.resolved_session_id);
-    }
-  }
-  const audits = await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id });
-  const adapter = [...audits].reverse().find(event => event.details.adapter_id === transportAdapterId &&
-    (event.details.adapter_details as Record<string, unknown> | undefined)?.correlation_id === task.task_id)?.details.adapter_details as Record<string, unknown> | undefined;
-  const state = transport?.status;
-  const receipt = isSessionDelivery(adapter?.delivery) ? adapter.delivery
-    : state === "delivered" || state === "read" ? sessionDelivery("delivered", "transport_delivered", true)
-    : state === "queued" || state === "waiting_capacity" ? sessionDelivery("queued", "transport_queued", false)
-    : state === "stubbed" || state === "expired" || state === "refused" ? sessionDelivery("refused", "transport_unavailable", false)
-    : sessionDelivery("unknown", "transport_failure", "unknown");
-  await options.recordDelivery?.(receipt);
-  if (typeof adapter?.result_error_code === "string" && isResultErrorCode(adapter.result_error_code)) {
-    const code = adapter.result_error_code;
-    throw new MeshTaskExecutionError(code, resultErrorMessage(code) +
-      (code === "result_timeout" ? " Do not resend; delivery evidence is retained." : ""));
-  }
-  if (["accepted", "queued", "unknown"].includes(receipt.state)) {
-    // Collection and delivery are independent; the coordinator closes receipt-only tasks.
-    if (adapter?.delivery !== undefined || state === "queued" || state === "waiting_capacity") return { delivery: receipt };
-  }
-  if (receipt.state === "refused" || transport === undefined || !["delivered", "read"].includes(transport.status)) {
-    const freshFailure = task.session_mode === "fresh"
-      ? await freshSessionFailure(gateway, task.message_id, transportAdapterId) : undefined;
-    if (freshFailure !== undefined) throw new MeshTaskExecutionError(freshFailure, freshSessionFailureMessage(freshFailure));
-    if (receipt.state === "refused" && adapter?.delivery !== undefined) return { delivery: receipt };
-    throw new MeshTaskExecutionError("transport_failure", `Agent transport did not deliver the request: ${transport?.status ?? "missing"}.`);
-  }
   const deadline = Date.now() + (options.resultWaitMs ?? 2_000);
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let observedEmpty = false;
-  let observedUncorrelated = false;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let outcome: TaskOutcome;
+  let bound: string | undefined;
+  let recorded: string | undefined;
   do {
-    const audits = await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id });
-    for (const event of [...audits].reverse()) {
-      const details = event.details.adapter_details;
-      if (typeof details !== "object" || details === null) continue;
-      const adapter = details as Record<string, unknown>;
-      if (event.details.adapter_id !== transportAdapterId) continue;
-      if (adapter.correlation_id !== task.task_id) {
-        if (typeof adapter.reply === "string" || typeof adapter.result_error_code === "string") observedUncorrelated = true;
-        continue;
-      }
-      if (typeof adapter.result_error_code === "string") {
-        const code = adapter.result_error_code;
-        if (isResultErrorCode(code)) {
-          throw new MeshTaskExecutionError(code, (typeof adapter.result_error === "string" ? adapter.result_error : resultErrorMessage(code)) + (code === "result_timeout" ? " Do not resend; delivery evidence is retained." : ""));
-        }
-      }
-      if (typeof adapter.reply === "string") {
-        if (adapter.reply.trim().length === 0) {
-          observedEmpty = true;
-          continue;
-        }
-        if (adapter.reply.length > 131_072) throw new MeshTaskExecutionError("result_too_large", "Agent result exceeds the MCP task result limit.");
-        await options.recordDelivery?.(sessionDelivery("read", "correlated_result", true, false, "correlated_processing"));
-        return { text: adapter.reply, artifacts: [] };
-      }
+    outcome = await readTaskOutcome(gateway, task, transport?.status) ?? taskOutcome({ status: transport?.status, timestamp: task.created_at });
+    if (task.session_mode === "fresh" && outcome.sessionId !== undefined && outcome.sessionId !== bound) {
+      await options.bindSession?.(outcome.sessionId);
+      bound = outcome.sessionId;
     }
-    if (Date.now() >= deadline) break;
+    const receipt = JSON.stringify(outcome.delivery);
+    if (receipt !== recorded) { await options.recordDelivery?.(outcome.delivery); recorded = receipt; }
+    if (!outcome.pendingResult || Date.now() >= deadline) return outcome;
     await sleep(Math.min(options.resultPollMs ?? 50, Math.max(1, deadline - Date.now())));
   } while (true);
-  if (observedUncorrelated) throw new MeshTaskExecutionError("result_uncorrelated", "Agent output was produced with a correlation ID that does not match the task.");
-  if (observedEmpty) throw new MeshTaskExecutionError("result_no_output", "Agent produced no textual result for the correlated task.");
-  throw new MeshTaskExecutionError("result_timeout", "The result collector did not persist a correlated result before the grace period expired. Do not resend; delivery evidence is retained.");
 }
 
-/** Read durable evidence only. Never submits or redispatches an envelope. */
-export async function recoverMeshTask(gateway: MeshMcpGateway, task: MeshTaskRecord) {
+async function readTaskOutcome(gateway: MeshMcpGateway, task: MeshTaskRecord, fallbackStatus?: string): Promise<TaskOutcome | undefined> {
   const adapterId = task.session_id === undefined ? "tmux-transport" : "agent-session-transport";
-  let receiptOnly: { delivery: SessionDelivery; sessionId?: string } | undefined;
-  for (const event of [...await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id })].reverse()) {
-    const details = event.details.adapter_details as Record<string, unknown> | undefined;
-    if (event.details.adapter_id === adapterId && details?.correlation_id === task.task_id &&
-        isSessionDelivery(details.delivery) && !(typeof details.reply === "string" && details.reply.trim())) {
-      receiptOnly ??= { delivery: details.delivery, ...(typeof details.resolved_session_id === "string" ? { sessionId: details.resolved_session_id } : {}) };
-    }
-    if (event.details.adapter_id === adapterId && details?.correlation_id === task.task_id &&
-        typeof details.reply === "string" && details.reply.trim() && details.reply.length <= 131_072) {
-      return { text: details.reply, delivery: sessionDelivery("read", "durable_correlated_result", true, false, "correlated_processing"),
-        ...(typeof details.resolved_session_id === "string" ? { sessionId: details.resolved_session_id } : {}) };
-    }
+  const audits = [...await gateway.listAudit({ type: "delivery.updated", message_id: task.message_id })].reverse();
+  const matching = audits.filter(event => event.details.adapter_id === adapterId &&
+    (event.details.adapter_details as Record<string, unknown> | undefined)?.correlation_id === task.task_id);
+  const event = matching.find(event => {
+    const reply = (event.details.adapter_details as Record<string, unknown>).reply;
+    return typeof reply === "string" && reply.trim();
+  }) ?? matching[0];
+  if (event === undefined) {
+    if (fallbackStatus === undefined) return undefined;
+    const uncorrelated = audits.some(event => {
+      const details = event.details.adapter_details as Record<string, unknown> | undefined;
+      return event.details.adapter_id === adapterId && (typeof details?.reply === "string" || typeof details?.result_error_code === "string");
+    });
+    const collecting = uncorrelated && ["delivered", "read"].includes(fallbackStatus);
+    return { ...taskOutcome({ status: fallbackStatus, timestamp: task.created_at,
+      ...(collecting ? { result_error_code: "result_uncorrelated" } : {}) }), ...(collecting ? { pendingResult: true } : {}) };
   }
-  return receiptOnly;
+  const record = event.details.adapter_details as Record<string, unknown>;
+  return taskOutcome({ ...record, status: event.details.status ?? fallbackStatus,
+    timestamp: event.created_at ?? task.created_at, native_id: record.resolved_session_id });
 }
 
-type ResultErrorCode = "result_no_output" | "result_uncorrelated" | "result_parsing_failure" | "result_timeout";
-type FreshSessionFailureCode =
-  | "fresh_session_unsupported"
-  | "fresh_session_workspace_unauthorized"
-  | "fresh_session_create_failed";
-type ExecutionErrorCode = ResultErrorCode | FreshSessionFailureCode | "delivery_uncertain" | "transport_failure" | "result_too_large";
-
-const FRESH_SESSION_FAILURES: readonly string[] = [
-  "fresh_session_unsupported",
-  "fresh_session_workspace_unauthorized",
-  "fresh_session_create_failed"
-];
-
-async function freshSessionFailure(
-  gateway: MeshMcpGateway,
-  messageId: string,
-  adapterId: string
-): Promise<FreshSessionFailureCode | undefined> {
-  const audits = await gateway.listAudit({ type: "delivery.updated", message_id: messageId });
-  for (const event of [...audits].reverse()) {
-    if (event.details.adapter_id !== adapterId) continue;
-    const details = event.details.adapter_details;
-    if (typeof details !== "object" || details === null) continue;
-    const reason = (details as Record<string, unknown>).reason;
-    if (typeof reason === "string" && FRESH_SESSION_FAILURES.includes(reason)) return reason as FreshSessionFailureCode;
-    return undefined;
-  }
-  return undefined;
-}
-
-function freshSessionFailureMessage(code: FreshSessionFailureCode): string {
-  const messages: Record<FreshSessionFailureCode, string> = {
-    fresh_session_unsupported: "The agent provider does not support fresh session creation.",
-    fresh_session_workspace_unauthorized: "Fresh session creation is not configured for the task workspace.",
-    fresh_session_create_failed: "The provider session could not be created; no other session was used."
-  };
-  return messages[code];
-}
-
-class MeshTaskExecutionError extends Error {
-  readonly code: ExecutionErrorCode;
-
-  constructor(code: ExecutionErrorCode, message: string) {
-    super(message);
-    this.name = "MeshTaskExecutionError";
-    this.code = code;
-  }
-}
-
-function isResultErrorCode(value: string): value is ResultErrorCode {
-  return ["result_no_output", "result_uncorrelated", "result_parsing_failure", "result_timeout"].includes(value);
-}
-
-function resultErrorMessage(code: ResultErrorCode): string {
-  const messages: Record<ResultErrorCode, string> = {
-    result_no_output: "Agent produced no textual result.",
-    result_uncorrelated: "Agent output was produced but did not match the task correlation ID.",
-    result_parsing_failure: "Agent output was correlated but could not be parsed.",
-    result_timeout: "Agent result collection timed out."
-  };
-  return messages[code];
+/** Only reads correlated durable records; never submits or redispatches. */
+export function recoverMeshTask(gateway: MeshMcpGateway, task: MeshTaskRecord) {
+  return readTaskOutcome(gateway, task);
 }
 
 async function sessionLookup<T>(read: () => Promise<T | undefined>): Promise<T> {

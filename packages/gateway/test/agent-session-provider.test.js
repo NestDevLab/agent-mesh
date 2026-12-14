@@ -4,7 +4,8 @@ import test from "node:test";
 
 import "./ts-extension-resolver.mjs";
 
-const { AgentSessionRegistry, ShellAgentSessionProvider } = await import(
+const { CompatibleNativeProvider: ShellAgentSessionProvider } = await import("./fixtures/compatible-native-provider.mjs");
+const { AgentSessionRegistry } = await import(
   "../src/adapters/agent-session-provider.ts"
 );
 

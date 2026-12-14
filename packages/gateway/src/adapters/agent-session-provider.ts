@@ -12,6 +12,7 @@ import type { TmuxSendResult } from "./tmux-transport-adapter.js";
 
 type LocalCheck = { candidates: string[]; checkpoint?: Record<string, unknown> };
 type LocalCheckEntry = { checkpoint?: Record<string, unknown>; pending?: Promise<LocalCheck> };
+const NATIVE_BRIDGES = new WeakMap<ShellRun, Map<string, Promise<boolean>>>();
 const COMPLETE_LOCAL_CHECKS = new WeakMap<ShellRun, Map<string, LocalCheckEntry>>();
 
 export class SessionSelectorError extends Error {
@@ -913,7 +914,25 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     return this.cloudSessions.get(input.workspaceId)?.has(sessionId) === true ? sessionId : undefined;
   }
 
+  private async nativeBridgeMismatch(): Promise<TmuxSendResult | undefined> {
+    const path = this.agentNativeCallPath;
+    const checks = NATIVE_BRIDGES.get(this.run) ?? new Map<string, Promise<boolean>>();
+    NATIVE_BRIDGES.set(this.run, checks);
+    let pending = path === undefined ? undefined : checks.get(path);
+    if (pending === undefined && path !== undefined) {
+      pending = Promise.resolve().then(() => this.run(process.execPath, [path, "--help"], { env: { ...processEnv }, timeoutMs: 5_000 }))
+        .then(result => result.code === 0 && typeof result.stdout === "string" && result.stdout.includes("--receipt-exit-code"), () => false);
+      checks.set(path, pending);
+    }
+    if (pending !== undefined && await pending) return undefined;
+    if (path !== undefined && checks.get(path) === pending) checks.delete(path);
+    return { ok: false, error: "Native bridge version mismatch. Install the gateway and configured bridge from the same release; --receipt-exit-code is required.",
+      delivery: sessionDelivery("refused", "bridge_version_mismatch", false) };
+  }
+
   private async sendToCloudSession(input: AgentSessionSendInput, sessionId: string): Promise<TmuxSendResult> {
+    const mismatch = await this.nativeBridgeMismatch();
+    if (mismatch !== undefined) return mismatch;
     if (input.correlationId === undefined) {
       return { ok: false, error: "A correlation ID is required for a cloud session call." };
     }
@@ -950,6 +969,8 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
 
   private async nativeSessionCall(input: AgentSessionSendInput): Promise<TmuxSendResult | undefined> {
     if (this.agentNativeCallPath === undefined) return undefined;
+    const mismatch = await this.nativeBridgeMismatch();
+    if (mismatch !== undefined) return mismatch;
     if (input.correlationId === undefined) {
       return { ok: false, error: "A correlation ID is required for an active Codex session call." };
     }

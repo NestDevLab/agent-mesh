@@ -1,4 +1,5 @@
-import { isSessionDelivery, sessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
+import { taskOutcome, type TaskOutcome } from "./task-outcome.js";
+import { sessionDelivery } from "../schema/session-delivery.js";
 import { isAbsolute, resolve } from "node:path";
 import { request } from "node:http";
 import type { MeshTaskRecord } from "./mesh-task-store.js";
@@ -69,7 +70,7 @@ export class WorkspaceWorkerRouter {
       await hooks.recordDelivery?.(sessionDelivery("unknown", "worker_interrupted", "unknown"));
       throw error;
     }
-    let result: ReturnType<WorkspaceWorkerRouter["receipt"]>;
+    let result: TaskOutcome;
     try { result = this.receipt(task, route, reply); }
     catch (error) {
       await hooks.recordDelivery?.(sessionDelivery("unknown", "worker_response_uncorrelated", "unknown"));
@@ -77,21 +78,20 @@ export class WorkspaceWorkerRouter {
     }
     await hooks.recordDelivery?.(result.delivery);
     if (typeof reply.sessionId === "string") await hooks.bindSession(reply.sessionId);
-    if (typeof reply.error === "string" && !(isSessionDelivery(reply.delivery) && reply.error.startsWith("delivery_receipt_only:"))) throw new WorkspaceWorkerError(reply.error.split(":")[0]!, reply.error);
     return result;
   }
 
-  private receipt(task: MeshTaskRecord, route: WorkspaceWorkerRoute, reply: Record<string, unknown>): { text?: string; delivery: SessionDelivery; sessionId?: string } {
+  private receipt(task: MeshTaskRecord, route: WorkspaceWorkerRoute, reply: Record<string, unknown>): TaskOutcome {
     if (reply.taskId !== task.task_id || reply.accessMode !== task.access_mode || reply.workerId !== route.id) throw new WorkspaceWorkerError("worker_response_uncorrelated", "Uncorrelated workspace worker response.");
-    const text = typeof reply.text === "string" && reply.text.trim() ? reply.text : undefined;
-    const delivery = isSessionDelivery(reply.delivery) ? reply.delivery : text !== undefined
-      ? sessionDelivery("read", "worker_correlated_result", true, false, "correlated_processing")
-      : sessionDelivery("unknown", "legacy_worker_no_evidence", "unknown");
-    return { ...(text === undefined ? {} : { text }), delivery,
-      ...(typeof reply.sessionId === "string" && /^[0-9a-f-]{36}$/.test(reply.sessionId) ? { sessionId: reply.sessionId } : {}) };
+    const outcome = taskOutcome({ ...reply, reply: reply.text, native_id: reply.sessionId, timestamp: task.created_at });
+    // Admission rejections have no durable execution receipt or native session binding.
+    if (reply.delivery === undefined && reply.sessionId === undefined && outcome.error !== undefined) {
+      throw new WorkspaceWorkerError(outcome.error.code, outcome.error.message);
+    }
+    return outcome;
   }
 
-  async recover(task: MeshTaskRecord): Promise<{ text?: string; delivery: SessionDelivery; sessionId?: string } | undefined> {
+  async recover(task: MeshTaskRecord): Promise<TaskOutcome | undefined> {
     const route = this.routes.find(r => r.id === task.worker_id && r.principalId === task.principal_id && r.agentId === task.target_agent_id && r.workspaceId === task.workspace_id && r.accessMode === task.access_mode);
     if (route === undefined) return undefined;
     try {

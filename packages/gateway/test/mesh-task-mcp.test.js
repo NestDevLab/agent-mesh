@@ -280,7 +280,9 @@ test("executeMeshTask selects the latest terminal delivery and audit reply", asy
       return [{ type: "delivery.updated", details: { adapter_id: "tmux-transport", adapter_details: { correlation_id: task.task_id, reply: "Codex result" } } }];
     }
   };
-  assert.deepEqual(await executeMeshTask(gateway, task), { text: "Codex result", artifacts: [] });
+  const outcome = await executeMeshTask(gateway, task);
+  assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "Codex result", artifacts: [] });
+  assert.equal(outcome.status, "completed");
 });
 
 test("executeMeshTask targets the session adapter and preserves session metadata", async () => {
@@ -303,7 +305,9 @@ test("executeMeshTask targets the session adapter and preserves session metadata
       } } }];
     }
   };
-  assert.deepEqual(await executeMeshTask(gateway, task), { text: "SESSION_RESULT_OK", artifacts: [] });
+  const outcome = await executeMeshTask(gateway, task);
+  assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "SESSION_RESULT_OK", artifacts: [] });
+  assert.equal(outcome.status, "completed");
 });
 
 function executionTask() {
@@ -360,19 +364,16 @@ test("executeMeshTask distinguishes empty, uncorrelated, parsing, timeout, and t
   const cases = [
     [correlated({ correlation_id: task.task_id, reply: "" }), "result_no_output"],
     [correlated({ correlation_id: "mesh_task_wrong", reply: "wrong task" }), "result_uncorrelated"],
+    [correlated({ correlation_id: "mesh_task_wrong", result_error_code: "result_timeout" }), "result_uncorrelated"],
     [correlated({ correlation_id: task.task_id, result_error_code: "result_parsing_failure", result_error: "bad markers" }), "result_parsing_failure"],
     [[], "result_timeout"]
   ];
   for (const [audits, code] of cases) {
-    await assert.rejects(
-      executeMeshTask(executionGateway(task, async () => audits), task, () => new Date(), { resultWaitMs: 0 }),
-      (error) => error.code === code
-    );
+    const outcome = await executeMeshTask(executionGateway(task, async () => audits), task, () => new Date(), { resultWaitMs: 0 });
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.error.code, code);
   }
-  await assert.rejects(
-    executeMeshTask(executionGateway(task, async () => [], { adapter_id: "tmux-transport", status: "failed" }), task),
-    (error) => error.code === "transport_failure"
-  );
+  assert.equal((await executeMeshTask(executionGateway(task, async () => [], { adapter_id: "tmux-transport", status: "failed" }), task)).error.code, "transport_failure");
 });
 
 test("coordinator persists a typed result error instead of generic agent_execution_failed", async () => {

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import "./ts-extension-resolver.mjs";
 
-const { ShellAgentSessionProvider, AgentSessionRegistry } = await import("../src/adapters/agent-session-provider.ts");
+const { CompatibleNativeProvider: ShellAgentSessionProvider } = await import("./fixtures/compatible-native-provider.mjs");
+const { AgentSessionRegistry } = await import("../src/adapters/agent-session-provider.ts");
 const { MeshMcpFacade, FixedWindowMeshMcpRateLimiter, executeMeshTask, publicTask } = await import("../src/mcp/mesh-mcp.ts");
 const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
 const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
@@ -122,7 +123,7 @@ test("a correlated result proves read while a result timeout preserves delivery"
   await executeMeshTask(gateway, task, () => new Date(), { recordDelivery: async d => updates.push(d) });
   assert.equal(updates.at(-1).state, "read");
   gateway.listAudit = async () => [{ details: { adapter_id: "agent-session-transport", adapter_details: { correlation_id: task.task_id, result_error_code: "result_timeout" } } }];
-  await assert.rejects(executeMeshTask(gateway, task, () => new Date(), { recordDelivery: async d => updates.push(d) }), { code: "result_timeout" });
+  assert.equal((await executeMeshTask(gateway, task, () => new Date(), { recordDelivery: async d => updates.push(d) })).error.code, "result_timeout");
   assert.equal(updates.at(-1).state, "delivered");
 });
 

@@ -511,7 +511,9 @@ test("a sessionless task without fresh keeps the static transport path", async (
     const task = { ...created.task, task_id: "mesh_task_static" };
     assert.equal(task.session_id, undefined);
     assert.equal(task.session_mode, undefined);
-    assert.deepEqual(await executeMeshTask(gateway, task), { text: "static", artifacts: [] });
+    const outcome = await executeMeshTask(gateway, task);
+    assert.deepEqual({ text: outcome.text, artifacts: outcome.artifacts }, { text: "static", artifacts: [] });
+    assert.equal(outcome.status, "completed");
     assert.equal(envelope.metadata.session_id, undefined);
     assert.equal(envelope.metadata.session_mode, undefined);
   } finally { await rm(stateDir, { recursive: true, force: true }); }

@@ -636,6 +636,16 @@ same terminal outcomes on restart without executing again. An interrupted gatewa
 admission alone proves no send and becomes uncertain. Task and maintenance drain
 counts therefore return to zero when receipt processing finishes.
 
+One pure `taskOutcome` function classifies correlated durable records for live
+gateway execution, audit recovery, and broker execute/recover. It retains delivery,
+collector errors and a verified native ID together; the coordinator only persists
+that normalized outcome. `waiting_capacity` without a structured receipt is
+reconstructed as queued. `delivery_receipt_only` is a compatibility message, never
+a collector error. The live collector may wait for a result; recovery never sends.
+The outcome table checks complete terminal-record parity for both routes, including
+all collector codes and fresh native identity. No duplicate classification runs
+in the recovery path.
+
 Before closing a working task after restart, the coordinator reads durable,
 exactly correlated delivery audits or the broker journal through `/recover`.
 A saved reply, delivery `read`, native fresh-session binding and task completion
@@ -660,6 +670,15 @@ old queued/refused/error responses. The read-only recovery RPC is scoped by the
 same worker grant and request identity, has a five-second timeout and does not
 write a new journal entry. An uncertain capacity dispatch also closes its queue
 item and retains the claim, so draining it cannot send again.
+
+The gateway and bridge must come from the same release, including upgrade and
+rollback. Before the first native send, the gateway runs only the configured
+helper's `--help` and requires it to list `--receipt-exit-code`. The probe does
+not address a session. A successful capability check is shared/cached per process
+and helper path; failed checks are not cached. A missing/unsupported helper is
+refused with `bridge_version_mismatch`, attempted false, and an operator message
+to install the matching gateway/bridge release. There is no legacy protocol
+selection or retry of a native send.
 
 The gateway opts into `--receipt-exit-code` on native calls. The bridge then
 signals a transport receipt with exit 83 and
