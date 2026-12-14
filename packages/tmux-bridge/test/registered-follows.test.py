@@ -214,6 +214,38 @@ class Follows(unittest.TestCase):
         self.assertEqual(listed[0]['event']['receipt_reason'],'responsible-resumed')
         self.assertEqual(self.b.store.show('events')['latest_run']['attempts'],0)
 
+    def test_missing_typed_batch_stays_pending_without_transport(self):
+        from mesh_group_store import GroupStore
+        self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
+        self.b.observe();self.b.observe(self.b.fact('second'))
+        self.b.reserve(11)
+        _,config=self.s.config();self.s.context(config,11)
+        # Obtain the actual persisted IDs rather than relying on fixture default names.
+        complete=[row['event'] for row in self.b.events()]
+        self.assertEqual(len(complete),2)
+        for batch in ([],complete[:1]):
+            with self.subTest(found=len(batch)),patch.object(GroupStore,'event_batch',return_value=batch), \
+                 patch('mesh_schedule_dispatch.native_transport',side_effect=AssertionError('unexpected transport')):
+                report=self.s.cycle(config,12)
+                self.assertEqual(report['schedules']['delivery']['status'],'pending')
+                self.assertIn('typed result batch incomplete',report['schedules']['delivery']['reason'])
+                self.assertEqual(self.b.store.show('events')['latest_run']['state'],'pending')
+                self.assertEqual(self.b.store.show('events')['latest_run']['attempts'],0)
+
+    def test_delivery_preserves_an_existing_receipt_reason(self):
+        from mesh_group_store import GroupStore
+        self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
+        self.b.observe();self.b.reserve(11)
+        event=self.b.events()[0]['event']
+        self.b.groups.event_receipt(GroupActor(manage=True),event['event_id'],'child-resumed')
+        _,config=self.s.config();self.s.context(config,11)
+        path=self.b.root/'event-snapshot.json';snapshot=c.read(path)
+        snapshot.update(parents={self.child:[self.owner]},activity={self.owner:{'last_started':event['time']+1}});c.save(path,snapshot)
+        with patch.object(GroupStore,'event_receipt',side_effect=AssertionError('receipt rewritten')):
+            report=self.s.cycle(config,12)
+        self.assertEqual(report['schedules']['delivery']['status'],'suppressed')
+        self.assertEqual(self.b.events()[0]['event']['receipt_reason'],'child-resumed')
+
     def test_bridge_end_restarts_settling_in_the_actual_scan(self):
         self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
         at=datetime.fromtimestamp(100,timezone.utc).isoformat()
@@ -286,11 +318,16 @@ class Follows(unittest.TestCase):
         self.s.context(config,10)
         path=self.b.root/'event-snapshot.json';snapshot=c.read(path);snapshot['error']='down';c.save(path,snapshot)
         self.s.cycle(config,10,deliver=False)
-        with log.open('a') as output:output.write(json.dumps(self.b.fact('new',ref=other,kind='QUESTION'))+'\n')
+        with log.open('ab') as output:
+            output.write(b'{broken\n[]\n\xff\n')
+            output.write((json.dumps(self.b.fact('new',ref=other,kind='QUESTION'))+'\n').encode())
         self.s.context(config,11);self.s.cycle(config,11,deliver=False)
         pending=c.read(config['state'])['projects']['example']['pending']
         self.assertEqual(len(pending),1)
         self.assertEqual(next(iter(pending.values()))['value']['event_id'],'new')
+        retries=c.read(config['state'])['projects']['example']['pending_event_facts']
+        self.assertEqual(len(retries),3)
+        self.assertIn(b'\xff\n',[row['raw'].encode('utf-8','surrogateescape') for row in retries.values()])
 
     def test_follower_collection_failure_becomes_durable_snapshot_error(self):
         _, config = self.s.config()

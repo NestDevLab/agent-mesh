@@ -429,7 +429,7 @@ def observe(project, state, now, catalog=None, snapshots=None, *, schedule_store
                         errors.append({'component': 'events', 'delay': str(error), 'source': filename, 'offset': offset})
                     break
                 except Exception as error:
-                    if bootstrap and not selected_bootstrap:
+                    if bootstrap and offset < bootstraps[filename] and not selected_bootstrap:
                         continue
                     retry_fact(line.decode('utf-8', 'surrogateescape'), str(path), pattern_state['shared'], offset, scope, error)
                     continue
@@ -670,7 +670,14 @@ def step(config, deliver=True, now=None):
         if type(settle) is not int or not 0 <= settle <= 3600 or type(maximum) is not int or not 1 <= maximum <= 86400:
             raise ValueError('invalid event wait limits')
         events = []
-        for event in groups.event_batch(GroupActor(manage=True), run.get('event_ids', [])):
+        expected = set(run.get('event_ids', []))
+        batch = groups.event_batch(GroupActor(manage=True), list(expected))
+        missing = expected - {event['event_id'] for event in batch}
+        if missing:
+            return f'typed result batch incomplete: {len(missing)} missing'
+        for event in batch:
+            if event['receipt']:
+                continue
             identity = event['event_id']
             receipt, _ = result_policy(event, activity, owners, parents, relations, now, settle, maximum)
             if receipt:
