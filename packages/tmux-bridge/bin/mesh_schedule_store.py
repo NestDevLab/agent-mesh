@@ -656,4 +656,3 @@ class ScheduleStore:
             db.execute('INSERT INTO event_batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(entry_id) DO UPDATE SET group_id=excluded.group_id,cursor=excluded.cursor,wakes=excluded.wakes,pending=excluded.pending,last_event=excluded.last_event,reason=excluded.reason',
                        (identity, group_id, cursor, wakes, remaining, last, reason))
             return key
-
