@@ -93,6 +93,35 @@ class TurnEvents(unittest.TestCase):
         self.assertEqual(len(self.reserve()), 1)
         self.assertEqual(self.reserve(), [])
 
+    def test_replay_preserves_original_event_after_responsibility_change(self):
+        self.observe()
+        original = self.events()[0]['event']
+        self.catalog['sessions'][0]['claims'] = [{
+            'id': 'new-owner', 'role': 'responsible', 'itemRef': ITEM,
+            'status': 'active', 'session': WORKER, 'order': 1}]
+        self.catalog['sessions'][1]['claims'] = []
+        self.graph['links'] = []
+        self.state = {}
+        self.observe()
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.events()[0]['event'], original)
+        self.assertFalse(original['receipt'])
+        self.assertEqual(len(self.reserve()), 1)
+        with self.assertRaises(ValueError):
+            self.observe(self.fact(body='Changed source data'))
+
+    def test_ended_parent_edge_never_attributes_or_wakes(self):
+        self.graph['nodes'] = [
+            {'id': 'parent', 'agent': 'codex', 'runtimeUuid': WORKER.split(':')[1]},
+            {'id': 'child', 'agent': 'codex', 'runtimeUuid': SECOND.split(':')[1]}]
+        self.graph['edges'] = [{'type': 'spawned-by', 'from': 'parent', 'to': 'child',
+                                'endedAt': '2026-01-01T00:00:00Z'}]
+        self.catalog['sessions'][2]['claims'] = []
+        self.assertEqual(attribution(SECOND, self.catalog, self.graph, {ITEM}), (None, 'unattributed'))
+        self.observe(self.fact(ref=SECOND))
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.reserve(), [])
+
     def test_crash_after_reservation_before_delivery(self):
         self.observe()
         key = self.reserve()[0]
@@ -283,6 +312,38 @@ class TurnEvents(unittest.TestCase):
         controller.observe(project, state, 11, self.catalog, {}, event_sink=sink)
         self.assertEqual(len(self.events()), 1)
         self.assertEqual(state.get('pending', {}), {})
+
+    def test_controller_cycles_append_reserve_then_fake_delivery(self):
+        import mesh_schedule_dispatch as delivery
+        log = self.root / 'facts.jsonl'
+        log.write_text('')
+        (self.root / 'director.json').write_text('{}')
+        (self.root / 'mode').write_text('codex')
+        config = {**self.config, 'state': str(self.root / 'controller.json'),
+                  'mode_file': str(self.root / 'mode'), 'schedule_state': str(self.store.root),
+                  'groups_state': str(self.groups.state_dir), 'projects': [{
+                    'id': 'example', 'event_files': [str(log)], 'director_state': str(self.root / 'director.json')}]}
+        def command(argv, **kwargs):
+            if 'catalog' in argv:
+                return json.dumps(self.catalog)
+            if 'adapters' in argv:
+                return json.dumps({'adapters': [{'scheme': 'work'}]})
+            if 'show' in argv:
+                return json.dumps(self.graph)
+            raise AssertionError('unexpected command')
+        with patch.object(controller, 'command', side_effect=command), patch.object(
+                delivery, 'read_item', side_effect=lambda mesh, ref, remaining: self.items[ref]), patch.object(
+                delivery, 'native_transport', side_effect=lambda destination, correlation, prompt, **kw:
+                    self.transport(destination, correlation, prompt)):
+            controller.step(config, now=10)
+            log.write_text(json.dumps(self.fact()) + '\n')
+            observed = controller.step(config, now=11)
+            self.assertEqual(len(observed['events']['reserved']), 1)
+            self.assertEqual(len(self.calls), 0)
+            controller.step(config, now=12)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], FIRST)
+        self.assertEqual(len(self.events()), 1)
 
     def test_no_entry_preserves_old_controller_observation(self):
         self.store.change('events', 'remove')

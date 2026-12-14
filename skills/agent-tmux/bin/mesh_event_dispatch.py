@@ -21,6 +21,9 @@ def identities(catalog, graph):
     """Use recorded native launch/edge ancestry only, one level at resolution."""
     nodes, parents = {}, {}
     sessions = {row['sessionId'] for row in catalog['sessions']}
+    aliases = {}
+    for sid in sessions:
+        aliases.setdefault(sid.split(':', 1)[1], set()).add(sid)
     for node in graph.get('nodes', []):
         cloud = node.get('cloudIdentity')
         ref = ':'.join(str(cloud[k]) for k in ('provider', 'accountScope', 'nativeId')) if cloud else (
@@ -30,17 +33,17 @@ def identities(catalog, graph):
         nodes[node['id']] = ref
         for launch in node.get('launches', []):
             if launch.get('kind') == 'spawn' and launch.get('caller'):
-                matches = {sid for sid in sessions if sid == launch['caller'] or sid.split(':', 1)[1] == launch['caller']}
+                matches = {launch['caller']} if launch['caller'] in sessions else aliases.get(launch['caller'], set())
                 parents.setdefault(ref, set()).update(matches)
     for edge in graph.get('edges', []):
-        if edge.get('type') == 'spawned-by' and not edge.get('until'):
+        if edge.get('type') == 'spawned-by' and not edge.get('until') and not edge.get('endedAt'):
             child, parent = nodes.get(edge['to']), nodes.get(edge['from'])
             if child and parent:
                 parents.setdefault(child, set()).add(parent)
     return parents
 
 
-def attribution(ref, catalog, graph, active_items):
+def attribution(ref, catalog, graph, active_items, parents=None):
     rows = {row['sessionId']: row for row in catalog['sessions']}
     if ref not in rows:
         return None, 'unattributed'
@@ -53,11 +56,11 @@ def attribution(ref, catalog, graph, active_items):
                 and link.get('until') is None and link.get('ref', '').split(':', 1)[0] in catalog.get('item_schemes', [])}, 'link'
     candidates, evidence = direct(ref)
     if not candidates:
-        parents = identities(catalog, graph).get(ref, set())
-        if len(parents) == 1:
-            candidates, _ = direct(next(iter(parents)))
+        recorded = (identities(catalog, graph) if parents is None else parents).get(ref, set())
+        if len(recorded) == 1:
+            candidates, _ = direct(next(iter(recorded)))
             evidence = 'parent'
-        elif len(parents) > 1:
+        elif len(recorded) > 1:
             return None, 'ambiguous'
     if len(candidates) > 1:
         selected = candidates & active_items
@@ -65,17 +68,23 @@ def attribution(ref, catalog, graph, active_items):
     return (next(iter(candidates)), evidence) if candidates else (None, 'unattributed')
 
 
-def observe_turn(fact, catalog, graph, entries, groups, state, now):
+def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None):
     """Return true for facts consumed by item events, before role-wide exclusions."""
     if fact.get('kind') not in KINDS:
-        return False
-    items = {entry['item_ref'] for entry in entries}
-    ref, evidence = attribution(fact.get('ref'), catalog, graph, items)
-    if ref and ref not in items:
         return False
     event_id = fact.get('event_id')
     if not isinstance(event_id, str) or not event_id:
         raise ValueError('turn fact requires stable event id')
+    revision = hashlib.sha256(json.dumps(fact, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    recorded = groups.find_event(GroupActor(manage=True), event_id)
+    if recorded is not None:
+        if recorded['source_session'] != fact.get('ref') or recorded['source_revision'] != revision:
+            raise ValueError('typed event source identity conflict')
+        return True  # Preserve original attribution/classification across catalog changes.
+    items = {entry['item_ref'] for entry in entries}
+    ref, evidence = attribution(fact.get('ref'), catalog, graph, items, parents)
+    if ref and ref not in items:
+        return False
     diagnostics = state.setdefault('event_diagnostics', {})
     if not ref:
         # Durable source identity and bounded untrusted payload, never a wake.
@@ -90,7 +99,6 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now):
     responsible = {claim['session'] for claim in active_responsibles(catalog, ref, now)}
     timestamp = fact.get('timestamp')
     at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
-    revision = hashlib.sha256(json.dumps(fact, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     groups.append_event(actor, leads[0]['group_id'], {
         'event_id': event_id, 'type': SOURCE, 'source_session': fact.get('ref'), 'item_ref': ref,
         'source_revision': revision, 'cause_run_key': fact.get('schedule_run_key'), 'time': at,

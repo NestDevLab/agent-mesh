@@ -625,6 +625,14 @@ class GroupStore:
                        (group_id, event['event_id'], encoded))
             return dict(db.execute('SELECT * FROM typed_events WHERE event_id=?', (event['event_id'],)).fetchone())
 
+    def find_event(self, actor, event_id):
+        self._require_manager(actor)
+        with self._transaction() as db:
+            if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_events'").fetchone():
+                return None
+            row = db.execute('SELECT envelope FROM typed_events WHERE event_id=?', (event_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
     def events(self, actor, group_id, *, after=0, unread=False, limit=100, item_ref=None, waking_only=False):
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('invalid event cursor or limit')
