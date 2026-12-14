@@ -806,6 +806,11 @@ See `references/agent-mesh-repo-sync.md` for the full sequence and pitfalls.
   with or without `--remote`; `agent-session.sh` confirms it only while its first
   option is visibly selected. On any other layout the launch fails instead of
   returning a target, because text typed there can open another conversation.
+  Codex can also ask after its prompt is already on screen. The launch waits for
+  the folder to load; if the question appears then, it fails without confirming:
+  answer it once in Codex, then launch again. A folder still loading after 30 s
+  (`AGENT_READY_TIMEOUT`) also fails the launch. A failed launch closes only the
+  session it created.
 - **Claude trust dialog.** Claude 2.1.252+ can start with `No, exit` selected.
   The bridge recognizes only the exact safety prompt, labels, footer, and
   selection marker; it sends `Down`, re-captures the pane, and presses Enter

@@ -35,7 +35,7 @@ AGENTS_SOURCE="${MESH_TEST_AGENTS:-$BRIDGE_DIR/agents}"
 cp "$AGENTS_SOURCE/codex.conf" "$WORKDIR/agents/codex.conf"
 cat >> "$WORKDIR/agents/codex.conf" <<CONF
 AGENT_DEFAULT_PROFILE=""
-AGENT_NEW_CMD="exec -a codex python3 '$WORKDIR/fake-codex.py' \${FAKE_CODEX_VIEW:-trust}"
+AGENT_NEW_CMD="exec -a codex python3 '$WORKDIR/fake-codex.py' \${FAKE_CODEX_VIEW:-trust} \${FAKE_LOAD_SECONDS:-}"
 CONF
 export AGENT_MESH_AGENTS_DIR="$WORKDIR/agents"
 
@@ -72,7 +72,9 @@ def record(prompt, reply):
 
 
 def draw(working=False):
-    if view == "trust":
+    if view in ("late", "loading", "gone"):
+        rows = ["─" * 70, "› Ask Codex to do anything", "─" * 70, "  ? for shortcuts"]
+    elif view == "trust":
         rows = ["  Folder access", "", "  Trust this folder? Codex can read, edit, and run files here.", "",
                 "› 1. Trust and continue", "  2. Back to Agent Command Center", "",
                 "  enter continue · esc back · ^c quit"]
@@ -130,6 +132,14 @@ if view == "served":
 tty.setraw(0)
 sys.stdout.write("\033[?1049h\033[?2004h")
 draw()
+if view in ("late", "loading", "gone"):
+    time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 2.5)
+    if view == "gone":
+        sys.exit()
+    view = "trust" if view == "late" else "own"
+    if view == "own":
+        hold(0)
+    draw()
 while True:
     select.select([0], [], [])
     data = os.read(0, 65536).decode()
@@ -176,6 +186,31 @@ set +e; output="$(send "$target" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$output" != *"echo wraps"* ]] || fail "prompt echo leaked into the reply"
 set +e; output="$(send "$target" "Second prompt" 2>"$WORKDIR/err")"; status=$?; set -e
 [[ "$status" -eq 0 && "$output" == *"RECORDED REPLY"* ]] || fail "second send to the same conversation exited $status: $(cat "$WORKDIR/err")"
+
+# Codex draws its prompt before it has loaded the folder. The launch waits for the
+# folder, and one that fails closes its own session and no other.
+launch() { "$BIN/agent-session.sh" --agent codex new "$WORKDIR/project" "$1" >"$WORKDIR/out" 2>"$WORKDIR/err"; }
+alive() { tmux -L "$MESH_TMUX_SOCKET" has-session -t "=$1" 2>/dev/null; }
+refused() {
+    local name="$1" reason="$2" status=0
+    launch "$name" || status=$?
+    [[ "$status" -eq 2 && ! -s "$WORKDIR/out" && "$(cat "$WORKDIR/err")" == *"$reason"* ]] \
+        || fail "$name exited $status with '$(cat "$WORKDIR/out")': $(cat "$WORKDIR/err")"
+    ! alive "$name" || fail "failed launch $name left its session"
+    alive "$name-sibling" || fail "failed launch $name closed another session"
+    [[ "$(pane "$name-sibling")" == *"Trust and continue"* ]] || fail "failed launch $name typed into another session"
+}
+for name in guard-late guard-gone guard-slow; do
+    tmux -L "$MESH_TMUX_SOCKET" new-session -d -s "$name-sibling" "exec -a codex python3 '$WORKDIR/fake-codex.py' trust"
+done
+FAKE_CODEX_VIEW=late refused guard-late "nothing was confirmed"
+FAKE_CODEX_VIEW=late FAKE_LOAD_SECONDS=8 refused guard-late "nothing was confirmed"
+FAKE_CODEX_VIEW=gone refused guard-gone "disappeared before it was ready"
+FAKE_CODEX_VIEW=late FAKE_LOAD_SECONDS=60 AGENT_READY_TIMEOUT=4 refused guard-slow "still loading the folder"
+for seconds in 2.5 8; do
+    FAKE_CODEX_VIEW=loading FAKE_LOAD_SECONDS=$seconds launch "guard-loading-${seconds%.*}" || fail "slow launch failed: $(cat "$WORKDIR/err")"
+    [[ "$(pane "$(cat "$WORKDIR/out")")" == *"gpt-test"* ]] || fail "launch was ready before Codex had loaded the folder"
+done
 
 # A multi-line brief is one message, and its rendered list stays out of the reply.
 : > "$OWN_LOG"
