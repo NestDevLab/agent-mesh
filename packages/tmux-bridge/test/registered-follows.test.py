@@ -235,7 +235,9 @@ class Follows(unittest.TestCase):
     def test_delivery_preserves_an_existing_receipt_reason(self):
         from mesh_group_store import GroupStore
         self.b.graph['links']=[{'session':self.child,'ref':self.item,'until':None}]
-        self.b.observe();self.b.reserve(11)
+        at=datetime.fromtimestamp(10,timezone.utc).isoformat()
+        observe_turn(self.b.fact(timestamp=at),self.b.catalog,self.b.graph,event_entries(self.b.store),self.b.groups,{},10)
+        self.b.reserve(11)
         event=self.b.events()[0]['event']
         self.b.groups.event_receipt(GroupActor(manage=True),event['event_id'],'child-resumed')
         _,config=self.s.config();self.s.context(config,11)
