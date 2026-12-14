@@ -55,10 +55,11 @@ class FollowerTest(unittest.TestCase):
         parent = self.root / 'parent.jsonl';parent.write_text(record(8,'task_started'))
         paths = [(owner.split(':')[1],parent),(REF.split(':')[1],child)]
         metadata = {REF.split(':')[1]: {'native_parents':[owner.split(':')[1]]}}
+        bridge = {}
         config = {'graphPath':str(graph_path),'registryPath':str(self.root/'absent.json'),'schedule_state':str(store.root),
                   'follower':{'observeQuestionAndErrorOnly':True}}
         root = self.root/'follows'
-        with patch.object(follow.watch,'codex_metadata',side_effect=lambda:metadata), patch.object(follow.watch,'bridge_parents',return_value={}), \
+        with patch.object(follow.watch,'codex_metadata',side_effect=lambda:metadata), patch.object(follow.watch,'bridge_parents',side_effect=lambda **kw:bridge if kw.get('exact') else {ref.partition(':')[2]:next(iter(ps)) for ref,ps in bridge.items()}), \
              patch.object(follow.watch,'transcript_candidates',side_effect=lambda agent:paths if agent=='codex' else []), \
              patch.object(follow.time,'time',return_value=12):
             follow.tick(root,config,None)
@@ -69,7 +70,8 @@ class FollowerTest(unittest.TestCase):
             self.assertTrue(context['activity'][owner]['active'])
             self.assertEqual(follow.load_selection(root)[REF]['mode'],'observe')
             future=self.root/'future.jsonl';future.write_text(record(15,'task_started')+record(16,'task_complete'))
-            paths.append((later.split(':')[1],future));metadata[later.split(':')[1]]={'native_parents':[owner.split(':')[1]]}
+            paths.append((later.split(':')[1],future));metadata[later.split(':')[1]]={}
+            bridge[later] = {owner}
             follow.tick(root,config,None)
             self.assertEqual([r['ref'] for r in follow.outbox(root)[0] if r['kind']=='NOREPLY'],[later])
             with child.open('a') as output:
@@ -80,7 +82,12 @@ class FollowerTest(unittest.TestCase):
             self.assertEqual(follow.read_json(root/'event-context.json',{})['activity'],{})
             graph['roleClaims'][0]['status']='released';graph_path.write_text(json.dumps(graph))
             follow.tick(root,config,None)
-            self.assertNotIn(REF,follow.load_selection(root));self.assertNotIn(later,follow.load_selection(root))
+            self.assertNotIn(REF,follow.load_selection(root))
+            self.assertFalse(follow.load_selection(root).get(later,{}).get('registered'))
+            with future.open('a') as output:
+                output.write(record(20,'task_started')+record(21,'task_complete'))
+            follow.tick(root,config,None)
+            self.assertEqual(len([r for r in follow.outbox(root)[0] if r['kind']=='NOREPLY']),1)
         self.assertEqual(graph['edges'],[]);self.assertEqual(graph['links'],[])
 
     def test_formal_question_pending_is_cleared_by_human_or_new_turn(self):

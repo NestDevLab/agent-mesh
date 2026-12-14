@@ -129,6 +129,43 @@ class Follows(unittest.TestCase):
         _, parents = follower_context(graph, {}, {self.child: self.owner})
         self.assertEqual(parents[self.child], {self.owner})
 
+    def test_bridge_child_absent_from_graph_uses_runtime_evidence_and_keeps_conflicts(self):
+        unknown = 'claude:55555555-5555-4555-8555-555555555555'
+        graph = {'nodes': [{'id':'owner','agent':'claude','runtimeUuid':self.owner.partition(':')[2]}]}
+        _, parents = follower_context(graph, {}, {unknown:{self.owner,safety.fixture.SECOND}})
+        self.assertEqual(parents[unknown],{self.owner,safety.fixture.SECOND})
+        _, parents = follower_context(graph, {unknown.partition(':')[2]:{}}, {unknown.partition(':')[2]:self.owner})
+        self.assertEqual(parents['codex:'+unknown.partition(':')[2]],{self.owner})
+
+    def test_exact_bridge_projection_retains_runtime_and_all_spawn_callers(self):
+        import os
+        spec=importlib.util.spec_from_file_location('watch_bridge_follows',HERE.parent/'bin/agent-watch.py')
+        watch=importlib.util.module_from_spec(spec);spec.loader.exec_module(watch)
+        child = '55555555-5555-4555-8555-555555555555'
+        rows = []
+        for launch, caller in [('first',self.owner),('second',safety.fixture.SECOND)]:
+            rows.extend([{'event':'launch.started','launchId':launch,'agent':'claude','caller':caller,'kind':'spawn'},
+                         {'event':'launch.thread_resolved','launchId':launch,'threadId':child}])
+        path=self.b.root/'bridge.jsonl'
+        path.write_text(''.join(json.dumps({'schema':'agent-mesh.bridge-launch-event.v1',**row})+'\n' for row in rows))
+        with patch.dict(os.environ,{'AGENT_MESH_LAUNCH_EVENTS':str(path)}):
+            self.assertEqual(watch.bridge_parents(exact=True),{'claude:'+child:{self.owner,safety.fixture.SECOND}})
+
+    def test_unknown_result_time_does_not_suppress_before_reservation_or_delivery(self):
+        self.b.graph['links'] = [{'session':self.child,'ref':self.item,'until':None}]
+        self.assertTrue(observe_turn(self.b.fact(timestamp=None),self.b.catalog,self.b.graph,event_entries(self.b.store),self.b.groups,{},10))
+        activity = {self.child:{'last_started':9}}
+        keys = scan_events(self.b.config,self.b.store,event_entries(self.b.store),self.b.groups,11,[],lambda ref:self.b.items[ref],catalog=self.b.catalog,activity=activity)
+        self.assertEqual(len(keys),1)
+        self.assertFalse(self.b.events()[0]['event']['receipt'])
+        _,config=self.s.config();self.s.context(config,11)
+        path=self.b.root/'event-snapshot.json';snapshot=c.read(path);snapshot['activity']=activity;c.save(path,snapshot)
+        with patch('mesh_schedule_dispatch.native_transport',return_value={'status':'unavailable','attempted':False}) as transport:
+            report=self.s.cycle(config,12)
+        self.assertTrue(transport.called)
+        self.assertNotEqual(report['schedules']['delivery']['status'],'suppressed')
+        self.assertFalse(self.b.events()[0]['event']['receipt'])
+
     def test_registration_reaches_typed_event_and_responsible_transport(self):
         self.register(children=True)
         rows = registrations(self.b.store, self.b.catalog, 11)

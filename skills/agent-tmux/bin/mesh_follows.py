@@ -81,22 +81,23 @@ def follower_context(graph, metadata, bridge):
     from mesh_event_dispatch import identities
     catalog = graph_catalog(graph)
     parents = identities(catalog, graph)
-    refs = {r['sessionId'] for r in catalog['sessions']}
+    refs = {r['sessionId'] for r in catalog['sessions']} | {'codex:' + sid for sid in metadata}
     aliases = {}
     for ref in refs:
         aliases.setdefault(ref.partition(':')[2], set()).add(ref)
     def resolve(value):
-        if value in refs:
-            return value
-        values = aliases.get(value, set())
-        return next(iter(values)) if len(values) == 1 else None
+        if isinstance(value, str) and value.partition(':')[0] in {'codex', 'claude'} and SESSION.fullmatch(value):
+            return {value}
+        return aliases.get(value, set())
     for sid, row in metadata.items():
         for parent in row.get('native_parents', []):
             parents.setdefault('codex:' + sid, set()).add('codex:' + parent)
-    for child, parent in bridge.items():
-        child, parent = resolve(child), resolve(parent)
-        if child and parent:
-            parents.setdefault(child, set()).add(parent)
+    for child, callers in bridge.items():
+        children = resolve(child)
+        if len(children) != 1:
+            continue
+        for caller in ([callers] if isinstance(callers, str) else callers):
+            parents.setdefault(next(iter(children)), set()).update(resolve(caller))
     return catalog, parents
 
 
@@ -111,7 +112,8 @@ def fact_time(fact):
 def child_resumed(event, activity):
     import math
     at = activity.get(event['source_session'], {}).get('last_started')
-    return type(at) in (int, float) and math.isfinite(at) and at > event['time']
+    ended = event.get('time')
+    return type(ended) in (int, float) and math.isfinite(ended) and ended > 0 and type(at) in (int, float) and math.isfinite(at) and at > ended
 
 
 def wake_delay(events, activity, owners, now, settle):

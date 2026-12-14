@@ -302,7 +302,7 @@ def claude_metadata() -> dict[str, dict[str, Any]]:
     return result
 
 
-def bridge_parents() -> dict[str, str]:
+def bridge_parents(*, exact=False):
     """Map completed bridge launches to their caller without relying on labels."""
     state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     path = Path(os.environ.get("AGENT_MESH_LAUNCH_EVENTS", state_home / "agent-mesh" / "launches" / "events.jsonl"))
@@ -322,7 +322,7 @@ def bridge_parents() -> dict[str, str]:
                     continue
                 launch = launches.setdefault(launch_id, {})
                 if record.get("event") == "launch.started":
-                    launch.update(caller=record.get("caller"),
+                    launch.update(caller=record.get("caller"), agent=record.get("agent"),
                                   kind=record.get("kind") or ("resume" if record.get("threadId") else "spawn"))
                 if record.get("threadId"):
                     launch["threadId"] = record["threadId"]
@@ -330,7 +330,12 @@ def bridge_parents() -> dict[str, str]:
             child, caller = launch.get("threadId"), launch.get("caller")
             if launch.get("kind") == "spawn" and isinstance(child, str) and child:
                 # Unknown callers retain provenance but never acquire authority.
-                parents[child] = caller if isinstance(caller, str) and caller.strip() not in {"", "unknown"} else "unknown"
+                parent = caller if isinstance(caller, str) and caller.strip() not in {"", "unknown"} else "unknown"
+                if exact:
+                    child = launch['agent'] + ':' + child if launch.get('agent') in {'codex', 'claude'} else child
+                    parents.setdefault(child, set()).add(parent)
+                else:
+                    parents[child] = parent
     except OSError:
         pass
     return parents

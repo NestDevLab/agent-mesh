@@ -33,3 +33,11 @@ they cannot prove a result was collected. All 61 or 47 wakes remain unknown on
 that axis. Thus neither a noise-rule pass nor noise greater than usefulness is
 established. Historical collection evidence or an agreed prospective acceptance
 rule is required before activation; tests and CI do not close this decision.
+
+A further bounded check paired parent call IDs with 2,816 tool outputs, child
+identities, full normalized result bodies/hashes and return times. The 113 native
+`wait_agent` outputs have no result binding; 25 `wait` calls address execution
+cells. Eleven Bash body-match candidates concern cases already treated as
+responsible-result receipts, so none classifies a simulated wake. Missing
+matches stay unknown. This does not establish that historical measurement is
+impossible; it records what the retained trace check did and did not prove.

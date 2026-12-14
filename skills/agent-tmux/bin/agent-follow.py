@@ -493,8 +493,9 @@ def reconcile(root: Path, selected: dict[str, Any], config: dict[str, Any], self
     follows = [r for r in registrations(ScheduleStore(config.get('schedule_state')), catalog, now) if r['active']]
     if follows:
         config['_native_metadata'] = watch.codex_metadata()
-        config['_bridge_parents'] = watch.bridge_parents()
-        catalog, parents = follower_context(graph, config['_native_metadata'], config['_bridge_parents'])
+        bridge = watch.bridge_parents(exact=True)
+        config['_bridge_parents'] = {ref.partition(':')[2] if ':' in ref else ref: next(iter(ps)) if not isinstance(ps, str) and len(ps) == 1 else ps if isinstance(ps, str) else 'unknown' for ref, ps in bridge.items()}
+        catalog, parents = follower_context(graph, config['_native_metadata'], bridge)
     targets = {}
     for row in follows:
         roots = {row['target']} if row['target'] else {row['owner']}
