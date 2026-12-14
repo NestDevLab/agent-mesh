@@ -1,3 +1,4 @@
+import { MeshReadError } from "./mesh-read-error.js";
 import { publicTaskError, taskOutcome, type TaskOutcome } from "./task-outcome.js";
 import { type SessionDelivery } from "../schema/session-delivery.js";
 import type { MeshTaskArtifact, MeshTaskRecord, MeshTaskStoreLike } from "./mesh-task-store.js";
@@ -56,7 +57,7 @@ export class MeshTaskCoordinator {
   async getOwned(taskId: string, principalId: string): Promise<MeshTaskRecord> {
     const task = await this.store.get(taskId);
     if (task === undefined || task.principal_id !== principalId) {
-      throw new Error("Task is not owned by the authenticated MCP principal.");
+      throw new MeshReadError("denied", "Task is not owned by the authenticated MCP principal.");
     }
     return task;
   }

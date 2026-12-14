@@ -48,14 +48,14 @@ export class WorkspaceWorkerRouter {
     workspacePath?: string; sessionMode?: "fresh"; sessionId?: string; binding?: MeshTaskRecord }): string | undefined {
     const route = this.routes.find((r) => r.principalId === input.principalId && r.agentId === input.agentId &&
       r.workspaceId === input.workspaceId && r.accessMode === input.accessMode);
-    if (input.workspacePath !== undefined && (route?.pathSelection !== "client" || !isAbsolute(input.workspacePath) || resolve(input.workspacePath) !== input.workspacePath || input.workspacePath.includes("\0"))) throw new Error("workspace_path_denied: canonical client path and an explicit path-selection policy are required.");
-    if (route?.pathSelection === "client" && input.sessionMode === "fresh" && input.workspacePath === undefined) throw new Error("workspace_path_required: select the destination directory.");
+    if (input.workspacePath !== undefined && (route?.pathSelection !== "client" || !isAbsolute(input.workspacePath) || resolve(input.workspacePath) !== input.workspacePath || input.workspacePath.includes("\0"))) throw new WorkspaceWorkerError("workspace_path_denied", "workspace_path_denied: canonical client path and an explicit path-selection policy are required.");
+    if (route?.pathSelection === "client" && input.sessionMode === "fresh" && input.workspacePath === undefined) throw new WorkspaceWorkerError("workspace_path_required", "workspace_path_required: select the destination directory.");
     if (input.binding?.worker_id !== undefined) {
-      if (route?.id !== input.binding.worker_id) throw new Error("workspace_write_denied: session worker grant was revoked or changed.");
+      if (route?.id !== input.binding.worker_id) throw new WorkspaceWorkerError("workspace_write_denied", "workspace_write_denied: session worker grant was revoked or changed.");
       return route.id;
     }
     if (input.accessMode === "workspace-write" && (route === undefined || input.sessionMode !== "fresh" || input.sessionId !== undefined)) {
-      throw new Error("workspace_write_denied: requires a new session and an explicit principal/agent/workspace grant.");
+      throw new WorkspaceWorkerError("workspace_write_denied", "workspace_write_denied: requires a new session and an explicit principal/agent/workspace grant.");
     }
     return input.sessionMode === "fresh" ? route?.id : undefined;
   }

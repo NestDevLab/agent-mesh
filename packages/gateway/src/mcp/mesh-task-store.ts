@@ -1,3 +1,4 @@
+import { MeshReadError } from "./mesh-read-error.js";
 import { sessionDelivery, deliveryAdvances, isSessionDelivery, type SessionDelivery } from "../schema/session-delivery.js";
 import { randomUUID } from "node:crypto";
 
@@ -117,7 +118,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
 
   async create(input: CreateMeshTaskInput): Promise<{ task: MeshTaskRecord; duplicate: boolean }> {
     if (input.sessionMode === "fresh" && (input.sessionId !== undefined || input.sessionProvider === undefined)) {
-      throw new Error("A fresh session task requires a provider and must not name an existing session.");
+      throw new MeshReadError("invalid_query", "A fresh session task requires a provider and must not name an existing session.");
     }
     return this.exclusive(async () => {
     const normalized = {
@@ -143,7 +144,7 @@ export class MeshTaskStore implements MeshTaskStoreLike {
       (task) => task.principal_id === input.principalId && task.idempotency_key === input.idempotencyKey
     );
     if (prior !== undefined) {
-      if (prior.input_hash !== inputHash) throw new Error("Task idempotency key conflicts with different input.");
+      if (prior.input_hash !== inputHash) throw new MeshReadError("invalid_query", "Task idempotency key conflicts with different input.");
       return { task: prior, duplicate: true };
     }
 

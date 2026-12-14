@@ -19,11 +19,13 @@ const MESSAGES: Record<string, string> = {
   result_too_large: "Agent result exceeds the MCP task result limit.",
   fresh_session_unsupported: "The agent provider does not support fresh session creation.",
   fresh_session_workspace_unauthorized: "Fresh session creation is not configured for the task workspace.",
-  fresh_session_create_failed: "The provider session could not be created; no other session was used.",
+  fresh_session_create_failed: "The provider session could not be created.",
   delivery_uncertain: "Delivery is uncertain. Do not resend; this task will not retry the attempt.",
-  transport_failure: "Agent transport did not deliver the request.",
+  transport_failure: "Agent transport failed.",
   bridge_version_mismatch: "Native bridge version mismatch. Install the gateway and configured bridge from the same release; --receipt-exit-code is required.",
-  workspace_worker_unavailable: "The isolated workspace worker is unavailable; no fallback was used.",
+  workspace_worker_unavailable: "The isolated workspace worker is unavailable.",
+  workspace_path_denied: "The selected workspace path is not permitted.",
+  workspace_path_required: "Select a destination workspace path.",
   workspace_write_denied: "The workspace worker grant does not permit this request.",
   worker_response_uncorrelated: "The workspace worker response did not match the task.",
   worker_execution_failed: "The workspace worker could not complete the request.",
@@ -33,8 +35,11 @@ const MESSAGES: Record<string, string> = {
 /** Public errors never interpolate transport diagnostics, including legacy stored messages. */
 export function publicTaskError(candidate: unknown, delivery?: SessionDelivery): { code: string; message: string } {
   const code = typeof candidate === "string" && Object.hasOwn(MESSAGES, candidate) ? candidate : "agent_execution_failed";
-  return { code, message: MESSAGES[code === "transport_failure" && delivery?.reason_code === "bridge_version_mismatch"
-    ? "bridge_version_mismatch" : code]! };
+  const message = MESSAGES[code === "transport_failure" && delivery?.reason_code === "bridge_version_mismatch"
+    ? "bridge_version_mismatch" : code]!;
+  const certainty = delivery?.attempted === false ? "The request was not sent."
+    : "Delivery could not be confirmed. Check the session or delivery status before sending again.";
+  return { code, message: code === "cancelled" ? message : `${message} ${certainty}` };
 }
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

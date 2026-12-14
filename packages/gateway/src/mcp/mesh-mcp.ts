@@ -5,7 +5,7 @@ import { MeshReadError } from "./mesh-read-error.js";
 import { isPlexusServicePrincipal, PLEXUS_GRAPH_TOOLS, registerPlexusLedgerTools, type LedgerReadGrant, type PlexusLedgerReader } from "./plexus-ledger.js";
 import type { PlexusReadAccess } from "./plexus-access.js";
 import { registerPlexusGraphTools, type PlexusGraphReads } from "./plexus-graph.js";
-import type { WorkspaceWorkerRouter } from "./workspace-worker.js";
+import { WorkspaceWorkerError, type WorkspaceWorkerRouter } from "./workspace-worker.js";
 import { randomUUID } from "crypto";
 import {
   McpServer,
@@ -329,7 +329,7 @@ export class MeshMcpFacade {
       envelope.metadata?.ingress !== "mcp" ||
       envelope.metadata?.principal_id !== this.options.principal.id
     ) {
-      throw new Error("Delivery is not owned by the authenticated MCP principal.");
+      throw new MeshReadError("denied", "Delivery is not owned by the authenticated MCP principal.");
     }
     return this.options.gateway.getDelivery(messageId);
   }
@@ -502,7 +502,7 @@ export class MeshMcpFacade {
       : await this.sessions(agentId).resolve(agentId, { workspaceId, sessionId: selector, authorize });
     const binding = await this.options.taskCoordinator?.sessionBinding(sessionId);
     if (binding !== undefined && (binding.principal_id !== this.options.principal.id || binding.target_agent_id !== agentId || binding.workspace_id !== workspaceId)) {
-      throw new Error("session_selector_unknown");
+      throw new SessionSelectorError("session_selector_unknown");
     }
     return sessionId;
   }
@@ -513,17 +513,17 @@ export class MeshMcpFacade {
     const input = rawInput.sessionId === undefined ? rawInput : { ...rawInput, sessionId: await this.resolveSession(target.id, workspaceId, rawInput.sessionId) };
     const binding = input.sessionId === undefined ? undefined : await this.options.taskCoordinator?.sessionBinding(input.sessionId);
     if (binding !== undefined && (binding.principal_id !== this.options.principal.id || binding.target_agent_id !== target.id || binding.workspace_id !== workspaceId)) {
-      throw new Error("Session access denied: principal, agent or workspace mismatch.");
+      throw new MeshReadError("denied", "Session access denied: principal, agent or workspace mismatch.");
     }
-    if (binding?.worker_id !== undefined && this.options.workspaceWorkers === undefined) throw new Error("workspace_worker_unavailable: session worker configuration is missing.");
+    if (binding?.worker_id !== undefined && this.options.workspaceWorkers === undefined) throw new WorkspaceWorkerError("workspace_worker_unavailable", "workspace_worker_unavailable: session worker configuration is missing.");
     const workspacePath = input.workspacePath ?? binding?.workspace_path;
-    if (binding !== undefined && workspacePath !== binding.workspace_path) throw new Error("Session workspace path is immutable.");
+    if (binding !== undefined && workspacePath !== binding.workspace_path) throw new MeshReadError("invalid_query", "Session workspace path is immutable.");
     const accessMode = input.accessMode ?? binding?.access_mode ?? "read-only";
-    if (binding !== undefined && accessMode !== (binding.access_mode ?? "read-only")) throw new Error("Session access mode is immutable.");
+    if (binding !== undefined && accessMode !== (binding.access_mode ?? "read-only")) throw new MeshReadError("invalid_query", "Session access mode is immutable.");
     const workerId = this.options.workspaceWorkers?.authorize({ principalId: this.options.principal.id,
       agentId: target.id, workspaceId, workspacePath, accessMode, sessionMode: input.sessionMode, sessionId: input.sessionId, binding });
-    if (workspacePath !== undefined && workerId === undefined) throw new Error("workspace_path_denied: no client-selected path worker grant.");
-    if (accessMode === "workspace-write" && workerId === undefined) throw new Error("workspace_write_denied: no authorized isolated worker.");
+    if (workspacePath !== undefined && workerId === undefined) throw new WorkspaceWorkerError("workspace_path_denied", "workspace_path_denied: no client-selected path worker grant.");
+    if (accessMode === "workspace-write" && workerId === undefined) throw new WorkspaceWorkerError("workspace_write_denied", "workspace_write_denied: no authorized isolated worker.");
     if (input.priority === "urgent" && input.sessionId === undefined) {
       throw new MeshMcpError("session_mode_conflict", "priority \"urgent\" needs a session_id: there is no running turn to steer otherwise.");
     }
@@ -546,9 +546,9 @@ export class MeshMcpFacade {
       const session = await sessionLookup(async () => this.sessions(target.id).get(target.id, {
         workspaceId,
         sessionId: input.sessionId!
-      }));
+      }), true);
       if (session === undefined) {
-        throw new Error("Agent session is not available in the authenticated workspace.");
+        throw new MeshReadError("denied", "Agent session is not available in the authenticated workspace.");
       }
     }
     return {
@@ -581,13 +581,13 @@ export class MeshMcpFacade {
 
   private sessions(targetAgentId: string): AgentSessionRegistry {
     if (this.options.sessionRegistry === undefined || !this.options.sessionRegistry.has(targetAgentId)) {
-      throw new Error(`Agent session access is not configured: ${targetAgentId}`);
+      throw new MeshReadError("unavailable", `Agent session access is not configured: ${targetAgentId}`);
     }
     return this.options.sessionRegistry;
   }
 
   private coordinator(): MeshTaskCoordinator {
-    if (this.options.taskCoordinator === undefined) throw new Error("Mesh task execution is not configured.");
+    if (this.options.taskCoordinator === undefined) throw new MeshReadError("unavailable", "Mesh task execution is not configured.");
     return this.options.taskCoordinator;
   }
 
@@ -751,7 +751,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
       try {
         return result({ messageId: message_id, deliveries: await facade.deliveryStatus(message_id) });
       } catch (error) {
-        return errorResult(error);
+        return taskToolErrorResult(error);
       }
     }
   );
@@ -768,7 +768,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
       try {
         const output = await facade.callTask(taskInput(input), Math.min(input.wait_seconds ?? DEFAULT_CALL_WAIT_SECONDS, MAX_CALL_WAIT_SECONDS) * 1000);
         return result(dispatchResult(output, input.priority, facade.targetProvider(input.target_agent_id)));
-      } catch (error) { return errorResult(error); }
+      } catch (error) { return taskToolErrorResult(error); }
     }
   );
 
@@ -784,7 +784,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
       try {
         const output = await facade.submitTask(taskInput(input));
         return result(dispatchResult(output, input.priority, facade.targetProvider(input.target_agent_id)));
-      } catch (error) { return errorResult(error); }
+      } catch (error) { return taskToolErrorResult(error); }
     }
   );
 
@@ -798,7 +798,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
     },
     async ({ task_id }) => {
       try { return result({ task: publicTask(await facade.getTask(task_id)) }); }
-      catch (error) { return errorResult(error); }
+      catch (error) { return taskToolErrorResult(error); }
     }
   );
 
@@ -812,7 +812,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
     },
     async ({ task_id }) => {
       try { return result({ task: publicTask(await facade.cancelTask(task_id)) }); }
-      catch (error) { return errorResult(error); }
+      catch (error) { return taskToolErrorResult(error); }
     }
   );
 
@@ -826,7 +826,7 @@ export function registerMeshMcpTools(server: McpServer, options: MeshMcpOptions)
     },
     async ({ context_id }) => {
       try { return result({ context_id, tasks: (await facade.getThread(context_id)).map(publicTask) }); }
-      catch (error) { return errorResult(error); }
+      catch (error) { return taskToolErrorResult(error); }
     }
   );
 
@@ -1100,12 +1100,12 @@ export function recoverMeshTask(gateway: MeshMcpGateway, task: MeshTaskRecord) {
   return readTaskOutcome(gateway, task);
 }
 
-async function sessionLookup<T>(read: () => Promise<T | undefined>): Promise<T> {
+async function sessionLookup<T>(read: () => Promise<T | undefined>, retainUnexpected = false): Promise<T> {
   try {
     const value = await read();
     if (value !== undefined) return value;
   } catch (error) {
-    if (error instanceof SessionSelectorError) throw error;
+    if (retainUnexpected || error instanceof SessionSelectorError) throw error;
   }
   throw new SessionSelectorError("session_selector_unknown");
 }
@@ -1204,6 +1204,19 @@ function errorResult(error: unknown) {
   return {
     content: [{ type: "text" as const, text: message }],
     ...(/^session_selector_(unknown|ambiguous|unsupported)$/.test(message) ? { structuredContent: { error_code: message, ...(typeof error === "object" && error !== null && "retryable" in error ? { retryable: error.retryable === true } : {}) } } : {}),
+    isError: true
+  };
+}
+
+/** Only explicitly authored input/access errors may carry an actionable public message. */
+function taskToolErrorResult(error: unknown) {
+  const deliberate = error instanceof MeshReadError || error instanceof MeshMcpError ||
+    error instanceof SessionSelectorError || error instanceof WorkspaceWorkerError;
+  if (!deliberate) console.error("Agent Mesh task tool failed:", error);
+  return {
+    content: [{ type: "text" as const, text: deliberate ? error.message : "Task request could not be completed. See private service diagnostics." }],
+    structuredContent: { error_code: deliberate ? error.code : "internal_error",
+      ...(error instanceof SessionSelectorError ? { retryable: error.retryable } : {}) },
     isError: true
   };
 }
