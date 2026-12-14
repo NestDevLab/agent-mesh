@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,9 +11,11 @@ const exec = promisify(execFile);
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const script = join(packageRoot, "bin", "agent-session.sh");
 const socket = `mesh-resume-guard-${process.pid}`;
+const fixtureHomes = [];
 
 async function fixture(id) {
   const home = await mkdtemp(join(tmpdir(), "mesh-resume-guard-"));
+  fixtureHomes.push(home);
   const codex = join(home, ".codex");
   const fakeBin = join(home, "bin");
   await mkdir(fakeBin, { recursive: true });
@@ -78,7 +80,10 @@ function tmux(...args) {
   }
 }
 
-test.after(() => { tmux("kill-server"); });
+test.after(async () => {
+  tmux("kill-server");
+  for (const home of fixtureHomes) await rm(home, { recursive: true, force: true });
+});
 
 test("resume of an archived Codex session names the unarchive command", async () => {
   const f = await fixture("71000000-0000-4000-8000-000000000001");
