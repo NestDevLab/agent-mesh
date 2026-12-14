@@ -269,13 +269,12 @@ if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
     fi
 fi
 # The reply is later read from this thread, after this point of its rollout.
-_pane_title() { mtmux display-message -p -t "$TARGET" '#{pane_title}' 2>/dev/null || true; }
 REPLY_CURSOR=""
 if [[ "$AGENT_NAME" == codex && "$SUBMIT_ONLY" != true ]]; then
     PANE_PID="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
     if [[ "$PANE_PID" =~ ^[1-9][0-9]*$ ]]; then
         REPLY_CURSOR="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply-cursor \
-            --pane-pid "$PANE_PID" --title "$(_pane_title)")" || REPLY_CURSOR=""
+            --socket "$MESH_TMUX_SOCKET" --target "$TARGET" --pane-pid "$PANE_PID")" || REPLY_CURSOR=""
     fi
 fi
 TMPFILE=$(mktemp)
@@ -350,7 +349,7 @@ if [[ "$submitted" -ne 1 ]]; then
     exit 6
 fi
 
-SENT_TITLE="$(_pane_title)"
+SENT_TITLE="$(mtmux display-message -p -t "$TARGET" '#{pane_title}' 2>/dev/null || true)"
 _comms_finish true
 trap - EXIT
 if [[ "$SUBMIT_ONLY" == true ]]; then
@@ -428,8 +427,8 @@ _warn_reply_from_pane() {
 RECORDED=""
 if [[ -n "$REPLY_CURSOR" ]]; then
     RECORDED="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" reply \
-        --pane-pid "$PANE_PID" --sent-title "$SENT_TITLE" --title "$(_pane_title)" \
-        --cursor "$REPLY_CURSOR" <<<"$PROMPT")" || RECORDED=""
+        --socket "$MESH_TMUX_SOCKET" --target "$TARGET" --pane-pid "$PANE_PID" \
+        --sent-title "$SENT_TITLE" --cursor "$REPLY_CURSOR" <<<"$PROMPT")" || RECORDED=""
     if [[ -n "$RECORDED" && -z "$RESULT_TOKEN" ]]; then
         printf '%s\n' "$RECORDED"
         exit 0

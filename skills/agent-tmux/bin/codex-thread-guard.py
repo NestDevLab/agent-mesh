@@ -258,38 +258,35 @@ def pane_thread(home: Path, pane_pid: int) -> str | None:
     return roots[0] if len(roots) == 1 else None
 
 
-def shown_thread(title: str) -> str | None:
-    """Start of the id of the conversation on screen, which the bridge has Codex put in its title."""
-    match = THREAD_TITLE.fullmatch(title.strip())
-    return match.group(1) if match else None
+def confirmed_thread(home: Path, args: argparse.Namespace, *titles: str) -> str | None:
+    """The thread of the one lock the pane holds, unless the pane or a title contradicts it.
+
+    Any program can set a terminal title, so it can only rule a thread out.
+    """
+    pane = subprocess.run(["tmux", "-L", args.socket, "display-message", "-p", "-t", args.target,
+                           "#{pane_pid} #{pane_title}"], capture_output=True, text=True, timeout=10)
+    pid, _, title = pane.stdout.strip().partition(" ")
+    if pane.returncode or pid != str(args.pane_pid):
+        return None
+    thread = pane_thread(home, args.pane_pid)
+    for shown in filter(None, (THREAD_TITLE.fullmatch(text.strip()) for text in (title, *titles))):
+        if thread and not thread.startswith(shown.group(1)):
+            return None
+    return thread
 
 
 def reply_cursor(args: argparse.Namespace) -> int:
     """Before a send, print the pane's thread, the end of its rollouts and the time.
 
-    The thread comes from the one lock the pane holds. Behind an app-server, or after
-    /new, it comes from the pane title, which names no thread before a first turn.
+    Exit 1 when no single lock proves the thread, as always behind an app-server.
     """
     home = codex_home()
-    lock, title = pane_thread(home, args.pane_pid), shown_thread(args.title)
-    thread = lock or title
-    files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)} if thread else {}
-    print(json.dumps({"lock": lock, "title": title, "files": files, "sinceMs": time.time_ns() // 1_000_000}))
+    thread = confirmed_thread(home, args)
+    if thread is None:
+        return 1
+    files = {str(p): p.stat().st_size for p in live_rollouts(home, thread)}
+    print(json.dumps({"thread": thread, "files": files, "sinceMs": time.time_ns() // 1_000_000}))
     return 0
-
-
-def proven_thread(home: Path, cursor: dict, args: argparse.Namespace) -> str:
-    """The thread that was in the pane for the whole send, or ValueError."""
-    if cursor["lock"]:
-        if pane_thread(home, args.pane_pid) != cursor["lock"]:
-            raise ValueError("the pane's thread lock changed")
-        return cursor["lock"]
-    sent = shown_thread(args.sent_title)
-    if not sent or shown_thread(args.title) != sent or cursor["title"] not in (None, sent):
-        raise ValueError("the pane title does not name one thread")
-    if len({p.stem[-36:] for p in live_rollouts(home, sent)}) != 1:
-        raise ValueError("the pane title does not match one thread")
-    return sent
 
 
 def started_since(record: dict, since_ms: int) -> bool:
@@ -304,12 +301,12 @@ def started_since(record: dict, since_ms: int) -> bool:
     return min(created, written) >= since_ms
 
 
-def recorded_reply(home: Path, thread: str, cursor: dict, prompt: str) -> str | None:
+def recorded_reply(home: Path, cursor: dict, prompt: str) -> str | None:
     """Final message of the one turn that received the prompt after the cursor.
 
     Raises ValueError, KeyError or TypeError when the records do not prove it.
     """
-    paths, offsets = live_rollouts(home, thread), cursor["files"]
+    paths, offsets = live_rollouts(home, cursor["thread"]), cursor["files"]
     if set(offsets) - {str(p) for p in paths}:
         raise ValueError("a rollout disappeared")
     wanted, turns, replies = prompt.strip(), [], {}
@@ -345,10 +342,12 @@ def reply(args: argparse.Namespace) -> int:
         if attempt:
             time.sleep(0.3)
         try:
-            text = recorded_reply(home, proven_thread(home, cursor, args), cursor, prompt)
+            text = recorded_reply(home, cursor, prompt)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
         if text and text.strip():
+            if confirmed_thread(home, args, args.sent_title) != cursor["thread"]:
+                return 1
             print(text)
             return 0
     return 1
@@ -529,12 +528,13 @@ def main() -> int:
     send.add_argument("--launches", type=Path, required=True)
     mark = sub.add_parser("reply-cursor")
     mark.add_argument("--pane-pid", type=int, required=True)
-    mark.add_argument("--title", default="")
     answer = sub.add_parser("reply")
     answer.add_argument("--pane-pid", type=int, required=True)
     answer.add_argument("--cursor", required=True)
     answer.add_argument("--sent-title", default="")
-    answer.add_argument("--title", default="")
+    for command in (mark, answer):
+        command.add_argument("--socket", required=True)
+        command.add_argument("--target", required=True)
     args = parser.parse_args()
     sessions = getattr(args, "session", None) or []
     for value in [sessions] if isinstance(sessions, str) else sessions:
