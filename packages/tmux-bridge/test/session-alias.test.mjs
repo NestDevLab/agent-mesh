@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -48,7 +48,7 @@ for (const metadataHit of [true, false]) test(`resolver bounds transcript reads;
   const code = `import runpy, pathlib, json, sys\nm = runpy.run_path(sys.argv[1])\nopened = 0\nread = 0\nlargest = 0\noriginal = pathlib.Path.open\nclass Counted:\n def __init__(self, stream): self.stream = stream; self.bytes = 0\n def __enter__(self): return self\n def __exit__(self, *args):\n  global largest\n  largest = max(largest, self.bytes); self.stream.close()\n def __iter__(self): return self\n def __next__(self):\n  global read\n  line = next(self.stream); read += len(line); self.bytes += len(line); return line\n def read(self, size=-1):\n  global read\n  value = self.stream.read(size); read += len(value); self.bytes += len(value); return value\n def __getattr__(self, key): return getattr(self.stream, key)\ndef opening(path, *args, **kwargs):\n global opened\n stream = original(path, *args, **kwargs)\n if path.suffix == '.jsonl':\n  opened += 1; return Counted(stream)\n return stream\npathlib.Path.open = opening\nresult = m['resolve_selector']('claude', 'session_example')\nprint(json.dumps(dict(result=result, opened=opened, read=read, largest=largest)))`;
   const observed = JSON.parse(execFileSync('python3', ['-B', '-c', code, script], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: join(root, 'projects'), CLAUDE_SESSION_METADATA_ROOT: join(root, 'metadata'), CLAUDE_DESKTOP_SESSION_ROOT: join(root, 'desktop'), MESH_GRAPH_STATE: join(root, 'graph') } }));
   if (metadataHit) { assert.deepEqual(observed.result.candidates, [id]); assert.equal(observed.opened, 0); }
-  else { assert.ok(observed.read <= 1024 * 1024, observed.read); assert.ok(observed.opened < 20); assert.ok(observed.largest <= 64 * 1024, observed.largest); assert.equal(observed.result.error_code, 'session_selector_unknown'); }
+  else { assert.ok(observed.read <= 1024 * 1024, observed.read); assert.ok(observed.opened < 20); assert.ok(observed.largest <= 64 * 1024, observed.largest); assert.deepEqual(observed.result, { candidates: [], incomplete: true }); }
 });
 
 
@@ -59,4 +59,23 @@ test('bounded fallback finds bridge records in a large transcript tail', t => {
   writeFileSync(join(root, 'projects', 'example', `${id}.jsonl`), ' '.repeat(2 * 1024 * 1024) + '\n' + JSON.stringify({ type: 'bridge-session', sessionId: id, bridgeSessionId: 'session_example' }) + '\n');
   const result = JSON.parse(execFileSync('python3', ['-B', script, '--resolve', 'claude', 'cse_example'], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: join(root, 'projects'), CLAUDE_SESSION_METADATA_ROOT: join(root, 'metadata'), CLAUDE_DESKTOP_SESSION_ROOT: join(root, 'desktop'), MESH_GRAPH_STATE: join(root, 'graph') } }));
   assert.deepEqual(result.candidates, [id]);
+});
+
+
+test('fallback reads the newest transcript before older alphabetical entries exhaust the budget', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mesh-alias-newest-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const projects = join(root, 'projects');
+  mkdirSync(join(projects, 'example'), { recursive: true });
+  for (let n = 0; n < 20; n++) {
+    const path = join(projects, 'example', `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111.jsonl`);
+    writeFileSync(path, ' '.repeat(128 * 1024)); utimesSync(path, 1600000000, 1600000000);
+  }
+  const latest = join(projects, 'example', `${id}.jsonl`);
+  writeFileSync(latest, JSON.stringify({ type: 'bridge-session', sessionId: id, bridgeSessionId: 'session_example' }) + '\n');
+  utimesSync(latest, 1700000000, 1700000000);
+  const code = `import runpy, pathlib, json, sys\nm = runpy.run_path(sys.argv[1])\nopened = []\noriginal = pathlib.Path.open\ndef opening(path, *args, **kwargs):\n if path.suffix == '.jsonl': opened.append(path.stem)\n return original(path, *args, **kwargs)\npathlib.Path.open = opening\nresult = m['resolve_selector']('claude', 'session_example')\nprint(json.dumps(dict(result=result, opened=opened)))`;
+  const observed = JSON.parse(execFileSync('python3', ['-B', '-c', code, script], { encoding: 'utf8', env: { ...process.env, HOME: root, CLAUDE_SESSION_ROOT: projects, CLAUDE_SESSION_METADATA_ROOT: join(root, 'metadata'), CLAUDE_DESKTOP_SESSION_ROOT: join(root, 'desktop'), MESH_GRAPH_STATE: join(root, 'graph') } }));
+  assert.equal(observed.opened[0], id);
+  assert.deepEqual(observed.result.candidates, [id]);
 });

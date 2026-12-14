@@ -157,7 +157,12 @@ def resolve_selector(agent, selector):
         remaining = 1024 * 1024
         window = 32 * 1024
         exhausted = False
-        for path in files(root, '*/*.jsonl'):
+        def modified(path):
+            try:
+                return (path.stat().st_mtime_ns, str(path))
+            except OSError:
+                return (-1, str(path))
+        for path in sorted(files(root, '*/*.jsonl'), key=modified, reverse=True):
             if not UUID.fullmatch(path.stem):
                 continue
             if remaining == 0:
@@ -190,7 +195,7 @@ def resolve_selector(agent, selector):
             except OSError:
                 continue
         if exhausted and not candidates:
-            return dict(error_code='session_selector_unknown')
+            return dict(candidates=[], incomplete=True)
     if remote:
         resolved = set()
         for candidate in candidates:

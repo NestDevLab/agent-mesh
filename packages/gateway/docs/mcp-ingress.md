@@ -576,10 +576,14 @@ Accepted selectors are native UUIDs, `local_<uuid>`, `session_…`, `cse_…`, a
 `https://claude.ai/code/session_…` (or its `cse_…` form). The native metadata and
 Plexus catalogue used by `session-link-sources.py` supply the aliases; no alias
 store is created. PID/Desktop metadata and the graph are checked first; a hit
-opens no transcript. Otherwise fallback reads at most 32 KiB at each end of each
-transcript and 1 MiB total. Exhaustion without a match is
-`session_selector_unknown`. A match outside these windows can remain unknown.
-Local evidence takes precedence over a configured cloud list.
+opens no transcript. Otherwise fallback reads transcripts newest first by mtime,
+at most 32 KiB at each end of each transcript and 1 MiB total. Exhaustion without
+local evidence returns `{ "candidates": [], "incomplete": true }`. With no local
+candidate, the provider permits a cloud route only for an ID in the explicit
+owner-configured cloud list and subject to principal authorization. Other IDs
+remain `session_selector_unknown`. A local match outside the bounded windows can
+remain undiscovered. Any local evidence found, including denied local evidence,
+takes precedence over the list.
 An alias does not identify a cloud runtime merely because it has a web address.
 Graph selections use the same provider resolver and exact graph grants, retaining
 qualified graph identities. Unknown or unauthorized selectors return

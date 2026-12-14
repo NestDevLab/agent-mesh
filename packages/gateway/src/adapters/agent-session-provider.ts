@@ -451,6 +451,7 @@ export class ShellAgentSessionProvider implements AgentSessionProvider {
     }
     if (visible.length > 1) throw new SessionSelectorError("session_selector_ambiguous");
     if (visible.length === 1) return visible[0]!;
+    // An incomplete bounded scan still permits only explicit owner-configured cloud IDs.
     if (evidence.candidates.length === 0) {
       let id = input.sessionId;
       if (id.startsWith("https://claude.ai/code/")) id = id.slice("https://claude.ai/code/".length);
