@@ -58,26 +58,27 @@ if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) fail("--session contains unsafe charact
 if (agent !== "codex" && agent !== "claude") fail(`writer discovery is not implemented for agent ${agent}`, 2);
 
 const claudeOwnership = agent === "claude" ? inspectClaudeSessionOwnership(sessionId, { procRoot }) : undefined;
-const writers = agent === "codex" ? detectCodexWriters(sessionId) : claudeOwnership.writers;
+const codexOwnership = agent === "codex" ? detectCodexWriters(sessionId) : undefined;
+const writers = codexOwnership?.writers ?? claudeOwnership.writers;
 const result = agent === "claude"
   ? { agent, sessionId, state: claudeOwnership.state, writers, discovery: claudeOwnership.discovery }
-  : { agent, sessionId, writers };
+  : { agent, sessionId, writers, discovery: { complete: codexOwnership.complete } };
 
 if (values.json) console.log(JSON.stringify(result));
 else for (const writer of writers) console.log(`${writer.kind}\t${writer.pid}`);
 
 if (values["require-free"] && (
-  agent === "codex" ? writers.length > 0 : claudeOwnership?.state !== "free"
+  agent === "codex" ? writers.length > 0 || !codexOwnership.complete : claudeOwnership?.state !== "free"
 )) {
   fail(
-    claudeOwnership?.state === "unknown"
-      ? `session ${sessionId} ownership is unknown; refusing resume because Claude inventory is incomplete`
+    (claudeOwnership?.state === "unknown" || codexOwnership?.complete === false)
+      ? `session ${sessionId} ownership is unknown; refusing resume because writer inventory is incomplete`
       : `session ${sessionId} already has writer(s): ${summarize(writers)}`,
-    claudeOwnership?.state === "unknown" ? 5 : 4,
+    (claudeOwnership?.state === "unknown" || codexOwnership?.complete === false) ? 5 : 4,
   );
 }
 
-if (values["require-single"] && (writers.length !== 1 || (agent === "claude" && !claudeOwnership.discovery.complete))) {
+if (values["require-single"] && (writers.length !== 1 || codexOwnership?.complete === false || (agent === "claude" && !claudeOwnership.discovery.complete))) {
   fail(`session ${sessionId} must have exactly one known writer; found ${summarize(writers)}`, 4);
 }
 
@@ -103,6 +104,10 @@ if (agent === "claude" && claudeOwnership.state === "unknown" && !values["requir
   fail(`session ${sessionId} ownership is unknown; Claude inventory is incomplete`, 5);
 }
 
+if (agent === "codex" && !codexOwnership.complete) {
+  fail(`session ${sessionId} ownership is unknown; writer inventory is incomplete`, 5);
+}
+
 if (values["require-monitor-inbox"]) {
   const inbox = resolve(values["require-monitor-inbox"]);
   const watchers = detectMonitorInboxWatchers(inbox);
@@ -112,17 +117,20 @@ if (values["require-monitor-inbox"]) {
 }
 
 function detectCodexWriters(id) {
-  if (!existsSync(procRoot)) return [];
+  const writers = [];
+  let complete = true;
+  let entries;
+  try { entries = readdirSync(procRoot, { withFileTypes: true }); }
+  catch { return { writers, complete: false }; }
   const codexHome = process.env.CODEX_HOME || `${process.env.HOME || ""}/.codex`;
   const lockPath = resolve(codexHome, "thread-writer-locks", `${id}.lock`);
-  if (!existsSync(lockPath)) return [];
-  const writers = [];
-  for (const entry of readdirSync(procRoot, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
     let argv;
     try {
       argv = readFileSync(`${procRoot}/${entry.name}/cmdline`, "utf8").split("\0").filter(Boolean);
-    } catch {
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ESRCH") complete = false;
       continue;
     }
     if (!argv.some((value) => basename(value) === "codex")) continue;
@@ -134,18 +142,18 @@ function detectCodexWriters(id) {
             ownsLock = true;
             break;
           }
-        } catch {
+        } catch (error) {
           // File descriptors can disappear while the process is inspected.
+          if (error.code !== "ENOENT" && error.code !== "ESRCH") complete = false;
         }
       }
     } catch {
+      if (existsSync(`${procRoot}/${entry.name}/cmdline`)) complete = false;
       continue;
     }
-    if (ownsLock) {
-      writers.push({ pid: Number(entry.name), kind: "codex", role: codexRole(argv) });
-    }
+    if (ownsLock) writers.push({ pid: Number(entry.name), kind: "codex", role: codexRole(argv) });
   }
-  return writers.sort((left, right) => left.pid - right.pid);
+  return { writers: writers.sort((left, right) => left.pid - right.pid), complete };
 }
 
 // Only a proven `codex [global options] app-server` is an app-server; any

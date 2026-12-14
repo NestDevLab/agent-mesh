@@ -1,8 +1,13 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { parseArgs } from "node:util";
 import { withCodexAppServer } from "./codex-app-server.mjs";
 
 const NO_ACTIVE_TURN = 3;
+const STANDALONE_SESSION = 80;
+const OWNERSHIP_UNKNOWN = 81;
 
 try {
   const { values, positionals } = parseArgs({
@@ -39,9 +44,27 @@ async function steerCodex(threadId, text, timeout) {
     timeout,
     timeoutMessage: "app-server steer call timed out; outcome unknown; inspect before retrying",
   }, async (request) => {
+    const { thread } = await request("thread/read", { threadId, includeTurns: false });
     const { data } = await request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
     const [turn] = data;
-    if (turn?.status !== "inProgress") {
+    if (thread?.status?.type === "notLoaded" || turn?.status !== "inProgress") {
+      // Disk turn history can say interrupted while a standalone CLI is busy.
+      let ownership;
+      try {
+        const { stdout } = await promisify(execFile)(process.execPath, [
+          fileURLToPath(new URL("./session-writer-status.mjs", import.meta.url)),
+          "--agent", "codex", "--session", threadId, "--json",
+        ], { timeout, maxBuffer: 1024 * 1024 });
+        ownership = JSON.parse(stdout);
+      } catch {
+        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
+      }
+      if (!Array.isArray(ownership.writers) || ownership.discovery?.complete !== true) {
+        throw Object.assign(new Error("session ownership is unknown; nothing was sent; inspect the local writer before retrying"), { exitCode: OWNERSHIP_UNKNOWN });
+      }
+      if (ownership.writers.some(writer => writer.role !== "app-server")) {
+        throw Object.assign(new Error("standalone session owned by a live local Codex CLI; nothing was sent; send with agent-send.sh when idle, or interrupt with Escape as the agent-tmux guide explains"), { exitCode: STANDALONE_SESSION });
+      }
       throw Object.assign(new Error(`thread ${threadId} has no active turn; nothing was sent, use codex queue --thread ${threadId} --message <text> --resume`), { exitCode: NO_ACTIVE_TURN });
     }
     const { turnId } = await request("turn/steer", {

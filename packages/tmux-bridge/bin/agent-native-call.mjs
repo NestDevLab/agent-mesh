@@ -201,6 +201,9 @@ if (agent === "codex") {
     } else if (steered.code === 3) {
       // The existing steer adapter proves no active turn and no send.
       enqueueStarted = false;
+    } else if (steered.code === 80 || steered.code === 81) {
+      enqueueStarted = false;
+      fail(steered.stderr.trim() || "Codex session cannot be steered; nothing was sent", steered.code);
     } else {
       fail("Codex steer outcome is uncertain; no queue fallback; inspect before retrying", 70);
     }

@@ -614,10 +614,41 @@ caveat; see `docs/codex-session-titles.md`.
 ### Steering a running Codex turn
 
 Urgent messages use `agent-session.sh --agent codex steer <SESSION_ID> --message <text>`,
-which adds the text to the running turn. Exit 3 means there's no active turn and
-nothing was sent, so fall back to `codex queue --thread <id> --message <text> --resume`. Exit 124 is an unknown outcome:
-inspect before retrying. Exit 0 proves acceptance only, confirm in the transcript.
-Claude sessions have no steer.
+which adds the text to an app-server's running turn. Exit 0 proves acceptance only;
+confirm in the transcript. Claude sessions have no steer.
+
+| Exit | Meaning | Next action |
+| --- | --- | --- |
+| 3 | No active server turn and no live local CLI owner; nothing sent | Use `codex queue --thread <id> --message <text> --resume` |
+| 80 | Live standalone Codex CLI owns the thread; nothing sent | Send when idle, or interrupt as below |
+| 81 | Local ownership is unknown; nothing sent | Inspect writer discovery before retrying |
+| 124 | Outcome unknown | Inspect before retrying |
+
+A standalone launch emits one stderr warning with its reason and consequences:
+no steer and not visible in Desktop. Reasons include an empty explicit socket,
+`CODEX_NO_REMOTE`, missing sockets, dangling links, sockets without a listener,
+and unavailable or failed `ss`. Socket discovery resolves symlinks before checking
+listeners. Explicit `CODEX_REMOTE_SOCK` overrides retain precedence, including
+an empty value that disables attachment.
+
+For an existing session, use `agent-session.sh --agent codex writer-status
+<SESSION_ID> --json` to inspect the local owner. A CLI writer plus steer exit 80
+identifies the standalone case; persisted `interrupted` history alone does not
+prove it is idle. `--steer-or-queue` propagates exits 80 and 81 without a queue,
+resume, second writer, or delivery receipt. Wait for the existing pane to become
+idle and send through `agent-send.sh`. To interrupt an authorized running turn:
+
+```bash
+# Escape stops the running turn; inspect the pane first to confirm the target.
+tmux -L "${MESH_TMUX_SOCKET:-mesh}" send-keys -t "$TARGET" Escape
+$BIN/agent-read.sh --agent codex "$TARGET" --status
+# Continue only once status is idle.
+$BIN/agent-send.sh --agent codex "$TARGET" "<message>"
+```
+
+This raw key is allowed only to stop the running turn, never to enter prompt
+text. Always send prompt text with `agent-send.sh`; never resume another writer
+on a live standalone thread.
 
 ### Goals
 
