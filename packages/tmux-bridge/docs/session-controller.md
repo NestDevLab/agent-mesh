@@ -389,3 +389,42 @@ observations. Entry errors include the schedule ID; an entry savepoint preserves
 other entries and their reservations. A registry-wide error is reported with
 component `schedules`. Read-only callers receive explicit errors for invalid state;
 no error is silently treated as a successful cycle.
+
+### Item turn events
+
+Managed entries with `trigger: {"kind":"event","source":"session.turn-ended"}` consume
+follower REPLY/NOREPLY/QUESTION/ERROR facts only after appending a typed item-group event.
+Attribution uses active item claims, open exact item links, then one recorded parent level.
+Multiple items select exactly one active event item or remain ambiguous. Titles, folders
+and membership confer no attribution. Unattributed/ambiguous facts keep the existing
+Director path; diagnostics retain per-reason counts and sixteen recent IDs, without payload.
+Existing follower coverage is unchanged; native spawn edges can improve it in a later PR.
+
+Each project retains up to 64 failed facts / 1 MiB raw UTF-8 data plus bounded error metadata,
+with sixteen retries per cycle. Cursors advance past staged failures; retry capacity causes
+backpressure before the unstored row, never discard or replay of earlier processed rows.
+Graph/adapter preparation failure defers turn facts to this queue, not the Director.
+Preparation shares two seconds; reads, ancestry and native calls share the 28-second fence.
+Native calls are admitted only when they fit the remaining budget. Full verification runs
+in CI; observation, reservation and delivery remain in the existing controller.
+
+New entries baseline at the current group end (CLI add, or the first observation when no
+group was supplied). Old history stays readable. Only additive tables are used: group v1
+and schedule v3 readers still open/list; an installation without schedules ignores the file.
+Typed events cannot come from plain chat. Local actors attest same-user authority, not
+signed process authorship. Source revision hashes the canonical follower fact; absent time
+is zero/unknown. All payloads are untrusted and confer no permission.
+
+Batch reservation and bookmarks share a transaction; payload history belongs to groups.
+Run-key and responsible turns are receipts. Pending/dispatching/unknown runs fence later
+batches; unknown never expires. Delivered runs release on confirmation, a bound correlated
+turn receipt or grace expiry; questions remain observations and do not release runs.
+Without confirmation, old deliveries remain visibly unconfirmed.
+Pause retains events and pending event runs; resume coalesces them. Broken ancestry blocks.
+A rolling limit defaults to 5 batch admissions/hour; `event_wake_limit` is an integer 1..100,
+`event_window_seconds` an integer 60..86400. Events wait above it and resume automatically;
+there is no manual reset. Schedule list/show exposes pending count, last event/run and reason.
+
+Use `agent-mesh group unread-events <group> --as-session <recipient>` and, after processing,
+`agent-mesh group ack-events <group> <seq> --as-session <recipient>`. Cursors are monotonic,
+recipient-bound and restart-safe. Delivery is not read; read is not run completion.
