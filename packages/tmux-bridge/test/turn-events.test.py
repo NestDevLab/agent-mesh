@@ -313,6 +313,51 @@ class TurnEvents(unittest.TestCase):
         self.assertLessEqual(clock[0], 28)
         self.assertLessEqual(sum(reads), 2)
 
+    def test_question_does_not_release_until_actual_correlated_end(self):
+        self.observe()
+        key = self.reserve()[0]
+        self.deliver(now=11)
+        self.observe(self.fact('question', ref=FIRST, kind='QUESTION', schedule_run_key=key))
+        self.observe(self.fact('later'))
+        self.assertEqual(self.reserve(12), [])
+        self.observe(self.fact('real-end', ref=FIRST, kind='NOREPLY', schedule_run_key=key))
+        self.assertEqual(len(self.reserve(13)), 1)
+
+    def test_bad_timestamp_keeps_unattributed_ambiguous_and_other_item_legacy(self):
+        log, project = self.observation_fixture()
+        other = 'codex:99999999-9999-4999-8999-999999999999'
+        self.catalog['sessions'].append({'sessionId': other, 'claims': []})
+        for evidence in ('unattributed', 'ambiguous', 'other-item'):
+            with self.subTest(evidence=evidence):
+                self.graph['links'] = [l for l in self.graph['links'] if l['session'] != other]
+                for ref in ({'unattributed': [], 'ambiguous': ['work:a', 'work:b'], 'other-item': ['work:other']}[evidence]):
+                    self.graph['links'].append({'session': other, 'ref': ref, 'until': None})
+                log.write_text('')
+                state = {}
+                controller.observe(project, state, 10, self.catalog, {}, event_sink=self.sink)
+                log.write_text(json.dumps(self.fact(evidence, ref=other, kind='QUESTION', timestamp='bad')) + '\n')
+                controller.observe(project, state, 11, self.catalog, {}, event_sink=self.sink)
+                self.assertEqual(len(state['pending']), 1)
+                self.assertEqual(state['pending_event_facts'], {})
+
+    def test_idle_event_entry_cannot_starve_due_timer_ancestry(self):
+        from mesh_schedule_dispatch import scan_schedules
+        other = 'work:timer'
+        self.store.add({'id': 'timer', 'name': 'Timer', 'purpose': 'Check work', 'item_ref': other,
+                        'owner': 'operator', 'trigger': {'kind': 'interval', 'seconds': 60, 'anchor': 0}}, now=1)
+        clock, reads = [0.0], []
+        def reader(ref):
+            reads.append(ref)
+            if ref == ITEM:
+                clock[0] += 5
+            return {'ref': ref, 'fields': {}}
+        with patch.object(controller.time, 'monotonic', side_effect=lambda: clock[0]):
+            keys, states = scan_schedules(self.config, self.store, 60, [], reader=reader)
+        self.assertEqual(reads, [other])
+        self.assertEqual(states[other], False)
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(self.store.pending_cycle(60)[0]['id'], 'timer')
+
     def test_worker_end_wakes_one_of_two_responsibles(self):
         self.observe()
         keys = self.reserve()

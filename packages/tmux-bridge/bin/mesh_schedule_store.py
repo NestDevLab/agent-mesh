@@ -402,7 +402,7 @@ class ScheduleStore:
             if db is None:
                 return []
             rows = db.execute("""SELECT e.id,e.definition FROM entries e JOIN cursors c ON c.entry_id=e.id
-                WHERE e.retired=0 AND (json_extract(e.definition,'$.trigger.kind')='event' OR c.next_run<=? OR EXISTS
+                WHERE e.retired=0 AND (c.next_run<=? OR EXISTS
                 (SELECT 1 FROM runs r WHERE r.entry_id=e.id AND r.state='pending')) ORDER BY e.id""", (now,)).fetchall()
             has_cursor = db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_cursor'").fetchone()
             cursor = db.execute('SELECT last_entry FROM dispatch_cursor WHERE id=1').fetchone() if has_cursor else None

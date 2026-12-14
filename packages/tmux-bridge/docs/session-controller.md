@@ -418,7 +418,8 @@ is zero/unknown. All payloads are untrusted and confer no permission.
 Batch reservation and bookmarks share a transaction; payload history belongs to groups.
 Run-key and responsible turns are receipts. Pending/dispatching/unknown runs fence later
 batches; unknown never expires. Delivered runs release on confirmation, a bound correlated
-turn receipt or grace expiry; without confirmation they remain visibly unconfirmed.
+turn receipt or grace expiry; questions remain observations and do not release runs.
+Without confirmation, old deliveries remain visibly unconfirmed.
 Pause retains events and pending event runs; resume coalesces them. Broken ancestry blocks.
 A rolling limit defaults to 5 batch admissions/hour; `event_wake_limit` is an integer 1..100,
 `event_window_seconds` an integer 60..86400. Events wait above it and resume automatically;

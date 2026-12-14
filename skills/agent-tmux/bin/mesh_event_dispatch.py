@@ -80,9 +80,10 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
     if recorded is not None:
         if recorded['source_session'] != fact.get('ref') or recorded['source_revision'] != revision:
             raise ValueError('typed event source identity conflict')
-    timestamp = fact.get('timestamp')
-    at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
-    if registry is not None and fact.get('schedule_run_key'):
+    if registry is not None and fact.get('schedule_run_key') and fact['kind'] in {'REPLY', 'NOREPLY', 'ERROR'}:
+        timestamp = fact.get('timestamp')
+        if timestamp:
+            datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
         registry.record_event_end(fact['schedule_run_key'], fact.get('ref'), event_id, now)
     if recorded is not None:
         return True  # Preserve original attribution/classification across catalog changes.
@@ -109,6 +110,8 @@ def observe_turn(fact, catalog, graph, entries, groups, state, now, parents=None
         for entry in entries:
             if entry['item_ref'] == ref:
                 registry.baseline_events(entry['id'], leads[0]['group_id'], groups.event_tail(actor, leads[0]['group_id']))
+    timestamp = fact.get('timestamp')
+    at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() if timestamp else 0
     groups.append_event(actor, leads[0]['group_id'], {
         'event_id': event_id, 'type': SOURCE, 'source_session': fact.get('ref'), 'item_ref': ref,
         'source_revision': revision, 'cause_run_key': fact.get('schedule_run_key'), 'time': at,
