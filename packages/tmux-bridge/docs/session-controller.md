@@ -9,7 +9,33 @@ runtimes. Register an existing native session, claim with `--project global`, an
 put its exact session and claim IDs in private configuration. Never use a local
 Director claim for this process. The controller heartbeats the global claim, maintains only already-active project Director leases with the fenced `role maintain` operation, and
 runs observation/enqueue inside `role run`; takeover fences the old dispatcher.
-A local nonblocking lock also rejects duplicate processes using the same state.
+Before heartbeat, maintain, collect or step, a nonblocking host-local `flock`
+rejects another process using the same claim ID, even with another config/state
+path, installation, HOME, XDG state root or TMPDIR. The canonical namespace is
+`/tmp/agent-mesh-controller-<OS-uid>/<sha256(claim-id)>.lock`, independent of all
+controller settings. The directory must be private and owned by the OS user;
+symlink directories/files and nonregular or multiply linked lock files fail closed.
+Keep this namespace on the same host-local filesystem visible to all instances
+of that user's controller; private `/tmp` mount namespaces or different OS users
+are outside this local exclusion boundary. No configurable lock-root override.
+The existing state-path lock remains as additional protection.
+
+The controller holds the claim lock until exit. Kernel release after a crash lets
+an immediate restart use the same unexpired claim without lease-expiry waiting
+or lock-file deletion. Never unlink the lock file during operation or crash
+recovery: its stable inode is the exclusion boundary. Lock descriptors are not
+inherited by executed helpers; the authenticated native guarded step runs under
+its parent controller's ownership rather than reacquiring the lock. A surviving
+orphan helper after controller death is not fenced by this local lock; drain the
+owned process group before restart. Tests cover SIGKILL with the process group
+gone, not arbitrary mid-provider orphan effects, cross-host exclusion or reboot.
+
+This deliberately adds no graph-side instance nonce: local OS exclusion meets
+the shared-user/shared-filesystem case without changing heartbeat identity,
+lease TTL, takeover or graph schema, and without adding a stale-instance delay
+or recovery transition. Different claims still reach the existing native graph
+admission and token fencing. The 86400-second lease and explicit reasoned takeover
+are unchanged; a lock is not permission to use an expired or superseded claim.
 Restart never silently steals an expired or superseded claim: inspect and use an
 explicit named native takeover only when authorized.
 

@@ -3,6 +3,11 @@ import contextlib
 import datetime as dt
 import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,6 +23,9 @@ class ControllerTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        lock_root = patch.object(c, 'instance_lock_root', return_value=self.root / 'locks', create=True)
+        lock_root.start()
+        self.addCleanup(lock_root.stop)
         self.ledger = self.root / 'item.md'
         self.ledger.write_text('old')
         self.events = self.root / 'events.jsonl'
@@ -427,6 +435,174 @@ class ControllerTest(unittest.TestCase):
         with patch.object(c, 'command', return_value=json.dumps(catalog)) as call:
             c.step(config, now=self.now + 2)
             self.assertEqual(call.call_count, 1)
+
+
+class ControllerInstanceTest(unittest.TestCase):
+    # Real main and real OS locks; all graph/provider calls are fixture effects.
+    WORKER = r"""
+import contextlib, importlib.util, json, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('controller', sys.argv[1])
+c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+root, config_path = Path(sys.argv[2]), sys.argv[3]
+c.instance_lock_root = lambda: root / 'locks'
+config = c.read(config_path)
+log = Path(config['fixture_log'])
+def record(value):
+    with log.open('a') as out: out.write(value + '\n')
+native_command = c.command
+def command(argv, **kwargs):
+    record('command:' + ('heartbeat' if 'heartbeat' in argv else 'maintain' if 'maintain' in argv else 'step'))
+    result = native_command(argv, **kwargs) if config.get('fixture_native') else '{}'
+    if 'run' in argv: record('step-done')
+    return result
+c.command = command
+c.collect = lambda config: record('collect')
+@contextlib.contextmanager
+def guard(config): yield
+c.mode_guard = guard
+sys.argv = ['controller', '--config', config_path, '--observe-only'] + (['--once'] if config.get('fixture_once') else [])
+c.main()
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.children = []
+        self.addCleanup(self.stop_children)
+
+    def stop_children(self):
+        for process in self.children:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=5)
+
+    def launch(self, name, claim='claim-example', once=False, native=False, session='codex:example'):
+        directory = self.root / name
+        directory.mkdir()
+        config = {'state': str(directory / 'state.json'), 'mesh_bin': str(self.root / 'bin'),
+                  'session': session, 'owner_project': 'global', 'claim_id': claim,
+                  'projects': [], 'fixture_log': str(directory / 'effects'), 'fixture_once': once}
+        if native:
+            config.update(fixture_native=True, mesh_bin=str(Path(c.__file__).parent),
+                          schedule_state=str(self.root / 'schedules'), groups_state=str(self.root / 'groups'),
+                          mode_file=str(self.root / 'mode'))
+            (self.root / 'mode').write_text('codex')
+        path = directory / 'config.json'; path.write_text(json.dumps(config))
+        process = subprocess.Popen([sys.executable, '-B', '-c', self.WORKER,
+            str(Path(c.__file__)), str(self.root), str(path)], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True, env=self.environment())
+        self.children.append(process)
+        return process, directory
+
+    def ready(self, process, directory):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            log = directory / 'effects'
+            if log.exists() and 'step-done' in log.read_text():
+                self.assertIsNone(process.poll())
+                return
+            if process.poll() is not None:
+                self.fail(process.communicate()[1])
+            time.sleep(0.01)
+        self.fail('incumbent did not complete its fixture cycle')
+
+    def test_same_identity_and_claim_other_state_refused_before_any_effect(self):
+        incumbent, first = self.launch('first')
+        self.ready(incumbent, first)
+        duplicate, other = self.launch('other-state', once=True)
+        _, error = duplicate.communicate(timeout=5)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn('controller instance already running', error)
+        self.assertFalse((other / 'effects').exists())
+        self.assertFalse((other / 'state.json').exists())
+        self.assertIsNone(incumbent.poll())
+
+    def test_sigkill_group_gone_restarts_immediately_without_expiry_or_lock_deletion(self):
+        incumbent, first = self.launch('before-crash')
+        self.ready(incumbent, first)
+        os.killpg(incumbent.pid, signal.SIGKILL)
+        incumbent.communicate(timeout=5)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(incumbent.pid, 0)
+        files = list((self.root / 'locks').iterdir())
+        self.assertEqual(len(files), 1)
+        inode = files[0].stat().st_ino
+        restart, after = self.launch('after-crash-other-state', once=True)
+        _, error = restart.communicate(timeout=5)
+        self.assertEqual(restart.returncode, 0, error)
+        self.assertIn('command:step', (after / 'effects').read_text())
+        self.assertEqual(files[0].stat().st_ino, inode)
+
+    def environment(self):
+        return {**os.environ, 'HOME': str(self.root), 'XDG_STATE_HOME': str(self.root / 'xdg-state'),
+                'XDG_CONFIG_HOME': str(self.root / 'xdg-config'), 'NODE_OPTIONS': '',
+                'PYTHONDONTWRITEBYTECODE': '1'}
+
+    def graph(self, *args, success=True):
+        result = subprocess.run(['node', str(Path(c.__file__).parent / 'mesh-graph.mjs'),
+            '--json', *args], env=self.environment(), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        return json.loads(result.stdout) if success else result
+
+    def test_valid_native_claim_duplicate_other_state_and_crash_restart(self):
+        session = 'codex:11111111-1111-4111-8111-111111111111'
+        self.graph('add', '--agent', 'codex', '--runtime-uuid', session.split(':')[1],
+                   '--tmux-target', 'fixture-controller', '--cwd', '/workspace/example')
+        self.graph('migrate', '--apply')
+        claim = self.graph('role', 'claim', '--session', session, '--role', 'global-controller',
+                           '--project', 'global', '--ttl', '86400')['claim']
+        self.assertEqual(claim['ttl'], 86400)
+        incumbent, first = self.launch('native-first', claim['id'], native=True, session=session)
+        self.ready(incumbent, first)
+        duplicate, other = self.launch('native-other-state', claim['id'], once=True, native=True, session=session)
+        _, error = duplicate.communicate(timeout=5)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn('controller instance already running', error)
+        self.assertFalse((other / 'effects').exists())
+        self.assertFalse((other / 'state.json').exists())
+        self.assertIsNone(incumbent.poll())
+        os.killpg(incumbent.pid, signal.SIGKILL)
+        incumbent.communicate(timeout=5)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(incumbent.pid, 0)
+        restart, after = self.launch('native-restart', claim['id'], once=True, native=True, session=session)
+        _, error = restart.communicate(timeout=10)
+        self.assertEqual(restart.returncode, 0, error)
+        self.assertTrue((after / 'state.json').exists())
+        checked = self.graph('role', 'check', '--session', session, '--role', 'global-controller',
+                             '--project', 'global', '--claim-id', claim['id'])
+        self.assertEqual(checked['claim']['id'], claim['id'])
+        self.assertEqual(checked['claim']['ttl'], 86400)
+
+    def test_lock_namespace_ignores_home_tmp_and_config_paths(self):
+        expected = c.instance_lock_root()
+        with patch.dict(os.environ, {'HOME': str(self.root / 'other-home'),
+                                    'TMPDIR': str(self.root / 'other-tmp'),
+                                    'XDG_STATE_HOME': str(self.root / 'other-state')}):
+            self.assertEqual(c.instance_lock_root(), expected)
+        self.assertIn(str(os.getuid()), expected.name)
+
+    def test_symlink_or_shared_lock_directory_fails_closed(self):
+        target = self.root / 'target'; target.mkdir()
+        link = self.root / 'link'; link.symlink_to(target, target_is_directory=True)
+        for root in (link, target):
+            if root == target:
+                root.chmod(0o777)
+            with self.subTest(root=root), patch.object(c, 'instance_lock_root', return_value=root):
+                with self.assertRaises((OSError, RuntimeError)):
+                    with c.controller_instance({'claim_id': 'claim-example'}):
+                        self.fail('unsafe directory admitted')
+
+    def test_different_claim_keeps_native_admission_path(self):
+        incumbent, first = self.launch('first')
+        self.ready(incumbent, first)
+        other, directory = self.launch('new-claim', claim='claim-successor', once=True)
+        _, error = other.communicate(timeout=5)
+        self.assertEqual(other.returncode, 0, error)
+        self.assertIn('command:heartbeat', (directory / 'effects').read_text())
+        self.assertIsNone(incumbent.poll())
 
 
 if __name__ == '__main__':

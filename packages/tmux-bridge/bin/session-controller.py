@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -839,6 +840,42 @@ def reconcile(config, project, correlation, outcome):
     print(json.dumps({'reconciled': correlation, 'outcome': outcome}))
 
 
+def instance_lock_root():
+    # Fixed host-local namespace, shared across configs, installs and HOME/TMPDIR.
+    return Path('/tmp') / f'agent-mesh-controller-{os.getuid()}'
+
+
+@contextlib.contextmanager
+def controller_instance(config):
+    claim = config.get('claim_id')
+    if not isinstance(claim, str) or not claim:
+        raise ValueError('controller requires a nonempty claim_id')
+    root = instance_lock_root()
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise RuntimeError('controller instance lock directory must be private and owned by this user')
+        name = hashlib.sha256(claim.encode()).hexdigest() + '.lock'
+        fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+        with os.fdopen(fd, 'a') as lock:
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise RuntimeError('invalid controller instance lock file')
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit('controller instance already running for this claim on this host') from None
+            yield
+            # Never unlink: waiters and future starts must use the same inode.
+    finally:
+        os.close(directory)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--config', required=True, type=Path)
@@ -867,46 +904,47 @@ def main():
         else:
             print(json.dumps(step(config, not args.observe_only)))
         return
-    path = Path(config['state']).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(str(path) + '.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        mesh = Path(config['mesh_bin']).expanduser()
-        base = ['node', str(mesh / 'mesh-graph.mjs'), 'role']
-        role = ['--session', config['session'], '--role', 'global-controller', '--project', config['owner_project'],
-                '--claim-id', config['claim_id']]
-        if args.accept_event_loss:
-            argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
-                    '--accept-event-loss', args.accept_event_loss, '--item', args.item or '', '--reason', args.reason or '']
-            with mode_guard(config):
-                print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35))
-            return
-        if args.reconcile:
-            argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
-                    '--reconcile', args.reconcile, '--correlation-id', args.correlation_id or '',
-                    '--confirmed-outcome', args.confirmed_outcome or '']
-            with mode_guard(config):
-                print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35))
-            return
-        while True:
-            command(base + ['heartbeat'] + role)
-            command(base + ['maintain'] + role + ['--input', json.dumps({'projects': [p['id'] for p in config['projects']]})])
-            collect(config)
-            argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step']
-            with mode_guard(config):
-                if not args.observe_only:
-                    # Handover has completed; gate owns mode/hold reconciliation.
-                    # Keep sync outside role run: replay must not hold Plexus.
-                    command([sys.executable, str(mesh / 'mesh-comms.py'), 'sync'])
-                print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv + ['--observe-only']})], timeout=35), flush=True)
-            if not args.observe_only:
-                triage_pending(config)  # no graph lock while a model is running
-                command(base + ['heartbeat'] + role)
+    with controller_instance(config):
+        path = Path(config['state']).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(str(path) + '.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mesh = Path(config['mesh_bin']).expanduser()
+            base = ['node', str(mesh / 'mesh-graph.mjs'), 'role']
+            role = ['--session', config['session'], '--role', 'global-controller', '--project', config['owner_project'],
+                    '--claim-id', config['claim_id']]
+            if args.accept_event_loss:
+                argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
+                        '--accept-event-loss', args.accept_event_loss, '--item', args.item or '', '--reason', args.reason or '']
                 with mode_guard(config):
-                    print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35), flush=True)
-            if args.once:
-                break
-            time.sleep(max(15, min(int(config.get('interval', 60)), 300)))
+                    print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35))
+                return
+            if args.reconcile:
+                argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step',
+                        '--reconcile', args.reconcile, '--correlation-id', args.correlation_id or '',
+                        '--confirmed-outcome', args.confirmed_outcome or '']
+                with mode_guard(config):
+                    print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35))
+                return
+            while True:
+                command(base + ['heartbeat'] + role)
+                command(base + ['maintain'] + role + ['--input', json.dumps({'projects': [p['id'] for p in config['projects']]})])
+                collect(config)
+                argv = [sys.executable, str(Path(__file__).resolve()), '--config', str(args.config), '--guarded-step']
+                with mode_guard(config):
+                    if not args.observe_only:
+                        # Handover has completed; gate owns mode/hold reconciliation.
+                        # Keep sync outside role run: replay must not hold Plexus.
+                        command([sys.executable, str(mesh / 'mesh-comms.py'), 'sync'])
+                    print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv + ['--observe-only']})], timeout=35), flush=True)
+                if not args.observe_only:
+                    triage_pending(config)  # no graph lock while a model is running
+                    command(base + ['heartbeat'] + role)
+                    with mode_guard(config):
+                        print(command(base + ['run'] + role + ['--input', json.dumps({'argv': argv})], timeout=35), flush=True)
+                if args.once:
+                    break
+                time.sleep(max(15, min(int(config.get('interval', 60)), 300)))
 
 
 @contextlib.contextmanager

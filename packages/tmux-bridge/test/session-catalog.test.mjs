@@ -461,3 +461,28 @@ test('non-expiring responsible claims still support a bounded guarded writer', (
  const refreshed=(await ok(state,...responsibleAction('heartbeat',held))).claim;
  assert.equal(refreshed.ttl,null);assert.equal(refreshed.expiresAt,null);
 }));
+
+
+test('controller lease stays valid for 86400 seconds and reasoned takeover fences the old token', () => {
+ const graph={nodes:[a,b].map(session=>({agent:session.split(':')[0],runtimeUuid:session.split(':')[1],status:'active'})),links:[],edges:[],roleClaims:[]};
+ const event=(type,fields)=>({type,...fields});
+ const options=session=>({session,role:'global-controller',project:'global',ttl:86400});
+ const first=roleOperation(graph,'claim',options(a),event).result.claim;
+ graph.roleClaims=[first];
+ assert.equal(first.ttl,86400);
+ const start=Date.parse(first.expiresAt)-86400000;
+ for(const seconds of [0,3600,43200,86399.999]) assert.equal(claimState(first,start+seconds*1000),'active');
+ assert.equal(claimState(first,start+86400000),'stale');
+ assert.throws(()=>roleOperation(graph,'claim',options(b),event),/held by/);
+ assert.throws(()=>roleOperation(graph,'check',{...options(b),'claim-id':first.id},event),/fenced/);
+ const beat=roleOperation(graph,'heartbeat',{...options(a),'claim-id':first.id},event).result.claim;
+ assert.equal(beat.ttl,86400);
+ assert.equal(Date.parse(beat.expiresAt)-Date.now()<=86400000,true);
+ graph.roleClaims=[beat];
+ assert.throws(()=>roleOperation(graph,'claim',{...options(b),'take-over':first.id},event),/takeover reason/);
+ const next=roleOperation(graph,'claim',{...options(b),'take-over':first.id,reason:'Explicit fixture handover'},event).result.claim;
+ assert.notEqual(next.id,first.id); assert.equal(next.predecessor,first.id); assert.equal(next.ttl,86400);
+ graph.roleClaims=[next];
+ for(const op of ['check','heartbeat']) assert.throws(()=>roleOperation(graph,op,{...options(a),'claim-id':first.id},event),/fenced/);
+ assert.equal(roleOperation(graph,'check',{...options(b),'claim-id':next.id},event).result.valid,true);
+});
