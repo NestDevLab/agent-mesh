@@ -2,7 +2,7 @@
 
 `bin/agent-waker.py` replaces in-session polling crons. A systemd user timer runs it; it runs a
 cheap producer with no model and wakes the owning session through `agent-native-call.mjs` only
-when the producer reports something.
+when the producer reports something or a previous notification needs attention.
 
 ```bash
 agent-waker.py run --job daily --session <UUID> --managed-inbox-root <ROOT> -- <producer> [args]
@@ -10,7 +10,7 @@ agent-waker.py run --job daily --session <UUID> --managed-inbox-root <ROOT> -- <
 
 - The producer prints `{"new": [...], "errors": [...]}` and owns its own cursor, so every `new`
   item is reported once.
-- Nothing new and no new error: no wake, `noop` receipt.
+- Nothing new, no new error and no outstanding delivery issue: no wake, `noop` receipt.
 - New items: one note listing them, `acted` receipt. If the bridge refuses (exit 78 or any other
   non-queued code), the items stay pending in `$XDG_STATE_HOME/agent-waker/<job>.json` and are
   sent with the next run (`blocked` receipt, exit 3).
@@ -50,3 +50,19 @@ Recipient/config changes block existing flights. Old state without `inFlight`
 keeps its pending items and creates a flight on the next send.
 A flight carries at most 40 items; the rest stay pending for the following wake.
 State replacement fsyncs the private temporary file and containing directory.
+
+## Unconfirmed managed inbox deliveries
+
+With `--delivery-only` and a managed inbox, the waker tracks the last 64 item wakes
+and alerts in the same private (0600) state file. Existing state starts with an empty
+history. Each run checks the matching recipient's `<session>.jsonl.unconfirmed.jsonl`
+for tracked delivery IDs, including on idle runs. A late transcript enqueue for the
+exact inbox batch clears the uncertainty.
+
+If a wake still lacks that receipt, the waker queues one alert with a fresh ID.
+It includes the original correlation and item lines and asks the recipient to check
+for prior handling before acting. The alert keeps the producer's `lastDelivery`
+intact and uses the same durable flight and gate as a regular wake. New items wait
+for the next available run. If the alert itself is unconfirmed, the waker retires
+it, prints `alert-unconfirmed`, records a `failed` receipt and exits 4 once.
+Run summaries and receipts omit message text.

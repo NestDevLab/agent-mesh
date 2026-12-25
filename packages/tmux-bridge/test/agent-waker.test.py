@@ -165,6 +165,136 @@ class InFlightTest(unittest.TestCase):
                 self.assertEqual(waker.deliver('codex', SESSION, 'flight', 'message', None, True), 78)
 
 
+class ManagedInboxTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "state.json"
+        self.dead = self.root / f"{SESSION}.jsonl.unconfirmed.jsonl"
+        self.transcript = self.root / "project" / f"{SESSION}.jsonl"
+        self.transcript.parent.mkdir()
+        env = patch.dict(os.environ, {"CLAUDE_SESSION_ROOT": str(self.root),
+                                      "AGENT_RUNS_DIR": str(self.root / "runs")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.sent = []
+        self.exit = 0
+        fake = patch.object(waker, "deliver", side_effect=self.queue)
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def queue(self, agent, session, correlation, message, root, delivery_only):
+        self.sent.append({"schema": "agent-mesh.monitor-inbox.v1", "deliveryId": correlation,
+                          "meshId": correlation, "prompt": message, "commsPermit": "fixture"})
+        return self.exit
+
+    def tick(self, *items, session=SESSION, code=0):
+        out = io.StringIO()
+        with patch.object(waker, "run_producer", return_value=(list(items), [])), contextlib.redirect_stdout(out):
+            result = waker.main(["run", "--job", "observer", "--session", session, "--state", str(self.state),
+                                 "--managed-inbox-root", str(self.root), "--delivery-only", "--", "fixture"])
+        self.assertEqual(result, code)
+        self.assertNotIn("private-item", out.getvalue())
+        self.assertNotIn("private-item", "".join(p.read_text() for p in (self.root / "runs").glob("*.jsonl")))
+        return json.loads(out.getvalue())
+
+    def dead_letter(self, *records):
+        batch = ["AGENT_MESH_INBOX " + json.dumps(record) for record in records]
+        with self.dead.open("a") as stream:
+            print(json.dumps({"schema": "agent-mesh.inbox-unconfirmed.v1", "batch": batch}), file=stream)
+        return batch
+
+    def test_dead_letter_queues_one_cautious_alert_and_preserves_ack(self):
+        self.tick("private-item", "other")
+        original, = self.sent
+        ack = json.loads(self.state.read_text())["lastDelivery"]
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.dead_letter({**original, "deliveryId": "unrelated", "meshId": "unrelated"})
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.dead_letter(original)
+        self.assertEqual(self.tick()["outcome"], "acted")
+        self.tick()
+        self.assertEqual(len(self.sent), 2)
+        alert = self.sent[1]
+        self.assertNotEqual(alert["deliveryId"], original["deliveryId"])
+        self.assertIn(original["deliveryId"], alert["prompt"])
+        self.assertIn("may not have arrived", alert["prompt"])
+        self.assertIn("already handled", alert["prompt"])
+        self.assertIn('NEW "private-item"\nNEW "other"', alert["prompt"])
+        self.assertNotIn("Act on these", alert["prompt"])
+        self.assertEqual(json.loads(self.state.read_text())["lastDelivery"], ack)
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+
+    def test_late_enqueue_of_full_batch_suppresses_alert(self):
+        self.tick("private-item")
+        batch = self.dead_letter({"prompt": "other"}, self.sent[0])
+        message = waker.inbox.delivery_message(SESSION, batch)
+        self.transcript.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                               "content": "<wrapper>" + message + "</wrapper>"}) + "\n")
+        self.assertEqual(self.tick()["outcome"], "noop")
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(json.loads(self.state.read_text())["recentDeliveries"])
+
+    def test_partial_record_and_unrelated_enqueue_do_not_confirm(self):
+        self.tick("private-item")
+        self.dead.write_text('broken\n{"batch":null}\n')
+        batch = self.dead_letter(self.sent[0])
+        self.transcript.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                               "content": batch[0]}) + "\n")
+        self.tick()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_history_evicts_oldest_delivery(self):
+        with patch.object(waker, "record"):
+            for index in range(waker.MAX_RECENT + 1):
+                self.tick(index)
+        recent = json.loads(self.state.read_text())["recentDeliveries"]
+        self.assertEqual(len(recent), waker.MAX_RECENT)
+        self.assertNotIn(self.sent[0]["deliveryId"], recent)
+        self.assertIn(self.sent[-1]["deliveryId"], recent)
+
+    def test_dead_lettered_alert_fails_once_without_loop(self):
+        self.tick("private-item")
+        self.dead_letter(self.sent[0])
+        self.tick()
+        self.dead_letter(self.sent[1])
+        self.assertEqual(self.tick(code=4)["outcome"], "alert-unconfirmed")
+        runs = next((self.root / "runs").glob("*.jsonl"))
+        self.assertEqual(json.loads(runs.read_text().splitlines()[-1])["outcome"], "failed")
+        self.assertEqual(self.tick()["outcome"], "noop")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_old_state_and_second_wake_before_dead_letter(self):
+        self.state.write_text(json.dumps({"schema": waker.SCHEMA, "pending": [],
+                                          "lastDelivery": {"correlationId": "legacy"}}))
+        self.tick("first")
+        self.tick("second")
+        self.dead_letter(self.sent[0])
+        self.tick(session="00000000-0000-4000-8000-000000000002")
+        self.assertEqual(len(self.sent), 2)
+        self.tick()
+        self.assertIn('NEW "first"', self.sent[2]["prompt"])
+        self.assertNotIn('NEW "second"', self.sent[2]["prompt"])
+        self.dead_letter(self.sent[1])
+        self.tick()
+        self.assertIn('NEW "second"', self.sent[3]["prompt"])
+
+    def test_held_alert_reuses_id_and_leaves_new_work_pending(self):
+        self.tick("first")
+        self.dead_letter(self.sent[0])
+        self.exit = 78
+        self.tick("later", code=3)
+        self.exit = 0
+        self.tick()
+        self.assertEqual(self.sent[1], self.sent[2])
+        self.tick()
+        self.assertIn('NEW "later"', self.sent[3]["prompt"])
+        self.assertEqual(len(self.sent), 4)
+
+
 class AgentWakerTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

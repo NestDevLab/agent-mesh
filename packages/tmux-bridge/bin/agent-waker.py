@@ -9,6 +9,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,11 @@ QUEUED = {0, 65, 124}
 DEAD_FLIGHT = 79
 MAX_LISTED = 40
 MAX_LINE = 400
+MAX_RECENT = 64
+
+spec = importlib.util.spec_from_file_location("native_inbox_delivery", BIN / "agent-inbox-native.py")
+inbox = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(inbox)
 
 
 def state_dir() -> Path:
@@ -116,6 +122,63 @@ def compose(job: str, pending: list[dict[str, Any]], errors: list[Any]) -> str:
     return "\n".join(lines)
 
 
+def dead_letters(path: Path):
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("schema") == "agent-mesh.inbox-unconfirmed.v1":
+                    batch = row.get("batch")
+                    if isinstance(batch, list) and all(isinstance(part, str) for part in batch):
+                        yield batch
+    except FileNotFoundError:
+        return
+
+
+def unconfirmed(recent: dict[str, Any], recipient: dict[str, Any]) -> dict[str, str]:
+    """Retire late receipts and return only this recipient's dead-lettered prompts."""
+    watching = {key for key, entry in recent.items() if entry["recipient"] == recipient}
+    if not watching:
+        return {}
+    session = recipient["session"]
+    path = Path(recipient["inboxRoot"]) / f"{session}.jsonl.unconfirmed.jsonl"
+    missing = {}
+    for batch in dead_letters(path):
+        matches = {}
+        for part in batch:
+            if not part.startswith("AGENT_MESH_INBOX "):
+                continue
+            try:
+                record = json.loads(part.removeprefix("AGENT_MESH_INBOX "))
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.get("schema") != "agent-mesh.monitor-inbox.v1":
+                continue
+            key = record.get("deliveryId")
+            if isinstance(key, str) and key in watching and isinstance(record.get("prompt"), str):
+                matches[key] = record["prompt"]
+        if not matches:
+            continue
+        if not inbox.receipt_seen(session, inbox.delivery_message(session, batch)):
+            missing.update(matches)
+            continue
+        for key in matches:
+            recent.pop(key)
+            watching.remove(key)
+            missing.pop(key, None)
+    return missing
+
+
+def alert_message(original: str, prompt: str) -> str:
+    lines = [line for line in prompt.split("\n") if line.startswith("NEW ")]
+    message = (f"Earlier wake {original} may not have arrived. "
+               "Check whether these items were already handled before acting.")
+    return "\n".join([message, *lines])
+
+
 def deliver(agent: str, session: str, correlation: str, message: str, inbox_root: str | None, delivery_only: bool = False, resume: bool = False) -> int:
     command = ["node", str(BIN / "agent-native-call.mjs"), "--agent", agent, "--session", session,
                "--correlation-id", correlation, "--timeout", "5", "--message", message]
@@ -186,14 +249,35 @@ def run(args: argparse.Namespace) -> int:
         if flight and flight.get("recipient") != recipient:
             print(json.dumps({**summary, "outcome": "blocked", "reason": "in-flight recipient/configuration changed"}))
             return 3
-        if not state["pending"] and not wake_errors and not flight:
+        managed = args.agent == "claude" and args.delivery_only and args.managed_inbox_root
+        recent = state.get("recentDeliveries", {})
+        previous_count = len(recent)
+        missing = unconfirmed(recent, recipient) if managed else {}
+        for key in missing:
+            if recent[key]["alertFor"]:
+                del recent[key]
+                save_state(path, state)
+                record(args.job, "failed", args.session, "alert-unconfirmed")
+                print(json.dumps({**summary, "outcome": "alert-unconfirmed", "correlationId": key}))
+                return 4
+        if not state["pending"] and not wake_errors and not flight and not missing:
+            if len(recent) != previous_count:
+                save_state(path, state)
             record(args.job, "noop", args.session, "nothing new")
             print(json.dumps({**summary, "outcome": "noop"}))
             return 0
         if not flight:
-            flight = {"correlationId": f"waker-{args.job}-{uuid.uuid4()}", "recipient": recipient,
-                      "message": compose(args.job, state["pending"], wake_errors),
-                      "itemKeys": [entry["key"] for entry in state["pending"][:MAX_LISTED]], "errorSignature": signature}
+            flight = {"correlationId": f"waker-{args.job}-{uuid.uuid4()}", "recipient": recipient}
+            if missing:
+                # Retire the original and freeze the alert in the same atomic replacement.
+                original = next(iter(missing))
+                del recent[original]
+                flight.update(alertFor=original, message=alert_message(original, missing[original]),
+                              itemKeys=[], errorSignature=None)
+            else:
+                flight.update(message=compose(args.job, state["pending"], wake_errors),
+                              itemKeys=[entry["key"] for entry in state["pending"][:MAX_LISTED]],
+                              errorSignature=signature)
             state["inFlight"] = flight
             save_state(path, state)
         correlation = flight["correlationId"]
@@ -206,15 +290,23 @@ def run(args: argparse.Namespace) -> int:
             record(args.job, "blocked", args.session, f"delivery refused rc={code}")
             print(json.dumps({**summary, "outcome": "blocked", "deliveryExit": code}))
             return 3
-        state["lastDelivery"] = {"correlationId": correlation, "at": time.time(),
-                                 "itemKeys": flight["itemKeys"]}
+        if managed and (flight["itemKeys"] or "alertFor" in flight):
+            recent[correlation] = {"recipient": recipient, "alertFor": flight.get("alertFor")}
+            while len(recent) > MAX_RECENT:
+                del recent[next(iter(recent))]
+            state["recentDeliveries"] = recent
+        if "alertFor" not in flight:
+            state["lastDelivery"] = {"correlationId": correlation, "at": time.time(),
+                                     "itemKeys": flight["itemKeys"]}
         accepted = set(flight["itemKeys"])
         state["pending"] = [entry for entry in state["pending"] if entry["key"] not in accepted]
         state.pop("inFlight", None)
         if flight["errorSignature"]:
             state["errorSignature"] = flight["errorSignature"]
         save_state(path, state)
-        record(args.job, "acted", args.session, f"transport accepted {len(accepted)} item(s); actor response unverified")
+        note = "unconfirmed wake alert queued" if "alertFor" in flight else (
+            f"transport accepted {len(accepted)} item(s); actor response unverified")
+        record(args.job, "acted", args.session, note)
         print(json.dumps({**summary, "outcome": "acted", "correlationId": correlation, "deliveryExit": code}))
         return 0
 
