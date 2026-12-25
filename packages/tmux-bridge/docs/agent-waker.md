@@ -75,3 +75,25 @@ The queue holds up to 64 distinct sets of 40 lines each (400 characters per erro
 Excess errors are summarized. If the alert itself is unconfirmed, the waker retires
 it, prints `alert-unconfirmed`, records a `failed` receipt and exits 4 once.
 Run summaries and receipts omit message text.
+
+## Managed receiver receipts
+
+Opt into `--require-inbox-receipt` with managed Claude delivery-only jobs to retain
+the immutable original in private `awaitingReceipt` state after transport acceptance.
+This map has no recent-history eviction. Every run checks the pinned session's
+queue-operation enqueue record for the exact sender payload inside the verified
+full delivery batch. Neither a tool result mentioning the ID nor the absence of a
+dead letter proves arrival. `lastDelivery` keeps its transport meaning. Only
+`lastReceipt` and per-source `sourceReceipts` prove receiver enqueue, never execution.
+Use the optional mailbox name to distinguish source subdivisions.
+
+The existing single cautionary alert carries the original items. Enqueue of either
+batch settles the original. If both go missing the wake remains outstanding, with
+exit 4 on idle ticks after ten minutes. Inspect the receiver before retrying.
+A session change keeps old items visible without sending their contents to a different
+owner. Pre-upgrade dead letters outside the tracked state need separate reconciliation.
+
+A producer may report a fresh opaque `batch` string with its delta. Receipt mode
+writes `producerAck` in the same atomic snapshot as pending items. Until that exact
+value is visible the producer must retain the items and include them in its next report.
+Use a single producer per job. This closes the producer cursor to waker-state crash gap.
