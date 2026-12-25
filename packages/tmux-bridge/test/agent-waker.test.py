@@ -40,7 +40,7 @@ class NativeReceiptTest(unittest.TestCase):
                 args = SimpleNamespace(state=str(state), job='observer', producer=['fixture'], producer_timeout=1,
                                        agent='codex', session=SESSION, managed_inbox_root=None,
                                        delivery_only=True, resume=True)
-                with patch.object(waker, 'run_producer', return_value=([{'event': 'one'}], [])), \
+                with patch.object(waker, 'run_producer', return_value=([{'event': 'one'}], [], None)), \
                      patch.object(waker, 'record'), \
                      patch.object(waker.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(receipt))), \
                      contextlib.redirect_stdout(io.StringIO()):
@@ -91,7 +91,7 @@ class InFlightTest(unittest.TestCase):
             with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native), \
                  contextlib.redirect_stdout(io.StringIO()):
                 for item in ({'id': 'first'}, {'id': 'later'}, {'id': 'later'}):
-                    with patch.object(waker, 'run_producer', return_value=([item], [])):
+                    with patch.object(waker, 'run_producer', return_value=([item], [], None)):
                         code = waker.run(args)  # reloads disk each call, as after restart
             self.assertEqual(code, 0)
             self.assertEqual(calls[0], calls[1])
@@ -125,12 +125,12 @@ class InFlightTest(unittest.TestCase):
                     return Mock(returncode=0, stdout=json.dumps({**receipt, 'status': 'queued'}))
                 with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native), \
                      contextlib.redirect_stdout(io.StringIO()):
-                    with patch.object(waker, 'run_producer', return_value=([{'id': 'first'}], [])):
+                    with patch.object(waker, 'run_producer', return_value=([{'id': 'first'}], [], None)):
                         self.assertEqual(waker.run(args), 3)
                     saved = json.loads(state.read_text())
                     self.assertNotIn('inFlight', saved)
                     self.assertEqual(len(saved['pending']), 1)
-                    with patch.object(waker, 'run_producer', return_value=([{'id': 'later'}], [])):
+                    with patch.object(waker, 'run_producer', return_value=([{'id': 'later'}], [], None)):
                         self.assertEqual(waker.run(args), 0)
                 self.assertNotEqual(correlations[0], correlations[1])
                 saved = json.loads(state.read_text())
@@ -148,9 +148,9 @@ class InFlightTest(unittest.TestCase):
                     'sessionId': SESSION, 'correlationId': command[command.index('--correlation-id') + 1]}))
             with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native) as call, \
                  contextlib.redirect_stdout(io.StringIO()):
-                with patch.object(waker, 'run_producer', return_value=([], [{'source': 'mail', 'error': 'down'}])):
+                with patch.object(waker, 'run_producer', return_value=([], [{'source': 'mail', 'error': 'down'}], None)):
                     self.assertEqual(waker.run(args), 3)
-                with patch.object(waker, 'run_producer', return_value=([], [])):
+                with patch.object(waker, 'run_producer', return_value=([], [], None)):
                     self.assertEqual(waker.run(args), 0)
             self.assertEqual(call.call_count, 1)
             self.assertNotIn('inFlight', json.loads(state.read_text()))
@@ -195,11 +195,11 @@ class ManagedInboxTest(unittest.TestCase):
                           "meshId": correlation, "prompt": message, "commsPermit": "fixture"})
         return self.exit
 
-    def tick(self, *items, session=SESSION, code=0, errors=()):
+    def tick(self, *items, session=SESSION, code=0, errors=(), require=False):
         out = io.StringIO()
-        with patch.object(waker, "run_producer", return_value=(list(items), list(errors))), contextlib.redirect_stdout(out):
+        with patch.object(waker, "run_producer", return_value=(list(items), list(errors), None)), contextlib.redirect_stdout(out):
             result = waker.main(["run", "--job", "observer", "--session", session, "--state", str(self.state),
-                                 "--managed-inbox-root", str(self.root), "--delivery-only", "--", "fixture"])
+                                 "--managed-inbox-root", str(self.root), "--delivery-only", *(["--require-inbox-receipt"] if require else []), "--", "fixture"])
         self.assertEqual(result, code)
         receipts = "".join(p.read_text() for p in (self.root / "runs").glob("*.jsonl"))
         for marker in ("private-item", "private-error"):
@@ -211,6 +211,72 @@ class ManagedInboxTest(unittest.TestCase):
         with self.dead.open("a") as stream:
             print(json.dumps({"schema": "agent-mesh.inbox-unconfirmed.v1", "batch": batch}), file=stream)
         return batch
+
+    def test_timeout_remains_observable_across_session_change_and_new_wakes(self):
+        with patch.object(waker, "MAX_RECENT", 1):
+            self.tick({"id":"one","source":"list"}, require=True)
+            self.tick({"id":"two","source":"list"}, require=True)
+            self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            result = self.tick(session="00000000-0000-4000-8000-000000000002", require=True, code=4)
+        self.assertEqual(result["outcome"], "receipt-overdue")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
+
+    def test_batch_ack_means_durable_custody_even_when_transport_refuses(self):
+        self.exit = 3
+        with patch.object(waker, "run_producer", return_value=([{"id":"one"}], [], "report-id")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = waker.main(["run","--job","observer","--session",SESSION,"--state",str(self.state),
+                               "--managed-inbox-root",str(self.root),"--delivery-only","--require-inbox-receipt",
+                               "--","fixture"])
+        state = json.loads(self.state.read_text())
+        self.assertEqual(code,3)
+        self.assertEqual(state["producerAck"], "report-id")
+        self.assertEqual(state["pending"][0]["item"], {"id":"one"})
+        self.assertNotIn("lastReceipt",state)
+
+    def test_durable_receipts_require_the_exact_enqueued_batch(self):
+        item = {"source": "mail", "mailbox": "a", "id": "1"}
+        self.tick(item, require=True)
+        self.tick(item, require=True)
+        first, = self.sent
+        batch = self.dead_letter(first)
+        self.tick(require=True)
+        retry = self.sent[1]
+        self.dead_letter(retry)
+        self.tick(require=True)
+        self.assertEqual(len(self.sent), 2)
+        original = first["deliveryId"]
+        state = json.loads(self.state.read_text())
+        self.assertIn(original, state["awaitingReceipt"])
+        self.assertNotIn("sourceReceipts", state)
+        message = waker.inbox.delivery_message(SESSION, batch)
+        def observe(content):
+            self.transcript.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                                  "content": content}) + "\n")
+            self.tick(require=True)
+            return json.loads(self.state.read_text())
+        self.assertIn(original, observe(batch[0])["awaitingReceipt"])
+        self.assertIn(original, observe(message.replace('"id": "1"', '"id": "2"').replace("mail", "test"))["awaitingReceipt"])
+        confirmed = observe(message)
+        self.assertFalse(confirmed["awaitingReceipt"])
+        self.assertEqual(confirmed["sourceReceipts"]["mail:a"]["via"], original)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_alert_receipt_recovers_original_item_keys(self):
+        self.tick({"source": "example", "id": "x"}, require=True)
+        self.dead_letter(self.sent[0])
+        self.tick(require=True)
+        batch = ["AGENT_MESH_INBOX " + json.dumps(self.sent[1])]
+        message = waker.inbox.delivery_message(SESSION, batch)
+        self.transcript.write_text(json.dumps({"type":"queue-operation", "operation":"enqueue",
+                                               "content":message}) + "\n")
+        self.tick(require=True)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["lastReceipt"]["itemKeys"], state["lastDelivery"]["itemKeys"])
+        self.assertEqual(state["lastReceipt"]["via"], self.sent[1]["deliveryId"])
+        self.assertFalse(state["awaitingReceipt"])
 
     def test_dead_letter_queues_one_cautious_alert_and_preserves_ack(self):
         self.tick("private-item", "other")

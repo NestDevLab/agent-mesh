@@ -94,11 +94,11 @@ def locked(path: Path):
         yield True
 
 
-def run_producer(command: list[str], timeout: int) -> tuple[list[Any], list[Any]]:
+def run_producer(command: list[str], timeout: int) -> tuple[list[Any], list[Any], str | None]:
     try:
         done = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [], [{"source": "producer", "error": f"{type(error).__name__}: {error}"}]
+        return [], [{"source": "producer", "error": f"{type(error).__name__}: {error}"}], None
     try:
         report = json.loads(done.stdout)
         new, errors = report["new"], report.get("errors") or []
@@ -106,8 +106,9 @@ def run_producer(command: list[str], timeout: int) -> tuple[list[Any], list[Any]
             raise ValueError("new/errors must be lists")
     except (ValueError, KeyError, TypeError) as error:
         tail = (done.stderr or done.stdout).strip()[-300:]
-        return [], [{"source": "producer", "error": f"exit {done.returncode}, unusable report ({error}): {tail}"}]
-    return new, errors
+        return [], [{"source": "producer", "error": f"exit {done.returncode}, unusable report ({error}): {tail}"}], None
+    batch = report.get("batch")
+    return new, errors, batch if isinstance(batch, str) and len(batch) <= 128 else None
 
 
 def error_lines(errors: list[Any]) -> list[str]:
@@ -142,6 +143,83 @@ def dead_letters(path: Path):
                         yield batch
     except FileNotFoundError:
         return
+
+
+def received(session: str, expected: dict[str, str]) -> set[str]:
+    """Accept only native enqueue evidence for the entire owner-bound batch."""
+    found = set()
+    if not expected:
+        return found
+    if len(session) != 36 or any(char not in "0123456789abcdefABCDEF-" for char in session):
+        raise ValueError("invalid managed receiver session")
+    for row in inbox.transcript_records(session):
+        if row.get("type") != "queue-operation" or row.get("operation") != "enqueue":
+            continue
+        content = row.get("content")
+        if not isinstance(content, str) or "[agent-mesh-delivery:" not in content:
+            continue
+        batch = []
+        matches = set()
+        for line in content.splitlines():
+            if not line.startswith("AGENT_MESH_INBOX "):
+                continue
+            try:
+                entry, end = json.JSONDecoder().raw_decode(line, len("AGENT_MESH_INBOX "))
+            except ValueError:
+                continue
+            batch.append(line[:end])
+            if not isinstance(entry, dict) or entry.get("schema") != "agent-mesh.monitor-inbox.v1":
+                continue
+            key = entry.get("deliveryId")
+            if isinstance(key, str) and key in expected and entry.get("prompt") == expected[key]:
+                matches.add(key)
+        if matches and inbox.delivery_message(session, batch) in content:
+            found.update(matches)
+    return found
+
+
+def observe_receipts(state, recipient):
+    waiting = state.setdefault("awaitingReceipt", {})
+    session = recipient["session"]
+    owners, prompts = {}, {}
+    for key, entry in waiting.items():
+        if entry["session"] != session:
+            continue
+        owners[key] = key
+        prompts[key] = entry["message"]
+        if entry.get("alert"):
+            owners[entry["alert"]] = key
+            prompts[entry["alert"]] = entry["alertMessage"]
+    for key in received(session, prompts):
+        original = owners[key]
+        entry = waiting.pop(original, None)
+        if entry is None:
+            continue
+        receipt = {"correlationId": original, "via": key, "session": session, "at": time.time(),
+                   "itemKeys": entry["itemKeys"]}
+        state["lastReceipt"] = receipt
+        for source in entry["sources"]:
+            receipts = state.setdefault("sourceReceipts", {})
+            if entry["at"] >= receipts.get(source, {}).get("queuedAt", 0):
+                receipts[source] = {**receipt, "queuedAt": entry["at"]}
+    return {key: {"recipient": recipient, "alertFor": None}
+            for key, entry in waiting.items() if entry["session"] == recipient["session"]
+            and not entry.get("alert")}
+
+
+def remember_wake(state, flight, session):
+    waiting = state.setdefault("awaitingReceipt", {})
+    key = flight["correlationId"]
+    if "alertFor" in flight:
+        original = waiting.get(flight["alertFor"])
+        if original:
+            original.update(alert=key, alertMessage=flight["message"])
+        return
+    items = [row["item"] for row in state["pending"] if row["key"] in flight["itemKeys"]]
+    sources = {item["source"] + (":" + item["mailbox"] if isinstance(item.get("mailbox"), str) else "")
+               for item in items if isinstance(item, dict) and isinstance(item.get("source"), str)}
+    waiting[key] = {"session": session, "message": flight["message"], "at": time.time(),
+                    "itemKeys": flight["itemKeys"], "sources": sorted(sources)}
 
 
 def unconfirmed(recent: dict[str, Any], recipient: dict[str, Any]) -> dict[str, str]:
@@ -234,14 +312,20 @@ def run(args: argparse.Namespace) -> int:
             print(json.dumps({"job": args.job, "outcome": "noop", "reason": "previous run still active"}))
             return 0
         state, state_errors = load_state(path)
-        new, errors = run_producer(args.producer, args.producer_timeout)
+        new, errors, batch = run_producer(args.producer, args.producer_timeout)
         errors = state_errors + errors
+        require_receipt = getattr(args, "require_inbox_receipt", False)
         known = {entry["key"] for entry in state["pending"]}
+        if require_receipt:
+            for wake in state.get("awaitingReceipt", {}).values():
+                known.update(wake["itemKeys"])
         for item in new:
             key = item_key(item)
             if key not in known:
                 known.add(key)
                 state["pending"].append({"key": key, "item": item})
+        if batch and require_receipt:
+            state["producerAck"] = batch
         signature = error_signature(errors)
         flight = state.get("inFlight")
         deferred = state.setdefault("pendingErrors", {})
@@ -259,16 +343,28 @@ def run(args: argparse.Namespace) -> int:
         summary = {"job": args.job, "new": len(new), "pending": len(state["pending"]), "errors": len(errors)}
         recipient = {"agent": args.agent, "session": args.session, "inboxRoot": args.managed_inbox_root,
                      "deliveryOnly": args.delivery_only, "resume": args.resume}
-        if flight and flight.get("recipient") != recipient:
+        if flight and (flight.get("recipient") != recipient or
+                       (flight.get("requireReceipt") and not require_receipt)):
             print(json.dumps({**summary, "outcome": "blocked", "reason": "in-flight recipient/configuration changed"}))
             return 3
         managed = args.agent == "claude" and args.delivery_only and args.managed_inbox_root
         recent = state.get("recentDeliveries", {})
+        if require_receipt:
+            try:
+                recent = observe_receipts(state, recipient)
+            except (OSError, ValueError):
+                recent = {}
+                summary["detectionFailed"] = True
+            save_state(path, state)
+            summary["awaitingReceipt"] = len(state["awaitingReceipt"])
         previous_count = len(recent)
         missing = {}
         if managed:
             try:
                 missing = unconfirmed(recent, recipient)
+                if require_receipt:
+                    missing = {key: prompt for key, prompt in missing.items()
+                               if state["awaitingReceipt"][key]["message"] == prompt}
             except (OSError, UnicodeError):
                 summary["detectionFailed"] = True
         for key in missing:
@@ -281,12 +377,22 @@ def run(args: argparse.Namespace) -> int:
         if not state["pending"] and not deferred and not flight and not missing:
             if len(recent) != previous_count:
                 save_state(path, state)
+            if summary.get("detectionFailed") and require_receipt:
+                record(args.job, "failed", args.session, "receiver evidence unavailable")
+                print(json.dumps({**summary, "outcome": "receipt-unknown"}))
+                return 4
+            if require_receipt and state["awaitingReceipt"]:
+                oldest = min(entry["at"] for entry in state["awaitingReceipt"].values())
+                if time.time() - oldest >= 600:
+                    record(args.job, "failed", args.session, "receiver receipt overdue")
+                    print(json.dumps({**summary, "outcome": "receipt-overdue"}))
+                    return 4
             record(args.job, "noop", args.session, "nothing new")
             print(json.dumps({**summary, "outcome": "noop"}))
             return 0
         if not flight:
             flight = {"correlationId": f"waker-{args.job}-{uuid.uuid4()}", "recipient": recipient}
-            if missing:
+            if missing and not (require_receipt and state["pending"] and state.get("preferNew")):
                 # Retire the original and freeze the alert in the same atomic replacement.
                 original = next(iter(missing))
                 del recent[original]
@@ -298,6 +404,12 @@ def run(args: argparse.Namespace) -> int:
                 flight.update(message=compose(args.job, state["pending"], wake_errors),
                               itemKeys=[entry["key"] for entry in state["pending"][:MAX_LISTED]],
                               errorSignature=signature)
+            if require_receipt:
+                flight["requireReceipt"] = True
+                if "alertFor" not in flight:
+                    flight["message"] = flight["message"].replace(
+                        "Act on these; the waker already advanced the cursor and will not resend them.",
+                        "Check IDs for prior handling before acting. A delivery alert may repeat this batch.", 1)
             state["inFlight"] = flight
             save_state(path, state)
         correlation = flight["correlationId"]
@@ -314,7 +426,11 @@ def run(args: argparse.Namespace) -> int:
             record(args.job, "blocked", args.session, f"delivery refused rc={code}")
             print(json.dumps({**summary, "outcome": "blocked", "deliveryExit": code}))
             return 3
-        if managed:
+        if require_receipt:
+            remember_wake(state, flight, args.session)
+            state["preferNew"] = "alertFor" in flight
+            summary["awaitingReceipt"] = len(state["awaitingReceipt"])
+        elif managed:
             recent[correlation] = {"recipient": recipient, "alertFor": flight.get("alertFor")}
             while len(recent) > MAX_RECENT:
                 del recent[next(iter(recent))]
@@ -344,11 +460,15 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--session", required=True, help="owning session UUID")
     runner.add_argument("--managed-inbox-root", help="required for Claude sessions")
     runner.add_argument("--delivery-only", action="store_true", help="acknowledge the native queue, without waiting for a result")
+    runner.add_argument("--require-inbox-receipt", action="store_true",
+                        help="keep queued wakes until the managed receiver records an exact enqueue")
     runner.add_argument("--resume", action="store_true", help="opt in to native Codex resume when idle")
     runner.add_argument("--state", help="defaults to $XDG_STATE_HOME/agent-waker/<job>.json")
     runner.add_argument("--producer-timeout", type=int, default=280)
     runner.add_argument("producer", nargs=argparse.REMAINDER, help="-- command that prints the JSON report")
     args = parser.parse_args(argv)
+    if args.require_inbox_receipt and not (args.agent == "claude" and args.delivery_only and args.managed_inbox_root):
+        parser.error("--require-inbox-receipt needs managed Claude delivery-only mode")
     if args.resume and args.agent != "codex":
         parser.error("--resume requires --agent codex")
     if args.producer[:1] == ["--"]:
