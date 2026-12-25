@@ -44,8 +44,9 @@ across restarts; newly arriving items remain pending for a later batch. A gate
 and only with matching agent, session and correlation. It proves the prior gate
 replay reached transport, not actor response. Queued, unknown and refused status
 never acknowledge. A hold bound to this flight with status `expired` or `refused`
-is terminal for that correlation: the run reports blocked and retires the flight,
-pending items stay, and the next run sends them under a new correlation.
+is terminal for that correlation. The run reports blocked. Regular flights retire
+and pending items are available for a new flight on the next run. For an alert,
+the waker atomically replaces just the correlation ID and retries on the next run.
 Recipient/config changes block existing flights. Old state without `inFlight`
 keeps its pending items and creates a flight on the next send.
 A flight carries at most 40 items; the rest stay pending for the following wake.
@@ -53,16 +54,24 @@ State replacement fsyncs the private temporary file and containing directory.
 
 ## Unconfirmed managed inbox deliveries
 
-With `--delivery-only` and a managed inbox, the waker tracks the last 64 item wakes
-and alerts in the same private (0600) state file. Existing state starts with an empty
+With `--delivery-only` and a managed Claude inbox, the waker tracks the last 64
+deliveries, including error-only wakes, mixed wakes and alerts, in the same
+private (0600) state file. Existing state starts with an empty
 history. Each run checks the matching recipient's `<session>.jsonl.unconfirmed.jsonl`
-for tracked delivery IDs, including on idle runs. A late transcript enqueue for the
-exact inbox batch clears the uncertainty.
+for tracked delivery IDs, including on idle runs. Changing the job's session stops
+tracking the old session while the new one is selected. If a read or decoding error
+interrupts detection, the summary includes `detectionFailed: true` and ordinary
+delivery continues. A transcript enqueue for the exact inbox batch suppresses an
+alert only before it is frozen. A held alert still goes out if the original receipt
+arrives after that point.
 
 If a wake still lacks that receipt, the waker queues one alert with a fresh ID.
-It includes the original correlation and item lines and asks the recipient to check
-for prior handling before acting. The alert keeps the producer's `lastDelivery`
+It includes the original correlation and the `NEW` and `ERROR` lines and asks the
+recipient to check for prior handling before acting. The alert keeps the producer's `lastDelivery`
 intact and uses the same durable flight and gate as a regular wake. New items wait
-for the next available run. If the alert itself is unconfirmed, the waker retires
+for the next available run. Distinct errors observed during an alert, a held flight
+or an exit-4 run wait in private state, one error set per subsequent regular wake.
+The queue holds up to 64 distinct sets of 40 lines each (400 characters per error).
+Excess errors are summarized. If the alert itself is unconfirmed, the waker retires
 it, prints `alert-unconfirmed`, records a `failed` receipt and exits 4 once.
 Run summaries and receipts omit message text.

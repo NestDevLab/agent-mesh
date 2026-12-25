@@ -110,15 +110,21 @@ def run_producer(command: list[str], timeout: int) -> tuple[list[Any], list[Any]
     return new, errors
 
 
-def compose(job: str, pending: list[dict[str, Any]], errors: list[Any]) -> str:
+def error_lines(errors: list[Any]) -> list[str]:
+    lines = ["ERROR " + json.dumps(error, ensure_ascii=False)[:MAX_LINE] for error in errors[:MAX_LISTED]]
+    if len(errors) > MAX_LISTED:
+        lines.append(f"ERROR {len(errors) - MAX_LISTED} additional source errors omitted.")
+    return lines
+
+
+def compose(job: str, pending: list[dict[str, Any]], errors: list[str]) -> str:
     lines = [f"agent-waker {job}: {min(len(pending), MAX_LISTED)} new item(s), {len(errors)} source error(s). "
              "Act on these; the waker already advanced the cursor and will not resend them."]
     for entry in pending[:MAX_LISTED]:
         lines.append("NEW " + json.dumps(entry["item"], ensure_ascii=False)[:MAX_LINE])
     if len(pending) > MAX_LISTED:
         lines.append(f"... {len(pending) - MAX_LISTED} more stay queued for the next wake.")
-    for error in errors:
-        lines.append("ERROR " + json.dumps(error, ensure_ascii=False)[:MAX_LINE])
+    lines.extend(errors)
     return "\n".join(lines)
 
 
@@ -173,7 +179,7 @@ def unconfirmed(recent: dict[str, Any], recipient: dict[str, Any]) -> dict[str, 
 
 
 def alert_message(original: str, prompt: str) -> str:
-    lines = [line for line in prompt.split("\n") if line.startswith("NEW ")]
+    lines = [line for line in prompt.split("\n") if line.startswith(("NEW ", "ERROR "))]
     message = (f"Earlier wake {original} may not have arrived. "
                "Check whether these items were already handled before acting.")
     return "\n".join([message, *lines])
@@ -237,7 +243,15 @@ def run(args: argparse.Namespace) -> int:
                 known.add(key)
                 state["pending"].append({"key": key, "item": item})
         signature = error_signature(errors)
-        wake_errors = errors if signature and signature != state.get("errorSignature") else []
+        flight = state.get("inFlight")
+        deferred = state.setdefault("pendingErrors", {})
+        # A frozen flight or an alert can outlast a transient producer failure.
+        if signature and signature not in deferred and signature not in (
+                state.get("errorSignature"), (flight or {}).get("errorSignature")):
+            if len(deferred) < MAX_RECENT:
+                deferred[signature] = error_lines(errors)
+            else:
+                deferred.setdefault("overflow", ["ERROR Additional producer error sets exceeded the queue limit."])
         if not errors:
             state["errorSignature"] = None
         # Persist before delivering so a crash after the producer advanced its cursor keeps the items.
@@ -245,14 +259,18 @@ def run(args: argparse.Namespace) -> int:
         summary = {"job": args.job, "new": len(new), "pending": len(state["pending"]), "errors": len(errors)}
         recipient = {"agent": args.agent, "session": args.session, "inboxRoot": args.managed_inbox_root,
                      "deliveryOnly": args.delivery_only, "resume": args.resume}
-        flight = state.get("inFlight")
         if flight and flight.get("recipient") != recipient:
             print(json.dumps({**summary, "outcome": "blocked", "reason": "in-flight recipient/configuration changed"}))
             return 3
         managed = args.agent == "claude" and args.delivery_only and args.managed_inbox_root
         recent = state.get("recentDeliveries", {})
         previous_count = len(recent)
-        missing = unconfirmed(recent, recipient) if managed else {}
+        missing = {}
+        if managed:
+            try:
+                missing = unconfirmed(recent, recipient)
+            except (OSError, UnicodeError):
+                summary["detectionFailed"] = True
         for key in missing:
             if recent[key]["alertFor"]:
                 del recent[key]
@@ -260,7 +278,7 @@ def run(args: argparse.Namespace) -> int:
                 record(args.job, "failed", args.session, "alert-unconfirmed")
                 print(json.dumps({**summary, "outcome": "alert-unconfirmed", "correlationId": key}))
                 return 4
-        if not state["pending"] and not wake_errors and not flight and not missing:
+        if not state["pending"] and not deferred and not flight and not missing:
             if len(recent) != previous_count:
                 save_state(path, state)
             record(args.job, "noop", args.session, "nothing new")
@@ -275,6 +293,8 @@ def run(args: argparse.Namespace) -> int:
                 flight.update(alertFor=original, message=alert_message(original, missing[original]),
                               itemKeys=[], errorSignature=None)
             else:
+                signature = next(iter(deferred), None)
+                wake_errors = deferred.pop(signature, [])
                 flight.update(message=compose(args.job, state["pending"], wake_errors),
                               itemKeys=[entry["key"] for entry in state["pending"][:MAX_LISTED]],
                               errorSignature=signature)
@@ -284,13 +304,17 @@ def run(args: argparse.Namespace) -> int:
         code = deliver(args.agent, args.session, correlation, flight["message"],
                        args.managed_inbox_root, args.delivery_only, **({"resume": True} if args.resume else {}))
         if code == DEAD_FLIGHT:
-            state.pop("inFlight", None)
+            if "alertFor" in flight:
+                # The original was retired at freeze time. Only the ID is spent.
+                flight["correlationId"] = f"waker-{args.job}-{uuid.uuid4()}"
+            else:
+                del state["inFlight"]
             save_state(path, state)
         if code not in QUEUED:
             record(args.job, "blocked", args.session, f"delivery refused rc={code}")
             print(json.dumps({**summary, "outcome": "blocked", "deliveryExit": code}))
             return 3
-        if managed and (flight["itemKeys"] or "alertFor" in flight):
+        if managed:
             recent[correlation] = {"recipient": recipient, "alertFor": flight.get("alertFor")}
             while len(recent) > MAX_RECENT:
                 del recent[next(iter(recent))]
@@ -302,7 +326,7 @@ def run(args: argparse.Namespace) -> int:
         state["pending"] = [entry for entry in state["pending"] if entry["key"] not in accepted]
         state.pop("inFlight", None)
         if flight["errorSignature"]:
-            state["errorSignature"] = flight["errorSignature"]
+            state["errorSignature"] = flight["errorSignature"] if errors else None
         save_state(path, state)
         note = "unconfirmed wake alert queued" if "alertFor" in flight else (
             f"transport accepted {len(accepted)} item(s); actor response unverified")
