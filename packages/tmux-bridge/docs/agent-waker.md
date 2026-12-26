@@ -93,6 +93,23 @@ exit 4 on idle ticks after ten minutes. Inspect the receiver before retrying.
 A session change keeps old items visible without sending their contents to a different
 owner. Pre-upgrade dead letters outside the tracked state need separate reconciliation.
 
+If both the original and alert are missing, inspect the pinned receiver for prior
+handling first. After ten minutes, use the two IDs printed by `receipt-overdue`
+to arm a single retry of that alert under the same job lock:
+
+```sh
+agent-waker.py retry-alert --job "$job" --session "$session" --original "$correlation_id" --alert "$alert_id"
+```
+
+Pass the same `--state` if configured. Exit 3 means busy, too early, already armed,
+in flight or mismatched IDs or owner. Exit 4 indicates unreadable receipt state.
+The command only updates private state. The next normal receipt run for that
+session checks for late receipts before freezing a new cautionary alert. A late
+enqueue of the original or any previous alert also counts after the retry.
+As with other frozen alerts, delivery can race with a late receipt. Check item
+IDs before acting. An unconfirmed retry stays visible until reconciled and needs
+a fresh operator decision to retry again. Never clear the state file to recover.
+
 A producer may report a fresh opaque `batch` string with its delta. Receipt mode
 writes `producerAck` in the same atomic snapshot as pending items. Until that exact
 value is visible the producer must retain the items and include them in its next report.
