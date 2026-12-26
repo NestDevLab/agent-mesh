@@ -355,6 +355,30 @@ class ManagedInboxTest(unittest.TestCase):
             self.assertEqual(len(self.sent), 2)
             self.assertFalse(json.loads(self.state.read_text())["awaitingReceipt"])
 
+    def test_pre_upgrade_alert_waits_from_first_observation_and_is_visible(self):
+        original, alert = self.lost_pair()
+        state = json.loads(self.state.read_text())
+        waiting = state["awaitingReceipt"]
+        waiting[original].pop("alertAt")
+        waiting[original]["at"] -= 3600
+        waiting["older"] = {**waiting[original], "session": "other", "at": waiting[original]["at"] - 100}
+        self.state.write_text(json.dumps(state))
+        self.retry_alert(original, alert, code=3)
+        now = waker.time.time()
+        with patch.object(waker.time, "time", return_value=now):
+            summary = self.tick(require=True, code=4)
+            self.assertEqual(summary["overdueCount"], 2)
+            self.assertEqual(summary["correlationId"], original)
+            self.assertEqual(summary["alert"], alert)
+            self.assertEqual(summary["retryAfter"], now + 600)
+        with patch.object(waker.time, "time", return_value=now + 599):
+            self.tick(require=True, code=4)
+            self.retry_alert(original, alert, code=3)
+        with patch.object(waker.time, "time", return_value=now + 600):
+            self.retry_alert(original, alert)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 3)
+
     def test_late_previous_alert_still_settles_after_retry(self):
         original, alert = self.lost_pair()
         with patch.object(waker.time, "time", return_value=waker.time.time() + 700):
