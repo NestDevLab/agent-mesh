@@ -1,5 +1,5 @@
 /** Deterministic link verification; native reads are injected and events remain replayable. */
-import { sessionIdOf, parseSessionId, parseCloudSessionId, refDiffEvents } from './plexus.mjs';
+import { sessionIdOf, parseSessionId, parseCloudSessionId, refDiffEvents, currentRenewal } from './plexus.mjs';
 
 export function linkTargets(graph, { session } = {}) {
   if (session !== undefined) {
@@ -21,8 +21,8 @@ export function successor(graph, node) {
     const members = graph.nodes.filter(n => sessionIdOf(n) === session);
     if (!members.length) return { session, chain, error: 'successor-not-found' };
     const explicit = [...new Set(members.map(n => n.supersededBy).filter(Boolean))];
-    const renewals = (graph.renewals || []).filter(r => r.from === session);
-    const next = explicit.length ? explicit : renewals.length ? [renewals.at(-1).to] : [];
+    const renewal = currentRenewal(graph, session);
+    const next = explicit.length ? explicit : renewal ? [renewal.to] : [];
     if (next.length > 1) return { session, chain, error: 'ambiguous-successor' };
     if (!next.length) return { session, chain };
     session = next[0];
