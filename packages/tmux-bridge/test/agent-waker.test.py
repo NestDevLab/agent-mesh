@@ -223,6 +223,20 @@ class ManagedInboxTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
 
+    def test_removing_receipt_mode_with_outstanding_work_fails_visibly(self):
+        self.tick("private-item", require=True)
+        before = self.state.read_bytes()
+        with patch.object(waker, "run_producer") as producer:
+            summary = self.tick(code=4)
+            producer.assert_not_called()
+        self.assertEqual(summary["outcome"], "blocked")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(len(self.sent), 1)
+        self.enqueue(self.sent[0])
+        self.tick(require=True)
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+
     def test_unreadable_receipt_state_cannot_advance_producer(self):
         for raw in ("{", "[]", '{"pending":[],"awaitingReceipt":42}'):
             self.state.write_text(raw)
