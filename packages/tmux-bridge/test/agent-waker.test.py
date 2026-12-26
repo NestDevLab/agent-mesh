@@ -223,6 +223,18 @@ class ManagedInboxTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
 
+    def test_unreadable_receipt_state_cannot_advance_producer(self):
+        for raw in ("{", "[]", '{"pending":[],"awaitingReceipt":42}'):
+            self.state.write_text(raw)
+            with patch.object(waker, "run_producer") as produce, contextlib.redirect_stdout(io.StringIO()):
+                code = waker.main(["run","--job","observer","--session",SESSION,"--state",str(self.state),
+                                   "--managed-inbox-root",str(self.root),"--delivery-only","--require-inbox-receipt",
+                                   "--","fixture"])
+                self.assertEqual(code,4)
+                produce.assert_not_called()
+            self.assertEqual(self.state.read_text(),raw)
+        self.assertFalse(self.sent)
+
     def test_batch_ack_means_durable_custody_even_when_transport_refuses(self):
         self.exit = 3
         with patch.object(waker, "run_producer", return_value=([{"id":"one"}], [], "report-id")), \
@@ -235,6 +247,22 @@ class ManagedInboxTest(unittest.TestCase):
         self.assertEqual(state["producerAck"], "report-id")
         self.assertEqual(state["pending"][0]["item"], {"id":"one"})
         self.assertNotIn("lastReceipt",state)
+
+    def test_distinct_observations_and_long_payload_survive_until_receipt(self):
+        item = {"source":"list", "preview":"z" * 800, "id":"ref", "observationId":"first"}
+        later = {**item,"observationId":"second"}
+        self.tick(item, require=True)
+        self.tick(item, later, require=True)
+        self.tick(later, require=True)
+        self.assertEqual(len(self.sent), 2)
+        waiting = json.loads(self.state.read_text())["awaitingReceipt"]
+        for sent, expected in zip(self.sent, (item, later)):
+            self.assertEqual(waiting[sent["deliveryId"]]["items"], [expected])
+            row = next(line for line in sent["prompt"].splitlines() if line.startswith("NEW "))
+            ref = json.loads(row[4:])
+            self.assertEqual(ref["version"], waker.item_key(expected))
+            self.assertEqual(ref["observationId"], expected["observationId"])
+            self.assertEqual(ref["id"], "ref")
 
     def test_durable_receipts_require_the_exact_enqueued_batch(self):
         item = {"source": "mail", "mailbox": "a", "id": "1"}
