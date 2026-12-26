@@ -93,8 +93,8 @@ exit 4 on idle ticks after ten minutes. Inspect the receiver before retrying.
 A session change keeps old items visible without sending their contents to a different
 owner. Pre-upgrade dead letters outside the tracked state need separate reconciliation.
 
-Removing `--require-inbox-receipt` with outstanding wakes exits 4 before the
-producer starts and preserves state. Treat this as a service failure. During
+Removing `--require-inbox-receipt` with pending receipts or a frozen
+receipt-mode flight exits 4 before the producer starts and preserves state. Treat this as a service failure. During
 rollback, keep the timer paused until reconciliation is complete. A prior
 version unaware of an armed retry can produce another alert for that wake.
 
