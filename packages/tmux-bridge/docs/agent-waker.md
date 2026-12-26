@@ -97,3 +97,10 @@ A producer may report a fresh opaque `batch` string with its delta. Receipt mode
 writes `producerAck` in the same atomic snapshot as pending items. Until that exact
 value is visible the producer must retain the items and include them in its next report.
 Use a single producer per job. This closes the producer cursor to waker-state crash gap.
+
+Producer observations with a stable `observationId` can carry independent changes
+with identical display fields. Preserve that ID across retries. A long observation
+uses a bounded ID/version reference in the wake. Its complete payload remains
+in the protected state until enqueue. Keep the receiver's state accessible only
+to the owning user. Receipt mode preserves unreadable state and exits 4 before
+starting the producer. Stop the job and reconcile a damaged file through its owner.
