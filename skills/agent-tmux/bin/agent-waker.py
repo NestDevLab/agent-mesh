@@ -57,7 +57,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
         return empty, []
     try:
         state = json.loads(path.read_text())
-        if not isinstance(state.get("pending"), list):
+        if not isinstance(state, dict) or not isinstance(state.get("pending"), list):
             raise ValueError("pending is not a list")
         return state, []
     except (OSError, ValueError) as error:
@@ -118,11 +118,27 @@ def error_lines(errors: list[Any]) -> list[str]:
     return lines
 
 
+def bounded_item(entry):
+    """Keep replay identity and revision visible even if a preview exhausts the line."""
+    item = entry["item"]
+    raw = json.dumps(item, ensure_ascii=False)
+    if not isinstance(item, dict) or not isinstance(item.get("observationId"), str) or not item["observationId"]:
+        return raw[:MAX_LINE]
+    if len(raw) <= MAX_LINE:
+        return raw
+    # The full item is under the observation ID in pending/awaitingReceipt until receipt.
+    ref = {field: item[field] for field in ("observationId", "source", "mailbox", "id") if field in item}
+    ref["version"] = entry["key"]
+    if len(json.dumps(ref, ensure_ascii=False)) > MAX_LINE:
+        ref = {"observationId": item["observationId"][:128], "version": entry["key"]}
+    return json.dumps(ref, ensure_ascii=False)
+
+
 def compose(job: str, pending: list[dict[str, Any]], errors: list[str]) -> str:
     lines = [f"agent-waker {job}: {min(len(pending), MAX_LISTED)} new item(s), {len(errors)} source error(s). "
              "Act on these; the waker already advanced the cursor and will not resend them."]
     for entry in pending[:MAX_LISTED]:
-        lines.append("NEW " + json.dumps(entry["item"], ensure_ascii=False)[:MAX_LINE])
+        lines.append("NEW " + bounded_item(entry))
     if len(pending) > MAX_LISTED:
         lines.append(f"... {len(pending) - MAX_LISTED} more stay queued for the next wake.")
     lines.extend(errors)
@@ -219,7 +235,7 @@ def remember_wake(state, flight, session):
     sources = {item["source"] + (":" + item["mailbox"] if isinstance(item.get("mailbox"), str) else "")
                for item in items if isinstance(item, dict) and isinstance(item.get("source"), str)}
     waiting[key] = {"session": session, "message": flight["message"], "at": time.time(),
-                    "itemKeys": flight["itemKeys"], "sources": sorted(sources)}
+                    "itemKeys": flight["itemKeys"], "sources": sorted(sources), "items": items}
 
 
 def unconfirmed(recent: dict[str, Any], recipient: dict[str, Any]) -> dict[str, str]:
@@ -312,9 +328,16 @@ def run(args: argparse.Namespace) -> int:
             print(json.dumps({"job": args.job, "outcome": "noop", "reason": "previous run still active"}))
             return 0
         state, state_errors = load_state(path)
+        require_receipt = getattr(args, "require_inbox_receipt", False)
+        if not require_receipt and state.get("awaitingReceipt"):
+            print(json.dumps({"job": args.job, "outcome": "blocked", "reason": "receiver evidence still pending"}))
+            return 3
+        if require_receipt and (state_errors or not isinstance(state.get("awaitingReceipt", {}), dict)):
+            record(args.job, "failed", args.session, "unreadable receipt state preserved")
+            print(json.dumps({"job": args.job, "outcome": "state-unreadable"}))
+            return 4
         new, errors, batch = run_producer(args.producer, args.producer_timeout)
         errors = state_errors + errors
-        require_receipt = getattr(args, "require_inbox_receipt", False)
         known = {entry["key"] for entry in state["pending"]}
         if require_receipt:
             for wake in state.get("awaitingReceipt", {}).values():
