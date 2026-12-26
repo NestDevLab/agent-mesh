@@ -131,6 +131,8 @@ export function catalogUpdate(graph, session, options, makeEvent) {
 
 /** One append-only event commits each whole transition, including inherited graph relationships. */
 export function roleOperation(graph, operation, options, makeEvent) {
+  const reinstate = options.reinstate === true;
+  if (reinstate && operation !== 'claim') throw new Error('--reinstate requires role claim');
   if (operation === 'list') return { events: [], result: { claims: (graph.roleClaims || []).filter(c => (!options.project || c.project === options.project) && (!options.role || c.role === options.role) && (!options.ref || c.itemRef === options.ref)).map(c => ({ ...c, status: claimState(c, Date.now(), graph) })).sort((a, b) => String(a.itemRef || '').localeCompare(String(b.itemRef || '')) || (a.order || 0) - (b.order || 0)) } };
   const session = parseCatalogSessionId(options.session);
   const nodes = members(graph, session);
@@ -162,16 +164,33 @@ export function roleOperation(graph, operation, options, makeEvent) {
     return { events: [makeEvent('role.changed', { claim, nodes: [], links: [], edges: [] })], result: { claim, changed: true } };
   }
   if (operation !== 'claim') throw new Error('role operation must be claim, heartbeat, check, release or list');
-  if (nodes.some(n => n.catalogStatus === 'superseded' || n.status === 'closed' || (responsible && (n.catalogStatus === 'closed' || n.surface?.archived === true)))) throw new Error('closed, superseded or archived session cannot claim a role');
+  const superseded = nodes.some(n => n.catalogStatus === 'superseded');
+  if (reinstate && (responsible || !superseded)) throw new Error('--reinstate requires a superseded session and a project role');
+  if ((superseded && !reinstate) || nodes.some(n => n.status === 'closed' ||
+      ((responsible || reinstate) && (n.catalogStatus === 'closed' || n.surface?.archived === true)))) {
+    throw new Error('closed, superseded or archived session cannot claim a role');
+  }
+  if (reinstate && active && claimState(active) === 'active') throw new Error(`cannot reinstate while ${active.session} holds an active claim`);
   if (active) {
     if (active.session === session && claimState(active) === 'active' && !options['take-over']) return { events: [], result: { claim: active, changed: false } };
     if (options['take-over'] !== active.id) throw new Error(`role held by ${active.session} claim ${active.id} (${claimState(active)}); explicit --take-over ${active.id} required`);
-    text(options.reason, 'takeover reason');
   } else if (options['take-over']) throw new Error('takeover claim is no longer current');
+  if (active || reinstate) text(options.reason, reinstate ? 'reinstatement reason' : 'takeover reason');
   if (responsible && (graph.roleClaims || []).some(c => c.role === 'responsible' && c.itemRef === scope.itemRef && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another responsible slot for this item');
   if (!responsible && (graph.roleClaims || []).some(c => c.role !== 'responsible' && c.session === session && c.status === 'active' && c.key !== key)) throw new Error('session already holds another role; release it before changing role or project');
-  const claim = { id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session, status: 'active', ttl, claimedAt: at, heartbeatAt: at, expiresAt: ttl === null ? null : new Date(Date.now() + ttl * 1000).toISOString(), ...(active ? { predecessor: active.id, reason: options.reason } : {}) };
-  const replacements = responsible ? [] : nodes.map(n => ({ ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at }));
+  const claim = {
+    id: `claim-${randomUUID()}`, key, role, ...(responsible ? scope : { project }), session,
+    status: 'active', ttl, claimedAt: at, heartbeatAt: at,
+    expiresAt: ttl === null ? null : new Date(Date.now() + ttl * 1000).toISOString(),
+    ...(active ? { predecessor: active.id } : {}),
+    ...(active || reinstate ? { reason: options.reason } : {}),
+    ...(reinstate ? { reinstated: true } : {}),
+  };
+  const replacements = responsible ? [] : nodes.map(n => {
+    const node = { ...n, catalogRole: role, catalogProject: project, catalogStatus: 'active', updatedAt: at };
+    if (reinstate) delete node.supersededBy;
+    return node;
+  });
   const links = [], edges = [];
   if (!responsible && active && active.session !== session) {
     const oldNodes = graph.nodes.filter(n => sessionIdOf(n) === active.session);

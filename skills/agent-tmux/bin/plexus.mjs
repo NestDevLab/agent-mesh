@@ -79,6 +79,10 @@ export function validateLink(link) {
   if (!(link.until === null || typeof link.until === "string")) throw new Error(`link '${link.id}' has invalid until`);
 }
 
+export function currentRenewal(graph, session) {
+  return graph.renewals?.findLast(r => r.from === session && !r.endedAt);
+}
+
 /** Applies one Plexus event to the mutable projection state and returns its effects for the feed. */
 export function applyPlexusEvent(state, item) {
   const effects = [];
@@ -93,6 +97,11 @@ export function applyPlexusEvent(state, item) {
   const openLinks = () => [...state.links.values()].filter((link) => link.until === null);
   switch (item.type) {
     case "role.changed":
+      // Only the grant carries nodes. Later heartbeats and release reuse the claim.
+      if (item.claim.reinstated && item.nodes.length && state.renewals) {
+        state.renewals = state.renewals.map(r => r.from === item.claim.session && !r.endedAt
+          ? { ...r, endedAt: item.at, endedBy: item.claim.id } : r);
+      }
       if (item.previous) state.roleClaims?.set(item.previous.id, item.previous);
       state.roleClaims?.set(item.claim.id, item.claim);
       for (const node of item.nodes) {
@@ -754,7 +763,7 @@ export function resumeInfo(graph, input = {}, scope = null, probeWriter = () => 
     commands: [], deepLinks: [], hints: [], successor: null,
   };
   const writer = writerState(session.harness, probeWriter(session));
-  const renewal = (graph.renewals || []).filter((item) => item.from === id).at(-1);
+  const renewal = currentRenewal(graph, id);
   const successor = renewal ? sessionView(ctx.view, ctx.sessions.get(renewal.to), renewal.to) : null;
   const reasons = [...session.resumabilityReasons];
   if (session.archived) reasons.push("archived");
