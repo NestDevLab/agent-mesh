@@ -180,8 +180,8 @@ wakes the owner only when an item starts waiting on a person.
 - never touches links from other sources (`bridge-launch`, `operator`, `ui:*`).
 
 An item without `sessions` says nothing about its links, so `sync` leaves them alone unless the item
-is terminal; `sessions: []` removes the adapter's links. One unresolved session makes the whole page
-write nothing and keeps the `plexus` cursor where it was. Refs synced this way need a scheme of
+is terminal; `sessions: []` removes the adapter's links. Missing sessions preserve that item's links
+while resolved links are applied. Ambiguity blocks all writes and cursor advancement. Refs need a scheme of
 lowercase letters, digits and hyphens.
 
 Ledgers that prefer to push can keep calling `mesh-graph link open|close` directly (plexus.md 3.3),

@@ -301,8 +301,11 @@ def changes(adapter, args, before_advance=None):
         response = checked(invoke(adapter, 'changes', request), args.scheme, 'changes')
         if before_advance and not response['errors']:
             response['sync'] = before_advance(response['items'])
-            if response['sync'].get('unresolved'):
+            unresolved = response['sync']['unresolved']
+            if any(row.get('reason') != 'not-found' for row in unresolved):
                 response['errors'].append({'error': 'session references unresolved'})
+            elif unresolved:
+                response['sync']['status'] = 'advanced-with-unresolved'
         if not args.peek and not response['errors']:
             state['cursors'][key] = response['cursor']
             save(path, state)
