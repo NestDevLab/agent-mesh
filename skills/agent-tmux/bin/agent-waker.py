@@ -238,6 +238,7 @@ def remember_wake(state, flight, session):
         if original:
             if original.pop("retryAlert", False):
                 original.setdefault("priorAlerts", []).append(original["alert"])
+                state.setdefault("lastOperatorAlert", {})[session] = time.time()
             original.update(alert=key, alertMessage=flight["message"], alertAt=time.time())
         return
     items = [row["item"] for row in state["pending"] if row["key"] in flight["itemKeys"]]
@@ -330,8 +331,15 @@ def record(job: str, outcome: str, session: str, note: str) -> None:
                    capture_output=True)
 
 
-def retry_alert(args: argparse.Namespace) -> int:
-    """Arm exactly one cautionary retry. Only a receiver enqueue can settle it."""
+def retry_window(state, session):
+    """Serialize operator retries across every outstanding wake for this job and owner."""
+    for entry in state["awaitingReceipt"].values():
+        if entry["session"] == session and (entry.get("retryAlert") or entry.get("priorAlerts")):
+            return None
+    return state.get("lastOperatorAlert", {}).get(session, 0) + RECEIPT_TIMEOUT
+
+
+def recover(args: argparse.Namespace) -> int:
     path = Path(args.state) if args.state else state_dir() / f"{args.job}.json"
     with locked(path) as acquired:
         if not acquired:
@@ -341,18 +349,29 @@ def retry_alert(args: argparse.Namespace) -> int:
         if errors or state.get("schema") != SCHEMA or not isinstance(waiting, dict):
             return 4
         entry = waiting.get(args.original)
-        if (not isinstance(entry, dict) or not args.alert or entry.get("alert") != args.alert
-                or entry.get("session") != args.session or not args.original.startswith(f"waker-{args.job}-")
-                or state.get("inFlight") or entry.get("retryAlert")):
+        if (not isinstance(entry, dict) or entry.get("alert") != args.alert
+                or entry.get("session") != args.session or args.original.rsplit("-", 5)[0] != f"waker-{args.job}"
+                or state.get("inFlight")):
             return 3
-        if "alertAt" not in entry:
-            return 3
-        since = entry["alertAt"]
-        if not isinstance(since, (float, int)) or not isinstance(entry.get("alertMessage"), str):
-            return 4
-        if time.time() - since < RECEIPT_TIMEOUT:
-            return 3
-        entry["retryAlert"] = True
+        now = time.time()
+        if args.command == "reconcile-wake":
+            if not isinstance(entry.get("at"), (float, int)):
+                return 4
+            if now - entry["at"] < RECEIPT_TIMEOUT:
+                return 3
+            # Keep the original payload and its IDs distinct from receiver evidence.
+            state.setdefault("operatorHandled", {})[args.original] = {**entry, "handledAt": now}
+            del waiting[args.original]
+        else:
+            window = retry_window(state, args.session)
+            if window is None or now < window or not args.alert or "alertAt" not in entry:
+                return 3
+            since = entry["alertAt"]
+            if not isinstance(since, (float, int)) or not isinstance(entry.get("alertMessage"), str):
+                return 4
+            if now - since < RECEIPT_TIMEOUT:
+                return 3
+            entry["retryAlert"] = True
         save_state(path, state)
         return 0
 
@@ -454,10 +473,14 @@ def run(args: argparse.Namespace) -> int:
                     candidates = [(entry["alertAt"], key) for key, entry in overdue.items()
                                   if entry["session"] == args.session and entry.get("alert")
                                   and not entry.get("retryAlert")]
-                    if candidates:
+                    key = min(overdue, key=lambda uid: overdue[uid]["at"])
+                    summary.update(reconcileOriginal=key, reconcileSession=overdue[key]["session"],
+                                   reconcileAlert=overdue[key].get("alert"))
+                    window = retry_window(state, args.session)
+                    if candidates and window is not None:
                         since, original = min(candidates)
                         summary.update(correlationId=original, alert=overdue[original]["alert"],
-                                       retryAfter=since + RECEIPT_TIMEOUT)
+                                       retryAfter=max(window, since + RECEIPT_TIMEOUT))
                     print(json.dumps(summary))
                     return 4
             record(args.job, "noop", args.session, "nothing new")
@@ -540,15 +563,20 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--producer-timeout", type=int, default=280)
     runner.add_argument("producer", nargs=argparse.REMAINDER, help="-- command that prints the JSON report")
     retry = sub.add_parser("retry-alert", help="after checking the receiver, arm one overdue alert retry")
-    retry.add_argument("--job", required=True)
-    retry.add_argument("--state")
-    retry.add_argument("--session", required=True)
-    retry.add_argument("--original", required=True, help="original wake correlation ID")
-    retry.add_argument("--alert", required=True, help="current alert correlation ID")
+    reconcile = sub.add_parser("reconcile-wake", help="archive one overdue wake after verified manual handling")
+    for command in (retry, reconcile):
+        command.add_argument("--job", required=True)
+        command.add_argument("--state")
+        command.add_argument("--session", required=True, help="original owning session UUID")
+        command.add_argument("--original", required=True, help="original wake correlation ID")
+        command.add_argument("--alert", required=command is retry, help="exact current alert ID if present")
+    reconcile.add_argument("--confirm-handled", action="store_true", required=True,
+                           help="confirm every observation was checked and handled by the owner")
     args = parser.parse_args(argv)
-    if args.command == "retry-alert":
-        code = retry_alert(args)
-        print(json.dumps({"job": args.job, "outcome": {0: "retry-armed", 3: "blocked", 4: "state-unreadable"}[code]}))
+    if args.command in ("retry-alert", "reconcile-wake"):
+        code = recover(args)
+        success = "retry-armed" if args.command == "retry-alert" else "operator-handled"
+        print(json.dumps({"job": args.job, "outcome": {0: success, 3: "blocked", 4: "state-unreadable"}[code]}))
         return code
     if args.require_inbox_receipt and not (args.agent == "claude" and args.delivery_only and args.managed_inbox_root):
         parser.error("--require-inbox-receipt needs managed Claude delivery-only mode")
