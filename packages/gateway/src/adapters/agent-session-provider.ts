@@ -1132,7 +1132,14 @@ function nativeCallResult(result: { code: number; stdout: string; stderr: string
   if (result.code === 65) return { ok: true, result_error_code: "result_no_output", error: `Agent produced no textual result${suffix}` };
   if (result.code === 66) return { ok: true, result_error_code: "result_uncorrelated", error: `Agent output was not correlated${suffix}` };
   if (result.code === 67) return { ok: true, result_error_code: "result_parsing_failure", error: `Agent result parsing failed${suffix}` };
-  if (result.code === 124) return { ok: true, result_error_code: "result_timeout", error: `Agent result collection timed out${suffix}` };
+  if (result.code === 124) {
+    // The bridge emits this specific timeout only after seeing the request anchor in the transcript.
+    const observed = detail === "agent-native-call: correlated native session result collection timed out";
+    return {
+      ok: true, result_error_code: "result_timeout", error: `Agent result collection timed out${suffix}`,
+      ...(observed ? { native_input_observed: true } : {})
+    };
+  }
   if (result.code === 78) return { ok: false, error_code: "active_external_writer", error: "Claude session is active but is not owned by the configured managed transport." };
   if (result.code === 79) return { ok: false, error_code: "session_interaction_unsupported", error: "Codex spawned sub-agent sessions are readable but do not accept direct queued turns." };
   return { ok: false, error: `Agent native session call failed${suffix}` };

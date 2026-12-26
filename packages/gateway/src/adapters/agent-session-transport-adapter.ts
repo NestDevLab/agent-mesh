@@ -54,6 +54,7 @@ export class AgentSessionTransportAdapter implements MeshTransportAdapter {
           ...(result.reply === undefined ? {} : { reply: result.reply }),
           ...(result.result_error_code === undefined ? {} : {
             result_error_code: result.result_error_code,
+            ...(result.native_input_observed ? { native_input_observed: true } : {}),
             result_error: result.error ?? result.result_error_code
           })
         }
