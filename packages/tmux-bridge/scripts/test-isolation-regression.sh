@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the complete bridge suite in a private runtime and prove it did not alter
-# either the operational graph or the package's checked-in agent configs.
+# Run the bridge suite in a private runtime and check for fixture events
+# in the default graph and changes to the package's checked-in agent configs.
 
 set -euo pipefail
 
@@ -11,11 +11,9 @@ DEFAULT_GRAPH="$HOST_STATE_HOME/agent-mesh/graph"
 RUN_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-mesh-test-runtime.XXXXXX")"
 TEST_STATE="$RUN_ROOT/state"
 TEST_AGENTS="$RUN_ROOT/agents"
-BEFORE_GRAPH="$RUN_ROOT/default-graph.before"
 BEFORE_AGENTS="$RUN_ROOT/package-agents.before"
-AFTER_GRAPH="$RUN_ROOT/default-graph.after"
 AFTER_AGENTS="$RUN_ROOT/package-agents.after"
-BEFORE_EVENTS="$RUN_ROOT/default-graph.events.before.jsonl"
+BEFORE_EVENTS="$RUN_ROOT/default-graph.events.before.json"
 
 snapshot() {
     local path="$1" output="$2" file rel digest
@@ -38,13 +36,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-snapshot "$DEFAULT_GRAPH" "$BEFORE_GRAPH"
 snapshot "$BRIDGE_DIR/agents" "$BEFORE_AGENTS"
-if [[ -f "$DEFAULT_GRAPH/events.jsonl" ]]; then
-    cp "$DEFAULT_GRAPH/events.jsonl" "$BEFORE_EVENTS"
-else
-    : > "$BEFORE_EVENTS"
-fi
+python3 "$SCRIPT_DIR/check-graph-events.py" capture "$DEFAULT_GRAPH/events.jsonl" "$BEFORE_EVENTS"
 mkdir -p "$TEST_AGENTS"
 cp "$BRIDGE_DIR/agents/"*.conf "$TEST_AGENTS/"
 
@@ -54,6 +47,7 @@ export MESH_GRAPH_DISABLE=0
 export AGENT_MESH_AGENTS_DIR="$TEST_AGENTS"
 
 cd "$BRIDGE_DIR"
+python3 test/graph-events-isolation.test.py
 node --test test/*.test.mjs
 scripts/agent-result-test.sh
 python3 test/bridge-launch-record.test.py
@@ -93,29 +87,9 @@ python3 test/lifecycle-engine.test.py
 scripts/session-link-test.sh
 scripts/desktop-session-link-test.sh
 
-snapshot "$DEFAULT_GRAPH" "$AFTER_GRAPH"
+# graph.json may refresh during the suite. Check the event stream directly.
+python3 scripts/check-graph-events.py verify "$DEFAULT_GRAPH/events.jsonl" "$BEFORE_EVENTS"
 snapshot "$BRIDGE_DIR/agents" "$AFTER_AGENTS"
-if ! cmp -- "$BEFORE_GRAPH" "$AFTER_GRAPH" >/dev/null; then
-    # graph.json may legitimately refresh while the suite is running. Its
-    # append-only events remain sufficient to prove that this suite registered
-    # no fixture session in the operational graph.
-    node - "$BEFORE_EVENTS" "$DEFAULT_GRAPH/events.jsonl" <<'NODE'
-const fs = require("fs");
-const before = fs.readFileSync(process.argv[2], "utf8");
-const currentPath = process.argv[3];
-const current = fs.existsSync(currentPath) ? fs.readFileSync(currentPath, "utf8") : "";
-if (!current.startsWith(before)) throw new Error("default graph event stream was rewritten during the suite");
-const fixtureTarget = /^(?:iso-(?:live|transient)-|mesh-(?:smoke|bash-smoke|idle-expiry-test)-|launch-options-|mesh-codex-main$)/;
-for (const line of current.slice(before.length).trim().split("\n")) {
-  if (!line) continue;
-  const event = JSON.parse(line);
-  const target = event.node?.tmuxTarget;
-  if (typeof target === "string" && fixtureTarget.test(target)) {
-    throw new Error(`suite fixture reached default graph: ${target}`);
-  }
-}
-NODE
-fi
 cmp -- "$BEFORE_AGENTS" "$AFTER_AGENTS" \
     || { echo "FAIL: full bridge suite modified package agents directory" >&2; exit 1; }
 
