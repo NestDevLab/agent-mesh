@@ -226,15 +226,30 @@ class ManagedInboxTest(unittest.TestCase):
     def test_removing_receipt_mode_with_outstanding_work_fails_visibly(self):
         self.tick("private-item", require=True)
         before = self.state.read_bytes()
-        with patch.object(waker, "run_producer") as producer:
-            summary = self.tick(code=4)
-            producer.assert_not_called()
-        self.assertEqual(summary["outcome"], "blocked")
+        self.assert_receipt_guard()
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(len(self.sent), 1)
         self.enqueue(self.sent[0])
         self.tick(require=True)
         self.tick()
+        self.assertEqual(len(self.sent), 1)
+
+    def assert_receipt_guard(self):
+        with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+            code = waker.main(["run", "--job", "observer", "--session", SESSION, "--state", str(self.state),
+                               "--managed-inbox-root", str(self.root), "--delivery-only", "--", "fixture"])
+        self.assertEqual(code, 4)
+        producer.assert_not_called()
+
+    def test_receipt_only_frozen_flight_prevents_legacy_producer(self):
+        self.exit = 3
+        self.tick("private-item", require=True, code=3)
+        before = self.state.read_bytes()
+        frozen = json.loads(before)
+        self.assertFalse(frozen.get("awaitingReceipt"))
+        self.assertTrue(frozen["inFlight"]["requireReceipt"])
+        self.assert_receipt_guard()
+        self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(len(self.sent), 1)
 
     def test_unreadable_receipt_state_cannot_advance_producer(self):

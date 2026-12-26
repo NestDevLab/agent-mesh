@@ -384,7 +384,8 @@ def run(args: argparse.Namespace) -> int:
             return 0
         state, state_errors = load_state(path)
         require_receipt = getattr(args, "require_inbox_receipt", False)
-        if not require_receipt and state.get("awaitingReceipt"):
+        flight = state.get("inFlight")
+        if not require_receipt and (state.get("awaitingReceipt") or (flight or {}).get("requireReceipt")):
             record(args.job, "failed", args.session, "receipt mode disabled with outstanding wakes")
             print(json.dumps({"job": args.job, "outcome": "blocked", "reason": "receiver evidence still pending"}))
             return 4
@@ -406,7 +407,6 @@ def run(args: argparse.Namespace) -> int:
         if batch and require_receipt:
             state["producerAck"] = batch
         signature = error_signature(errors)
-        flight = state.get("inFlight")
         deferred = state.setdefault("pendingErrors", {})
         # A frozen flight or an alert can outlast a transient producer failure.
         if signature and signature not in deferred and signature not in (
@@ -422,8 +422,7 @@ def run(args: argparse.Namespace) -> int:
         summary = {"job": args.job, "new": len(new), "pending": len(state["pending"]), "errors": len(errors)}
         recipient = {"agent": args.agent, "session": args.session, "inboxRoot": args.managed_inbox_root,
                      "deliveryOnly": args.delivery_only, "resume": args.resume}
-        if flight and (flight.get("recipient") != recipient or
-                       (flight.get("requireReceipt") and not require_receipt)):
+        if flight and flight.get("recipient") != recipient:
             print(json.dumps({**summary, "outcome": "blocked", "reason": "in-flight recipient/configuration changed"}))
             return 3
         managed = args.agent == "claude" and args.delivery_only and args.managed_inbox_root
