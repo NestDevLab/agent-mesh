@@ -39,6 +39,20 @@ and lineage edges and copies them to the successor (omitting self edges). The ol
 An explicit same-session renewal also requires the incumbent id once expired and generates a new token.
 Automatic clients must never add takeover to a conflict retry. A live takeover is an operator decision.
 
+To return a role to a superseded session after the holder releases it, run:
+
+```sh
+mesh-graph role claim --session claude:<uuid> --role director --project example \
+  --reinstate --reason "Original holder resumed work"
+```
+
+Reinstatement requires an open, unarchived session and a reason. A live claim blocks it even
+with `--take-over`. For a stale claim, add `--take-over <stale-claim-id>` to supersede its holder
+and inherit its links and edges. A released holder keeps its catalog status and relationships.
+The new claim records `reinstated: true` and the reason in the same `role.changed` event.
+The restored session becomes active with a fresh token. Its old successor pointer is cleared
+and earlier outgoing renewals remain in history but stop redirecting links and resume queries.
+
 This is cooperative exclusion: consumers must acquire before starting, check the token before every
 state mutation and heartbeat during work. An expired or superseded writer must stop immediately.
 A claim alone cannot kill a process or make an unrelated filesystem write atomic with lease checking.

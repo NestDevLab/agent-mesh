@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { roleOperation, claimState, catalogList } from '../bin/session-catalog.mjs';
+import { successor } from '../bin/session-links.mjs';
+import { applyPlexusEvent, resumeInfo } from '../bin/plexus.mjs';
 const exec = promisify(execFile);
 const bin = new URL('../bin/mesh-graph.mjs', import.meta.url).pathname;
 const a = 'claude:11111111-1111-4111-8111-111111111111', b = 'codex:22222222-2222-4222-8222-222222222222';
@@ -71,6 +73,69 @@ test('takeover atomically supersedes, inherits links and edges, fences the old t
  const events=(await readFile(join(state,'snapshot.json'),'utf8'));
  assert.match(events,/roleClaims/);
  assert.notEqual((await run(state,...claim(a))).code,0);
+}));
+
+test('reinstate takes back a stale lease by exact id without a successor cycle', () => {
+ const nodes = [a,b].map((s,i)=>({id:String(i),agent:s.split(':')[0],runtimeUuid:s.split(':')[1],status:'active'}));
+ const state = {nodes:new Map(nodes.map(n=>[n.id,n])),roleClaims:new Map(),links:new Map(),edges:new Map(),renewals:[]};
+ const graph = () => ({nodes:[...state.nodes.values()],roleClaims:[...state.roleClaims.values()],renewals:state.renewals,edges:[],links:[]});
+ const event = (type,fields) => ({type,at:new Date().toISOString(),...fields});
+ const take = (session,extra={}) => roleOperation(graph(),'claim',
+   {session,role:'director',project:'example',...extra},event).events[0];
+ const first = take(a);
+ applyPlexusEvent(state,first);
+ const second = take(b,{'take-over':first.claim.id,reason:'Handoff'});
+ applyPlexusEvent(state,second);
+ applyPlexusEvent(state,{type:'session.renewed',from:a,to:b,at:second.claim.claimedAt});
+ const opts = {reinstate:true,'take-over':second.claim.id,reason:'Restore original holder'};
+ state.roleClaims.set(second.claim.id,{...second.claim,expiresAt:new Date(0).toISOString()});
+ const restored = take(a,opts);
+ assert.equal(restored.previous.staleAtTakeover,true);
+ assert.equal(restored.claim.predecessor,second.claim.id);
+ assert.throws(()=>take(b,opts),/superseded/);
+ assert.throws(()=>take(a,{'take-over':second.claim.id,reason:opts.reason}),/superseded/);
+ assert.throws(()=>take(a,{...opts,'take-over':undefined}),/--take-over/);
+ assert.throws(()=>take(a,{...opts,'take-over':first.claim.id}),/--take-over/);
+ for (const reason of [undefined,'   ']) assert.throws(()=>take(a,{...opts,reason}),/reason/);
+ const original = state.nodes.get('0');
+ for (const flags of [{status:'closed'},{surface:{archived:true}}]) {
+  state.nodes.set('0',{...original,...flags});
+  assert.throws(()=>take(a,opts),/closed|archived/);
+ }
+ state.nodes.set('0',original);
+ applyPlexusEvent(state,restored);
+ assert.throws(()=>take(b,{...opts,'take-over':restored.claim.id}),/active/);
+ assert.equal(state.renewals[0].endedBy,restored.claim.id);
+ assert.equal(resumeInfo(graph(),{session:a}).successor,null);
+ assert.deepEqual(successor(graph(),state.nodes.get('0')),{session:a,chain:[a]});
+ assert.deepEqual(successor(graph(),state.nodes.get('1')),{session:a,chain:[b,a]});
+});
+
+test('reinstate returns a released role to its original holder and survives replay', () => fixture(async state => {
+ const first = (await ok(state,...claim(a))).claim;
+ const next = (await ok(state,...claim(b,'--take-over',first.id,'--reason','Handoff'))).claim;
+ await ok(state,'renew','--from',a,'--to',b);
+ await ok(state,...action('release',b,next.id));
+ assert.notEqual((await run(state,...claim(a,'--reinstate'))).code,0);
+ assert.notEqual((await run(state,...claim(a))).code,0);
+ const restored = (await ok(state,...claim(a,'--reinstate','--reason','Return to original holder'))).claim;
+ assert.equal(restored.reinstated,true);
+ assert.equal(restored.reason,'Return to original holder');
+ assert.notEqual(restored.id,first.id);
+ await ok(state,...action('check',a,restored.id));
+ assert.notEqual((await run(state,...action('check',a,first.id))).code,0);
+ const graph = await ok(state,'show');
+ const original = graph.nodes.find(n=>n.agent==='claude');
+ assert.equal(original.catalogStatus,'active');
+ assert.equal(Object.hasOwn(original,'supersededBy'),false);
+ assert.equal(graph.nodes.find(n=>n.agent==='codex').catalogStatus,'active');
+ assert.deepEqual(successor(graph,original),{session:a,chain:[a]});
+ assert.deepEqual(graph.roleClaims.map(c=>c.status),['superseded','released','active']);
+ await rm(join(state,'checkpoint.json'));
+ assert.deepEqual(await ok(state,'show'),graph);
+ assert.equal((await ok(state,'renew','--from',a,'--to',b)).changed,true);
+ const renewed = await ok(state,'show');
+ assert.deepEqual(successor(renewed,original),{session:b,chain:[a,b]});
 }));
 
 test('stale claims require named takeover, expired heartbeat fails, daily and holding roles are global', () => {
