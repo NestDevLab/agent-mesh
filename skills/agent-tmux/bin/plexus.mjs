@@ -1140,6 +1140,7 @@ export function ledgerSyncEvents(graph, items, at = new Date().toISOString()) {
     if (typeof item.title !== 'string' || item.title.length > 512 || /[\r\n]/.test(item.title) || !['open', 'active', 'waiting', 'blocked', 'done', 'cancelled', 'deleted'].includes(item.status)) throw new Error('invalid ledger item');
     const terminal = ['done', 'cancelled', 'deleted'].includes(item.status);
     const desired = new Map();
+    const unresolvedBefore = unresolved.length;
     if (!terminal) {
       // Omission is not evidence of removal; only a present sessions array asserts links.
       if (item.sessions === undefined) continue;
@@ -1156,11 +1157,16 @@ export function ledgerSyncEvents(graph, items, at = new Date().toISOString()) {
         desired.set(matches[0] + '/' + role, { session: matches[0], role });
       }
     }
+    // An incomplete list cannot establish that an existing link was removed.
+    const complete = unresolved.length === unresolvedBefore;
     const open = (graph.links || []).filter(link => link.ref === item.ref && link.until === null);
     for (const link of open) {
       if (link.source !== 'ledger-write') continue;
-      if (!desired.has(link.session + '/' + link.role)) events.push({ type: 'link.closed', linkId: link.id, closedBy: 'ledger-write' });
-      else if (!link.lastActivityAt || Date.parse(at) - Date.parse(link.lastActivityAt) >= TOUCH_COALESCE_MS) events.push({ type: 'link.touched', linkId: link.id, evidence: item.updatedAt ? [item.ref + '@' + item.updatedAt] : [] });
+      if (!desired.has(link.session + '/' + link.role)) {
+        if (complete) events.push({ type: 'link.closed', linkId: link.id, closedBy: 'ledger-write' });
+        continue;
+      }
+      if (!link.lastActivityAt || Date.parse(at) - Date.parse(link.lastActivityAt) >= TOUCH_COALESCE_MS) events.push({ type: 'link.touched', linkId: link.id, evidence: item.updatedAt ? [item.ref + '@' + item.updatedAt] : [] });
     }
     for (const value of desired.values()) {
       // The existing unique link may belong to an operator or bridge; do not adopt it.
@@ -1168,6 +1174,6 @@ export function ledgerSyncEvents(graph, items, at = new Date().toISOString()) {
       events.push({ type: 'link.opened', link: newLink({ ...value, ref: item.ref, source: 'ledger-write', title: item.title, at }) });
     }
   }
-  // An unresolved identity cannot justify closing any link or advancing this page.
-  return { events: unresolved.length ? [] : events, unresolved };
+  const blocked = unresolved.some(row => row.reason !== 'not-found');
+  return { events: blocked ? [] : events, unresolved };
 }

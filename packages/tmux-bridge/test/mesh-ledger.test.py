@@ -249,16 +249,59 @@ class LedgerCLI(unittest.TestCase):
         self.assertIsNotNone(next(link for link in links if link['id'] == owned['id'])['until'])
         self.assertIsNone(next(link for link in links if link['source'] == 'operator')['until'])
 
+    def test_sync_advances_past_absent_sessions_and_retries_on_change_or_full(self):
+        self.seed_graph()
+        missing = {'session': '33333333'}
+        valid = {'session': '11111111'}
+        item = self.write(sessions=[valid, missing])
+        other = {**item, 'ref': 'work:B', 'sessions': [{'session': '22222222'}]}
+        (self.items / 'B.json').write_text(json.dumps(other))
+        sync = ('sync', '--scheme', 'work')
+        page = self.run_cli(*sync, '--full')
+        self.assertEqual(page['errors'], [])
+        self.assertEqual(page['sync']['status'], 'advanced-with-unresolved')
+        self.assertEqual(page['sync']['unresolved'], [
+            {'ref': 'work:A', 'session': missing['session'], 'reason': 'not-found'}])
+        self.assertCountEqual([link['ref'] for link in self.graph('show')['links']], ['work:A', 'work:B'])
+        clean = self.run_cli(*sync)
+        self.assertEqual(clean['items'], [])
+        self.assertNotEqual(clean['sync'].get('status'), page['sync']['status'])
+
+        self.write('active', sessions=[missing])
+        self.assertEqual(self.run_cli(*sync)['sync']['unresolved'], page['sync']['unresolved'])
+        self.assertEqual(self.run_cli(*sync)['items'], [])
+        self.assertEqual([link['until'] for link in self.graph('show')['links']], [None, None])
+        self.graph('add', '--agent', 'codex', '--runtime-uuid', '33333333-3333-4333-8333-333333333333',
+                   '--cwd', str(self.root), '--tmux-target', 'test-late')
+        self.assertEqual(self.run_cli(*sync, '--full')['sync']['unresolved'], [])
+        active = [link for link in self.graph('show')['links'] if link['ref'] == 'work:A' and link['until'] is None]
+        self.assertEqual(len(active), 1)
+        self.assertTrue(active[0]['session'].startswith('codex:33333333'))
+
+    def test_sync_blocks_adapter_errors_and_malformed_sessions(self):
+        self.seed_graph()
+        sync = ('sync', '--scheme', 'work')
+        self.run_cli(*sync)
+        path = self.root / 'state/agent-mesh/ledger/cursors.json'
+        before = path.read_bytes()
+        self.write(sessions=[{'session': '33333333'}])
+        self.assertTrue(self.run_cli(*sync, mode='partial')['errors'])
+        self.assertEqual(path.read_bytes(), before)
+        self.write(sessions=[{'session': 'invalid'}])
+        self.assertTrue(self.run_cli(*sync, code=1)['errors'])
+        self.assertEqual(path.read_bytes(), before)
+
     def test_sync_prefix_resolution_is_unique_and_never_advances_on_ambiguity(self):
         self.seed_graph()
         self.write(sessions=[{'session': '11111111'}])
         self.run_cli('sync', '--scheme', 'work', '--full')
         self.graph('add', '--agent', 'claude', '--runtime-uuid', '11111111-1111-4111-8111-111111111111', '--cwd', str(self.root), '--tmux-target', 'test-claude')
-        self.write('active', sessions=[{'session': '11111111'}])
+        self.write('active', sessions=[{'session': '33333333'}, {'session': '11111111'}])
         path = self.root / 'state/agent-mesh/ledger/cursors.json'
         before = path.read_bytes()
         result = self.run_cli('sync', '--scheme', 'work')
-        self.assertEqual(result['sync']['unresolved'][0]['reason'], 'ambiguous')
+        self.assertTrue(result['errors'])
+        self.assertEqual([row['reason'] for row in result['sync']['unresolved']], ['not-found', 'ambiguous'])
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(len([link for link in self.graph('show')['links'] if link['until'] is None]), 1)
         self.write('active', sessions=[{'session': 'codex:11111111'}])

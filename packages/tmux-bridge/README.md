@@ -663,8 +663,9 @@ links through the existing graph lock/event stream. It requires an already
 migrated graph; it never migrates one. Only `ledger-write` links are touched or
 closed. Missing `sessions` is unknown, while `sessions: []` explicitly removes
 that adapter's assertions. Terminal items close its assertions regardless of
-session hints. Prefixes must resolve uniquely; an unresolved page makes no graph
-writes and does not advance its cursor. `linkSessions: false` disables sync.
+session hints. `linkSessions: false` disables sync.
+Missing sessions appear in `sync.unresolved`, with `sync.status` set to `advanced-with-unresolved` and empty `errors`.
+Sync retries them on item changes or `--full`. Ambiguous matches still block the page.
 
 The lower-level operation is `mesh-graph ledger sync --input <json|->`, with an
 `items` array. Both entry points use the same Plexus links, not a separate store.
