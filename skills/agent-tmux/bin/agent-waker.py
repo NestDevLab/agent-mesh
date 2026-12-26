@@ -385,8 +385,9 @@ def run(args: argparse.Namespace) -> int:
         state, state_errors = load_state(path)
         require_receipt = getattr(args, "require_inbox_receipt", False)
         if not require_receipt and state.get("awaitingReceipt"):
+            record(args.job, "failed", args.session, "receipt mode disabled with outstanding wakes")
             print(json.dumps({"job": args.job, "outcome": "blocked", "reason": "receiver evidence still pending"}))
-            return 3
+            return 4
         if require_receipt and (state_errors or not isinstance(state.get("awaitingReceipt", {}), dict)):
             record(args.job, "failed", args.session, "unreadable receipt state preserved")
             print(json.dumps({"job": args.job, "outcome": "state-unreadable"}))
