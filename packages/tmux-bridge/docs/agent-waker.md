@@ -94,8 +94,11 @@ A session change keeps old items visible without sending their contents to a dif
 owner. Pre-upgrade dead letters outside the tracked state need separate reconciliation.
 
 If both the original and alert are missing, inspect the pinned receiver for prior
-handling first. After ten minutes, use the two IDs printed by `receipt-overdue`
-to arm a single retry of that alert under the same job lock:
+handling first. The idle `receipt-overdue` summary counts all overdue wakes and
+shows the oldest alert for the current session. Its `retryAfter` Unix timestamp
+is ten minutes after the latest alert was queued. For older state lacking an
+alert timestamp the interval starts at the first normal receipt check after
+upgrade. Once eligible, use the two IDs to arm one retry under the job lock:
 
 ```sh
 agent-waker.py retry-alert --job "$job" --session "$session" --original "$correlation_id" --alert "$alert_id"

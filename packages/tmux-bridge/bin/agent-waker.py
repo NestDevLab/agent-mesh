@@ -208,6 +208,9 @@ def observe_receipts(state, recipient):
             owners[prior] = key
             prompts[prior] = entry["alertMessage"]
         if entry.get("alert"):
+            if "alertAt" not in entry:
+                # Older state knows only when the original was queued.
+                entry["alertAt"] = time.time()
             owners[entry["alert"]] = key
             prompts[entry["alert"]] = entry["alertMessage"]
     for key in received(session, prompts):
@@ -342,7 +345,9 @@ def retry_alert(args: argparse.Namespace) -> int:
                 or entry.get("session") != args.session or not args.original.startswith(f"waker-{args.job}-")
                 or state.get("inFlight") or entry.get("retryAlert")):
             return 3
-        since = entry.get("alertAt", entry.get("at"))
+        if "alertAt" not in entry:
+            return 3
+        since = entry["alertAt"]
         if not isinstance(since, (float, int)) or not isinstance(entry.get("alertMessage"), str):
             return 4
         if time.time() - since < RECEIPT_TIMEOUT:
@@ -440,12 +445,20 @@ def run(args: argparse.Namespace) -> int:
                 print(json.dumps({**summary, "outcome": "receipt-unknown"}))
                 return 4
             if require_receipt and state["awaitingReceipt"]:
-                oldest = min(state["awaitingReceipt"], key=lambda key: state["awaitingReceipt"][key]["at"])
-                overdue = state["awaitingReceipt"][oldest]
-                if time.time() - overdue["at"] >= RECEIPT_TIMEOUT:
+                now = time.time()
+                overdue = {key: entry for key, entry in state["awaitingReceipt"].items()
+                           if now - entry["at"] >= RECEIPT_TIMEOUT}
+                if overdue:
                     record(args.job, "failed", args.session, "receiver receipt overdue")
-                    print(json.dumps({**summary, "outcome": "receipt-overdue", "correlationId": oldest,
-                                      "alert": overdue.get("alert")}))
+                    summary.update(outcome="receipt-overdue", overdueCount=len(overdue))
+                    candidates = [(entry["alertAt"], key) for key, entry in overdue.items()
+                                  if entry["session"] == args.session and entry.get("alert")
+                                  and not entry.get("retryAlert")]
+                    if candidates:
+                        since, original = min(candidates)
+                        summary.update(correlationId=original, alert=overdue[original]["alert"],
+                                       retryAfter=since + RECEIPT_TIMEOUT)
+                    print(json.dumps(summary))
                     return 4
             record(args.job, "noop", args.session, "nothing new")
             print(json.dumps({**summary, "outcome": "noop"}))
