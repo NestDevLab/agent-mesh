@@ -309,6 +309,76 @@ class ManagedInboxTest(unittest.TestCase):
         self.dead_letter(self.sent[1])
         return [row["deliveryId"] for row in self.sent]
 
+    def test_operator_retry_is_serial_per_job_and_session(self):
+        first, alert = self.lost_pair()
+        self.tick("second", require=True)
+        self.dead_letter(self.sent[2])
+        self.tick(require=True)
+        second, other = [row["deliveryId"] for row in self.sent[2:]]
+        now = waker.time.time() + 700
+        with patch.object(waker.time, "time", return_value=now):
+            self.retry_alert(first, alert)
+            self.retry_alert(second, other, code=3)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 5)
+            self.retry_alert(second, other, code=3)
+            self.enqueue(self.sent[4])
+            self.tick(require=True, code=4)
+            self.retry_alert(second, other, code=3)
+        with patch.object(waker.time, "time", return_value=now + 600):
+            self.retry_alert(second, other)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 6)
+
+    def test_handled_missing_alert_and_previous_session_can_be_reconciled_without_receipt(self):
+        self.tick("private-item", require=True)
+        original = self.sent[0]["deliveryId"]
+        later = "00000000-0000-4000-8000-000000000002"
+        cmd = ["reconcile-wake", "--job", "observer", "--state", str(self.state),
+               "--original", original, "--session", SESSION, "--confirm-handled"]
+        with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(waker.main(cmd), 3)
+            producer.assert_not_called()
+        for owner in [SESSION, later]:
+            with self.subTest(owner=owner):
+                before = self.state.read_bytes()
+                with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+                    result = self.tick(require=True, session=owner, code=4)
+                    self.assertEqual(result["reconcileOriginal"], original)
+                    self.assertEqual(result["reconcileSession"], SESSION)
+                    self.assertIsNone(result["reconcileAlert"])
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(waker.main(cmd + ["--alert","stale"]), 3)
+                        self.assertEqual(waker.main([*cmd[:-2], later, "--confirm-handled"]), 3)
+                    self.assertEqual(self.state.read_bytes(), before)
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(waker.main(cmd), 0)
+                self.assertEqual(waker.main(cmd), 3)
+                producer.assert_not_called()
+            self.assertEqual(self.tick(session=later, require=True)["outcome"], "noop")
+        state = json.loads(self.state.read_text())
+        self.assertFalse(state["awaitingReceipt"])
+        self.assertEqual(state["operatorHandled"][original]["items"], ["private-item"])
+        self.assertNotIn("lastReceipt", state)
+        self.assertNotIn("sourceReceipts", state)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reconciliation_requires_current_alert_and_retains_payload(self):
+        original, alert = self.lost_pair()
+        cmd = ["reconcile-wake", "--job", "observer", "--state", str(self.state),
+               "--original", original, "--session", SESSION, "--confirm-handled"]
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            self.retry_alert(original, alert)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(waker.main(cmd), 3)
+                self.assertEqual(waker.main(cmd+["--alert", alert]), 0)
+            self.tick(require=True)
+        self.assertEqual(len(self.sent), 2)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["operatorHandled"][original]["alert"], alert)
+        self.assertNotIn("lastReceipt", state)
+
     def test_operator_retry_only_settles_after_receiver_enqueue(self):
         original, alert = self.lost_pair()
         with patch.object(waker.time, "time", return_value=waker.time.time() + 700):
