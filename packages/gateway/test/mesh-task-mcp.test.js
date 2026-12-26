@@ -6,6 +6,8 @@ import test from "node:test";
 
 import "./ts-extension-resolver.mjs";
 
+const { AgentSessionRegistry, ShellAgentSessionProvider } = await import("../src/adapters/agent-session-provider.ts");
+const { AgentSessionTransportAdapter } = await import("../src/adapters/agent-session-transport-adapter.ts");
 const { MeshTaskCoordinator } = await import("../src/mcp/mesh-task-coordinator.ts");
 const { MeshTaskStore } = await import("../src/mcp/mesh-task-store.ts");
 const { MeshMcpFacade, FixedWindowMeshMcpRateLimiter, executeMeshTask } = await import(
@@ -333,6 +335,47 @@ function executionGateway(task, listAudit, delivery = { adapter_id: "tmux-transp
     async submitEnvelope() { return { deliveries: [delivery], auditEventIds: [], duplicate: false }; },
     listAudit
   };
+}
+
+for (const [reason, observed] of [
+  ["correlated native session result collection timed out", true],
+  ["queued turn did not start before native session result collection timed out", false],
+  ["uncorrelated native session result collection timed out", false]
+]) {
+  test(`native timeout confirms delivery only after observing the request: ${reason}`, async () => {
+    const task = { ...executionTask(), session_id: "session-example" };
+    const inspection = { agent_type: "codex", sessions: [
+      { session_id: task.session_id, cwd: tmpdir(), updated_at: task.created_at }
+    ] };
+    const writerStatus = { agent: "codex", sessionId: task.session_id, writers: [{ pid: 42, kind: "codex" }] };
+    let attempts = 0;
+    const provider = new ShellAgentSessionProvider({
+      agentId: task.target_agent_id, agentType: "codex", workspaceRoots: { [task.workspace_id]: [tmpdir()] },
+      agentSessionPath: "session", agentSendPath: "send", agentNativeCallPath: "native",
+      run: async (_command, args) => {
+        if (args.includes("inspect")) return { code: 0, stdout: JSON.stringify(inspection), stderr: "" };
+        if (args.includes("writer-status")) return { code: 0, stdout: JSON.stringify(writerStatus), stderr: "" };
+        assert.equal(args[0], "native");
+        attempts++;
+        return { code: 124, stdout: "", stderr: `PRIVATE_DIAGNOSTIC\nagent-native-call: ${reason}\n` };
+      }
+    });
+    const adapter = new AgentSessionTransportAdapter(new AgentSessionRegistry([provider]));
+    const audits = [];
+    const gateway = {
+      async submitEnvelope(envelope) {
+        const result = await adapter.dispatch({ target_agent_id: envelope.to }, envelope);
+        audits.push({ details: { adapter_id: adapter.id, adapter_details: result.details } });
+        return { deliveries: [{ adapter_id: adapter.id, status: result.status }] };
+      },
+      async listAudit() { return audits; }
+    };
+    await assert.rejects(executeMeshTask(gateway, task, () => new Date(), { resultWaitMs: 0 }), {
+      code: "result_timeout",
+      message: observed ? "Delivery confirmed. Agent result collection timed out. Do not resend." : "Agent result collection timed out."
+    });
+    assert.equal(attempts, 1);
+  });
 }
 
 test("executeMeshTask waits for delayed persistence and preserves multiline output", async () => {

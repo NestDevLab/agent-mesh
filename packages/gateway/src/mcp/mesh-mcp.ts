@@ -1065,7 +1065,7 @@ export async function executeMeshTask(
       if (typeof adapter.result_error_code === "string") {
         const code = adapter.result_error_code;
         if (isResultErrorCode(code)) {
-          throw new MeshTaskExecutionError(code, resultErrorMessage(code));
+          throw new MeshTaskExecutionError(code, resultErrorMessage(code, adapter.native_input_observed === true));
         }
       }
       if (typeof adapter.reply === "string") {
@@ -1138,12 +1138,14 @@ function isResultErrorCode(value: string): value is ResultErrorCode {
   return ["result_no_output", "result_uncorrelated", "result_parsing_failure", "result_timeout"].includes(value);
 }
 
-function resultErrorMessage(code: ResultErrorCode): string {
+function resultErrorMessage(code: ResultErrorCode, nativeInputObserved: boolean): string {
   const messages: Record<ResultErrorCode, string> = {
     result_no_output: "Agent produced no textual result.",
     result_uncorrelated: "Agent output was produced but did not match the task correlation ID.",
     result_parsing_failure: "Agent output was correlated but could not be parsed.",
-    result_timeout: "Agent result collection timed out."
+    result_timeout: nativeInputObserved
+      ? "Delivery confirmed. Agent result collection timed out. Do not resend."
+      : "Agent result collection timed out."
   };
   return messages[code];
 }
