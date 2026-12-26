@@ -29,6 +29,7 @@ DEAD_FLIGHT = 79
 MAX_LISTED = 40
 MAX_LINE = 400
 MAX_RECENT = 64
+RECEIPT_TIMEOUT = 600
 
 spec = importlib.util.spec_from_file_location("native_inbox_delivery", BIN / "agent-inbox-native.py")
 inbox = importlib.util.module_from_spec(spec)
@@ -203,6 +204,9 @@ def observe_receipts(state, recipient):
             continue
         owners[key] = key
         prompts[key] = entry["message"]
+        for prior in entry.get("priorAlerts", []):
+            owners[prior] = key
+            prompts[prior] = entry["alertMessage"]
         if entry.get("alert"):
             owners[entry["alert"]] = key
             prompts[entry["alert"]] = entry["alertMessage"]
@@ -229,7 +233,9 @@ def remember_wake(state, flight, session):
     if "alertFor" in flight:
         original = waiting.get(flight["alertFor"])
         if original:
-            original.update(alert=key, alertMessage=flight["message"])
+            if original.pop("retryAlert", False):
+                original.setdefault("priorAlerts", []).append(original["alert"])
+            original.update(alert=key, alertMessage=flight["message"], alertAt=time.time())
         return
     items = [row["item"] for row in state["pending"] if row["key"] in flight["itemKeys"]]
     sources = {item["source"] + (":" + item["mailbox"] if isinstance(item.get("mailbox"), str) else "")
@@ -321,6 +327,31 @@ def record(job: str, outcome: str, session: str, note: str) -> None:
                    capture_output=True)
 
 
+def retry_alert(args: argparse.Namespace) -> int:
+    """Arm exactly one cautionary retry. Only a receiver enqueue can settle it."""
+    path = Path(args.state) if args.state else state_dir() / f"{args.job}.json"
+    with locked(path) as acquired:
+        if not acquired:
+            return 3
+        state, errors = load_state(path)
+        waiting = state.get("awaitingReceipt")
+        if errors or state.get("schema") != SCHEMA or not isinstance(waiting, dict):
+            return 4
+        entry = waiting.get(args.original)
+        if (not isinstance(entry, dict) or not args.alert or entry.get("alert") != args.alert
+                or entry.get("session") != args.session or not args.original.startswith(f"waker-{args.job}-")
+                or state.get("inFlight") or entry.get("retryAlert")):
+            return 3
+        since = entry.get("alertAt", entry.get("at"))
+        if not isinstance(since, (float, int)) or not isinstance(entry.get("alertMessage"), str):
+            return 4
+        if time.time() - since < RECEIPT_TIMEOUT:
+            return 3
+        entry["retryAlert"] = True
+        save_state(path, state)
+        return 0
+
+
 def run(args: argparse.Namespace) -> int:
     path = Path(args.state) if args.state else state_dir() / f"{args.job}.json"
     with locked(path) as acquired:
@@ -390,8 +421,12 @@ def run(args: argparse.Namespace) -> int:
                                if state["awaitingReceipt"][key]["message"] == prompt}
             except (OSError, UnicodeError):
                 summary["detectionFailed"] = True
+        if require_receipt and not summary.get("detectionFailed"):
+            for key, entry in state["awaitingReceipt"].items():
+                if entry["session"] == args.session and entry.get("retryAlert"):
+                    missing[key] = entry["message"]
         for key in missing:
-            if recent[key]["alertFor"]:
+            if not require_receipt and recent[key]["alertFor"]:
                 del recent[key]
                 save_state(path, state)
                 record(args.job, "failed", args.session, "alert-unconfirmed")
@@ -405,10 +440,12 @@ def run(args: argparse.Namespace) -> int:
                 print(json.dumps({**summary, "outcome": "receipt-unknown"}))
                 return 4
             if require_receipt and state["awaitingReceipt"]:
-                oldest = min(entry["at"] for entry in state["awaitingReceipt"].values())
-                if time.time() - oldest >= 600:
+                oldest = min(state["awaitingReceipt"], key=lambda key: state["awaitingReceipt"][key]["at"])
+                overdue = state["awaitingReceipt"][oldest]
+                if time.time() - overdue["at"] >= RECEIPT_TIMEOUT:
                     record(args.job, "failed", args.session, "receiver receipt overdue")
-                    print(json.dumps({**summary, "outcome": "receipt-overdue"}))
+                    print(json.dumps({**summary, "outcome": "receipt-overdue", "correlationId": oldest,
+                                      "alert": overdue.get("alert")}))
                     return 4
             record(args.job, "noop", args.session, "nothing new")
             print(json.dumps({**summary, "outcome": "noop"}))
@@ -418,7 +455,7 @@ def run(args: argparse.Namespace) -> int:
             if missing and not (require_receipt and state["pending"] and state.get("preferNew")):
                 # Retire the original and freeze the alert in the same atomic replacement.
                 original = next(iter(missing))
-                del recent[original]
+                recent.pop(original, None)
                 flight.update(alertFor=original, message=alert_message(original, missing[original]),
                               itemKeys=[], errorSignature=None)
             else:
@@ -489,7 +526,17 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--state", help="defaults to $XDG_STATE_HOME/agent-waker/<job>.json")
     runner.add_argument("--producer-timeout", type=int, default=280)
     runner.add_argument("producer", nargs=argparse.REMAINDER, help="-- command that prints the JSON report")
+    retry = sub.add_parser("retry-alert", help="after checking the receiver, arm one overdue alert retry")
+    retry.add_argument("--job", required=True)
+    retry.add_argument("--state")
+    retry.add_argument("--session", required=True)
+    retry.add_argument("--original", required=True, help="original wake correlation ID")
+    retry.add_argument("--alert", required=True, help="current alert correlation ID")
     args = parser.parse_args(argv)
+    if args.command == "retry-alert":
+        code = retry_alert(args)
+        print(json.dumps({"job": args.job, "outcome": {0: "retry-armed", 3: "blocked", 4: "state-unreadable"}[code]}))
+        return code
     if args.require_inbox_receipt and not (args.agent == "claude" and args.delivery_only and args.managed_inbox_root):
         parser.error("--require-inbox-receipt needs managed Claude delivery-only mode")
     if args.resume and args.agent != "codex":
