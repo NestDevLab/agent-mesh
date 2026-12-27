@@ -287,7 +287,9 @@ works solely within its existing mandate.
 A local time inside a DST gap advances to the first valid minute. A folded time
 runs at its first occurrence, once. After downtime, the controller coalesces to
 one latest occurrence: within `catchup_window` it stays pending; outside that
-window a missed record is retained. The next interval remains on its original
+window a missed record is retained. A timed wake still waiting for a responsible
+session after its inclusive catch-up window becomes `missed` on the next scan,
+even with zero attempts. The next interval remains on its original
 anchor. When a newer timed trigger is recorded, older never-attempted timed
 pending runs become terminal `superseded`; manual and attempted runs are retained.
 Only the latest timed occurrence can be admitted. A pending retry overtaken by
@@ -343,7 +345,8 @@ remote endpoint. Confirmation is a separate immutable record; the same session
 and evidence are idempotent, conflicting evidence is rejected. Evidence must be a reference in `scheme:identifier` form, for example
 `proof:verification-42`. The wake text gives this format. Delivery evidence
 is retained separately. `grace_seconds` is per entry (default 3600); list/show mark
-an entry `late` when its latest due run remains unconfirmed beyond that grace.
+an entry `late` while its latest applicable timed run is pending past grace or
+delivered without confirmation during the 24 hours after grace expires.
 Confirmation itself creates no run, event or group message. Uncertain interrupted
 dispatches remain unavailable for blind retries or confirmation until their
 transport receipt is reconciled by an operator.
@@ -611,11 +614,19 @@ include first-held time/count in its message, and use its existing reminder/reco
 state. That reader lives outside this repository; its integration remains required
 before activation. No alarm-reader repository or live configuration is changed here.
 
-Inspect `schedule_health` on every fresh cycle. A null value means the registry
-could not be read. Each bucket contains only `count` and `oldest_age_seconds`
-(null when empty). The snapshot covers durable history, so a newer successful
-wake cannot hide an older loss. Counts may overlap. Ages start at the last
-attempt for `unknown` and `dispatching`, and at the due time for other buckets.
+### Watching schedule delivery
+
+Alarm if the file is absent or unreadable, or if `last_cycle.at` is missing,
+invalid, in the future or older than three configured poll intervals plus 30
+seconds (210 seconds at the default interval). Compare the Unix timestamp with
+the current clock on every poll. A stale snapshot cannot clear an incident.
+On a fresh cycle, treat missing, malformed or null `schedule_health` as unavailable
+when schedules are expected. Null includes an absent or unreadable database.
+
+Alarm on a positive `count` in any of the following buckets, across timed, manual
+and event runs. Each bucket also reports `oldest_age_seconds` (null when empty).
+Ages start at the last attempt for `unknown` and `dispatching`, and at the due
+time for other buckets. Use the existing reminder and recovery policy.
 
 | Bucket | Runs counted |
 | --- | --- |
@@ -623,7 +634,35 @@ attempt for `unknown` and `dispatching`, and at the due time for other buckets.
 | `dispatching` | No receipt after the 30-second guarded step |
 | `exhausted` | Retry limit reached |
 | `missed` | Catch-up expired or a newer trigger closed a retry |
-| `late` | Timed runs past confirmation grace without verified success, excluding suppressed and superseded runs |
+| `gate_refused`, `gate_expired` | Gate denied the wake or its decision expired |
+| `pending` | Still waiting beyond grace, including when no responsible session exists |
+| `late` | Delivered without confirmation, from just after due time plus grace until 24 hours after that deadline |
+
+The 24-hour limit clears only the confirmation alarm. The receipt stays in
+history and the recipient can still confirm. A later success cannot clear an
+earlier loss. Two buckets are informational and must never page or hold recovery
+open. `historical` covers existing terminal losses and unconfirmed deliveries
+recorded at the first upgraded write, before the controller scans for new work.
+Pending and in-flight work stays monitored. `acknowledged` counts reviewed losses.
+Both use the same age fields and omit run keys and operator details.
+
+Use `agent-mesh schedule losses --json` for the oldest 50 active terminal losses
+and `agent-mesh schedule show <id> --limit 1000 --json` for recent history. Check
+transport evidence before acknowledging an uncertain enqueue. Use the exact
+`run_key` for an `unknown`, `missed`, `exhausted`, `gate_refused` or `gate_expired` run.
+
+```sh
+agent-mesh schedule ack <run-key> --by operator --reason "Reviewed delivery evidence"
+```
+
+The trusted local command records the supplied actor, time and reason in
+`acknowledgement`. Repeating the same review returns the original timestamp.
+Conflicting reviews fail. Only the alarm classification changes. The run keeps
+its outcome, retry eligibility, evidence and confirmation status. Acknowledgement
+never sends a wake or releases an uncertain event run. The next fresh cycle
+shows the new counts. The additive `schedule_reviews` table leaves schema version
+3 and existing tables intact. A rollback to `5b706771` ignores the reviews and
+continues reading and writing runs. On upgrade again the recorded baseline holds.
 
 Only small synthetic policy cases are committed under `test/`. Real-day sources,
 relations, timings, results and replay models remain private. Replay is a prediction,

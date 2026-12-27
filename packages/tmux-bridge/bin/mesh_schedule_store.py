@@ -18,6 +18,9 @@ UTC = timezone.utc
 ID = re.compile(r'[a-z0-9][a-z0-9_.-]{0,95}')
 OBSERVATION_LIMIT = 50
 OBSERVATION_SUMMARY_LIMIT = 512
+LOSSES = ('unknown', 'exhausted', 'missed', 'gate_refused', 'gate_expired')
+LOSS_PARAMS = ','.join('?' for _ in LOSSES)
+LATE_WINDOW = 24 * 3600
 REF = re.compile(r'[a-z][a-z0-9+.-]{0,63}:[^\s\x00-\x1f]{1,256}')
 
 
@@ -208,6 +211,15 @@ class ScheduleStore:
                 db.execute('CREATE INDEX IF NOT EXISTS observations_recent ON observations(run_key,observed_at DESC,received_at DESC,event_id DESC)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_recent ON runs(entry_id,created_at DESC,run_key DESC)')
                 db.execute('CREATE INDEX IF NOT EXISTS runs_occurrence ON runs(entry_id,origin,occurrence)')
+                # The first writer snapshots completed history before admitting new work.
+                # Keep v3 and all delivery tables readable by older controllers.
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='schedule_reviews'").fetchone():
+                    db.execute("""CREATE TABLE schedule_reviews (
+                        run_key TEXT PRIMARY KEY REFERENCES runs(run_key), state TEXT NOT NULL,
+                        at REAL NOT NULL, actor TEXT, reason TEXT)""")
+                    db.execute(f"""INSERT INTO schedule_reviews(run_key,state,at)
+                        SELECT run_key,state,? FROM runs WHERE state IN ({LOSS_PARAMS},'delivered')""",
+                               (time.time(), *LOSSES))
             yield db
             db.commit()
         finally:
@@ -498,6 +510,38 @@ class ScheduleStore:
             db.execute("UPDATE runs SET outcome=?,state=?,next_attempt=CASE WHEN ? THEN NULL ELSE next_attempt END WHERE run_key=? AND state='pending'",
                        (reason, 'suppressed' if suppressed else 'pending', suppressed, key))
 
+    def losses(self):
+        """Find actionable keys even when they have fallen outside recent history."""
+        with self.transaction() as db:
+            if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='schedule_reviews'").fetchone():
+                raise ValueError('schedule health unavailable')
+            rows = db.execute(f"""SELECT entry_id,run_key,state,occurrence,outcome FROM runs r
+                WHERE state IN ({LOSS_PARAMS}) AND NOT EXISTS
+                (SELECT 1 FROM schedule_reviews v WHERE v.run_key=r.run_key)
+                ORDER BY occurrence,run_key LIMIT 50""", LOSSES)
+            return [dict(row) for row in rows]
+
+    def acknowledge(self, key, actor, reason, now=None):
+        """Record operator review of a terminal loss without touching delivery."""
+        now = time.time() if now is None else finite(now, 'clock')
+        text(actor, 'operator')
+        text(reason, 'acknowledgement reason', 512)
+        if not self.path.exists():
+            raise ValueError('schedule registry unavailable')
+        with self.transaction(True) as db:
+            run = db.execute('SELECT state FROM runs WHERE run_key=?', (key,)).fetchone()
+            if not run or run['state'] not in LOSSES:
+                raise ValueError('only a terminal schedule loss can be acknowledged')
+            previous = db.execute('SELECT actor,reason,at FROM schedule_reviews WHERE run_key=?', (key,)).fetchone()
+            if previous and previous['actor'] is not None:
+                if previous['actor'] != actor or previous['reason'] != reason:
+                    raise ValueError('conflicting acknowledgement')
+                return {'by': actor, 'reason': reason, 'at': previous['at']}
+            db.execute("""INSERT INTO schedule_reviews(run_key,state,at,actor,reason) VALUES (?,?,?,?,?)
+                          ON CONFLICT(run_key) DO UPDATE SET at=excluded.at,actor=excluded.actor,reason=excluded.reason""",
+                       (key, run['state'], now, actor, reason))
+            return {'by': actor, 'reason': reason, 'at': now}
+
     def confirm(self, key, session, evidence, now=None):
         """Trusted local actor binding, matching the existing group CLI boundary."""
         now = time.time() if now is None else finite(now, 'clock')
@@ -580,6 +624,7 @@ class ScheduleStore:
         latest_row = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT 1', (row['id'],)).fetchone()
         has_confirmations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='confirmations'").fetchone() is not None
         has_observations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone() is not None
+        has_reviews = db.execute("SELECT 1 FROM sqlite_master WHERE name='schedule_reviews'").fetchone()
         def present(run):
             value = dict(run)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_run_sources'").fetchone():
@@ -587,6 +632,10 @@ class ScheduleStore:
                 value['source_groups'] = json.loads(sources[0]) if sources else []
             row = db.execute('SELECT * FROM confirmations WHERE run_key=?', (value['run_key'],)).fetchone() if has_confirmations else None
             value['confirmation'] = dict(row) if row else None
+            review = db.execute('SELECT actor AS "by",reason,at FROM schedule_reviews WHERE run_key=? AND state=?',
+                                (run['run_key'], run['state'])).fetchone() if has_reviews else None
+            value['acknowledgement'] = dict(review) if review and review['by'] is not None else None
+            value['historical'] = bool(review and review['by'] is None)
             observation = db.execute('SELECT * FROM observations WHERE run_key=? ORDER BY observed_at DESC,received_at DESC,event_id DESC LIMIT 1',
                                      (value['run_key'],)).fetchone() if has_observations else None
             value['attention'] = observation['kind'] if observation else None
@@ -607,7 +656,11 @@ class ScheduleStore:
                   'last_outcome': latest['outcome'] if latest else None, 'latest_run': latest,
                   'attention': latest['attention'] if latest else None}
         due = db.execute("SELECT * FROM runs WHERE entry_id=? AND origin='timed' AND state NOT IN ('suppressed','superseded') ORDER BY occurrence DESC LIMIT 1", (row['id'],)).fetchone()
-        result['late'] = bool(due and due['last_verified_success'] is None and now > due['occurrence'] + value.get('grace_seconds', 3600))
+        overdue = now - due['occurrence'] - value.get('grace_seconds', 3600) if due else 0
+        result['late'] = bool(due and overdue > 0 and due['state'] == 'pending')
+        if due and due['state'] == 'delivered' and 0 < overdue < LATE_WINDOW:
+            result['late'] = not (has_reviews and db.execute(
+                'SELECT 1 FROM schedule_reviews WHERE run_key=?', (due['run_key'],)).fetchone())
         if value['trigger']['kind'] == 'event':
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='event_batches'").fetchone()
             event = db.execute('SELECT * FROM event_batches WHERE entry_id=?', (row['id'],)).fetchone() if exists else None
@@ -621,22 +674,29 @@ class ScheduleStore:
     def health(self, now, *, dispatch_seconds=30):
         """Bounded watcher output across all runs, including interrupted older sends."""
         result = {name: {'count': 0, 'oldest_age_seconds': None}
-                  for name in ('unknown', 'dispatching', 'exhausted', 'missed', 'late')}
+                  for name in (*LOSSES, 'dispatching', 'pending', 'late', 'historical', 'acknowledged')}
         with self.transaction() as db:
             if db is None:
-                return result
-            rows = db.execute("""
-                SELECT state, count(*), min(CASE WHEN state IN ('dispatching','unknown')
-                    THEN coalesce(last_attempt,created_at) ELSE occurrence END)
-                FROM runs WHERE state IN ('unknown','exhausted','missed')
-                    OR (state='dispatching' AND coalesce(last_attempt,created_at)<?)
-                GROUP BY state
-                UNION ALL
-                SELECT 'late', count(*), min(occurrence) FROM runs r JOIN entries e ON e.id=r.entry_id
-                WHERE origin='timed' AND state NOT IN ('suppressed','superseded')
-                    AND last_verified_success IS NULL AND json_valid(e.definition)
-                    AND occurrence + coalesce(json_extract(e.definition,'$.grace_seconds'),3600) < ?
-            """, (now - dispatch_seconds, now))
+                return None
+            rows = db.execute(f"""
+                WITH candidates AS (
+                    SELECT r.state, r.run_key, occurrence, coalesce(last_attempt,created_at) AS attempted,
+                        CASE WHEN json_valid(e.definition) THEN
+                            occurrence + coalesce(json_extract(e.definition,'$.grace_seconds'),3600) END AS deadline
+                    FROM runs r JOIN entries e ON e.id=r.entry_id
+                    WHERE r.state IN ({LOSS_PARAMS},'dispatching','pending','delivered')
+                )
+                SELECT CASE WHEN v.actor IS NOT NULL THEN 'acknowledged'
+                            WHEN v.run_key IS NOT NULL THEN 'historical'
+                            WHEN r.state='delivered' THEN 'late' ELSE r.state END AS bucket,
+                    count(*), min(CASE WHEN r.state IN ('dispatching','unknown') THEN attempted ELSE occurrence END)
+                FROM candidates r LEFT JOIN schedule_reviews v ON v.run_key=r.run_key AND v.state=r.state
+                WHERE v.run_key IS NOT NULL OR r.state IN ({LOSS_PARAMS})
+                    OR (r.state='dispatching' AND attempted<?)
+                    OR (r.state='pending' AND deadline<?)
+                    OR (r.state='delivered' AND deadline<? AND deadline>?)
+                GROUP BY bucket
+            """, (*LOSSES, *LOSSES, now - dispatch_seconds, now, now, now - LATE_WINDOW))
             for name, count, oldest in rows:
                 if count:
                     result[name] = {'count': count, 'oldest_age_seconds': max(0, int(now - oldest))}

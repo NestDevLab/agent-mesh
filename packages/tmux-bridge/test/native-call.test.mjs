@@ -122,7 +122,8 @@ test("native Codex queue distinguishes empty, queued-turn timeout, and parsing f
 test("native Codex queue reports spawned sub-agents as readable but not directly writable", async () => {
   const value = await fixture("success");
   await writeFile(value.codex, `#!/usr/bin/env node
-console.error("thread/queue/add failed: direct app-server input is not allowed for multi-agent v2 sub-agents");
+console.error("Warning: earlier diagnostic");
+console.error("Error: failed to queue session message: thread/queue/add failed: direct app-server input is not allowed for multi-agent v2 sub-agents (code -32600)");
 process.exit(1);
 `);
   await chmod(value.codex, 0o755);

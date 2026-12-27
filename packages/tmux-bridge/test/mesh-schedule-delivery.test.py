@@ -127,6 +127,7 @@ class DeliveryTest(unittest.TestCase):
     def test_zero_one_expired_or_ambiguous_responsibles(self):
         self.catalog['sessions'] = []
         self.assertIn('no responsible', self.send()['reason'])
+        self.assertEqual(self.store.health(71)['pending'], {'count': 1, 'oldest_age_seconds': 11})
         self.assertFalse(self.calls)
         session = {'sessionId': FIRST, 'status': 'active', 'claims': [{
             'id': 'claim-only', 'role': 'responsible', 'itemRef': 'work:ITEM-42',
@@ -296,6 +297,7 @@ class DeliveryTest(unittest.TestCase):
                 run = self.latest('entry-' + outcome)
                 self.assertEqual(run['state'], outcome)
                 self.assertEqual(run['outcome'], outcome)
+                self.assertEqual(self.store.health(75)[outcome], {'count': 1, 'oldest_age_seconds': 15})
                 self.assertIsNone(run['next_attempt'])
                 self.assertEqual(len(self.calls), 1)
                 self.assertFalse(self.store.begin_attempt(key, 61))
@@ -519,6 +521,8 @@ class DeliveryTest(unittest.TestCase):
         key = self.latest()['run_key']
         with patch('mesh_schedule_store.time.time', return_value=71):
             self.assertTrue(self.store.projection()['entries'][0]['late'])
+        with patch('mesh_schedule_store.time.time', return_value=70 + 86400):
+            self.assertFalse(self.store.projection()['entries'][0]['late'])
         before = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
         self.store.confirm(key, FIRST, 'proof:verified', now=72)
         with patch('mesh_schedule_store.time.time', return_value=73):

@@ -52,11 +52,15 @@ async function fixture(t, mode = 'active') {
   await writeFile(codex, `#!/usr/bin/env node
 import { appendFile } from 'node:fs/promises';
 await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');
-if (process.env.SYNTHETIC_STEER === 'queue-refusal') {
-  console.error('thread/queue/add failed: direct app-server input is not allowed for multi-agent v2 sub-agents');
+const mode = process.env.SYNTHETIC_STEER;
+if (mode?.startsWith('queue-')) {
+  console.error('Warning: earlier diagnostic');
+  const refusal = 'Error: failed to queue session message: thread/queue/add failed: direct app-server input is not allowed for multi-agent v2 sub-agents (code -32600)';
+  if (mode === 'queue-bare') console.error('thread/queue/add failed: direct app-server input is not allowed for unloaded spawned sub-agents');
+  else console.error(mode === 'queue-quoted' ? 'previous result: ' + refusal : refusal);
+  if (mode === 'queue-failure') console.error('queue result uncertain');
   process.exit(1);
 }
-if (process.env.SYNTHETIC_STEER === 'queue-failure') process.exit(1);
 `);
   await chmod(codex, 0o755);
   const requests = [];
@@ -139,11 +143,15 @@ for (const mode of ['missing', 'refused', 'handshake', 'read-timeout', 'provider
   });
 }
 
-for (const mode of ['queue-missing', 'queue-refusal', 'queue-failure']) {
+for (const mode of ['queue-missing', 'queue-refusal', 'queue-bare', 'queue-failure', 'queue-quoted']) {
   test(`bounded ${mode} requires proof of refusal from the provider`, async t => {
     const f = await fixture(t, 'bounded-' + mode);
     const result = await f.invoke({ flags: ['--delivery-only', '--delivery-budget', '4', '--goal-resume', 'off'] });
-    assert.equal(result.code, mode === 'queue-failure' ? 1 : 78, result.stderr);
+    const attempted = mode === 'queue-failure' || mode === 'queue-quoted';
+    assert.equal(result.code, attempted ? 1 : 78, result.stderr);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.status, attempted ? 'unknown' : 'blocked');
+    assert.equal(receipt.delivery.attempted, attempted);
     assert.equal((await f.queueCalls()).length, mode === 'queue-missing' ? 0 : 1);
   });
 }

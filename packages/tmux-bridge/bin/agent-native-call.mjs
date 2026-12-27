@@ -479,8 +479,8 @@ function safeError(prefix, result) {
 
 function codexSessionIsNotDirectlyWritable(result) {
   if (result.code !== 1 || result.interrupted) return false;
-  const detail = `${result.stderr}\n${result.stdout}`.trim().toLowerCase();
-  return /^thread\/queue\/add failed: direct app-server input is not allowed for (unloaded spawned|multi-agent v2) sub-agents$/.test(detail);
+  const detail = (result.stdout.trim() || result.stderr.trim()).split(/\r?\n/).at(-1).trim();
+  return /^(?:Error: failed to queue session message: )?thread\/queue\/add failed: direct app-server input is not allowed for (?:unloaded spawned|multi-agent v2) sub-agents(?: \(code -32600\))?$/i.test(detail);
 }
 
 function claudeMessageText(record, role) {
