@@ -50,6 +50,8 @@ lock = None
 proc = Path(os.environ["AGENT_WRITER_PROC_ROOT"]) / str(os.getpid())
 proc.mkdir()
 (proc / "fd").mkdir()
+if "--remote" in sys.argv or view == "served":
+    (proc / "cmdline").write_bytes(b"codex\0--remote\0unix://test\0")
 (proc / "environ").write_bytes(b"CODEX_HOME=" + os.environb[b"CODEX_HOME"] + b"\0")
 own = "01900000-0000-7000-8000-000000000001"
 other = "01900000-0000-7000-8000-000000000002"
@@ -238,18 +240,23 @@ PY
 remote guard-fresh fresh "$started"
 submit() { "$BIN/agent-send.sh" --quiet --agent codex --submit-only guard-fresh "$1" 30; }
 submit "first prompt" || fail "fresh thread without a row refused"
+grep -q '"verifiedPrefix"' "$MESH_LAUNCH_RECORD_FILE" || fail "submit-only lost the title"
 grep -q 'first prompt' "$OWN_LOG" || fail "first prompt lost"
 : > "$OWN_LOG"
-remote guard-old fresh "$((started + 1))"
-blocked guard-old WRONG_CONVERSATION
+remote guard-old fresh "$((started + 1001))"
+blocked guard-old UNVERIFIED_CONVERSATION
 remote guard-future fresh "$((started - 120000))"
-blocked guard-future WRONG_CONVERSATION
+blocked guard-future UNVERIFIED_CONVERSATION
+# Use a separate launch log so this simulated pane can reuse the fixture id.
+original_log="$MESH_LAUNCH_RECORD_FILE"
+export MESH_LAUNCH_RECORD_FILE="$WORKDIR/switch.jsonl"
 remote guard-fresh-switch fresh-switch "$started"
 status=0
 output="$(send guard-fresh-switch "pinned draft" 2>&1)" || status=$?
 [[ "$status" == 6 && "$output" == *WRONG_CONVERSATION*"submit halted"* &&
    "$(pane guard-fresh-switch)" == *"pinned draft"* && ! -s "$OTHER_LOG" && ! -s "$OWN_LOG" ]] \
     || fail "fresh title switch after paste: exit $status ($output)"
+export MESH_LAUNCH_RECORD_FILE="$original_log"
 python3 - "$WORKDIR/project" "$started" <<'PY'
 import os, sqlite3, sys
 with sqlite3.connect(os.environ["CODEX_STATE_DB"]) as db:
@@ -257,6 +264,8 @@ with sqlite3.connect(os.environ["CODEX_STATE_DB"]) as db:
                ("01900000-0000-7000-8000-000000000001", sys.argv[1], int(sys.argv[2])))
 PY
 remote guard-conflict fresh "$started"
+python3 "$BIN/bridge-launch-record.py" --state "$MESH_LAUNCH_RECORD_FILE" start --agent codex \
+    --target guard-owner --cwd "$WORKDIR/project" --thread-id 01900000-0001-7000-8000-000000000001 --route-status test >/dev/null
 tmux -L "$MESH_TMUX_SOCKET" select-pane -t guard-conflict -T 01900000-0001-7000-8000-00000...
 blocked guard-conflict WRONG_CONVERSATION
 python3 "$BIN/bridge-launch-record.py" --state "$MESH_LAUNCH_RECORD_FILE" reconcile --agent codex \

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
+import fcntl
+import importlib.util
 import json
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +100,42 @@ class BridgeLaunchRecordTest(unittest.TestCase):
         )
         self.assertEqual(repeated.stdout.strip(), result.stdout.strip())
         self.assertEqual(len(self.read_events()), 2)
+
+    def test_guard_snapshot_uses_the_log_lock_and_rejects_stale_appends(self):
+        spec = importlib.util.spec_from_file_location("records", BIN)
+        records = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(records)
+        self.start()
+        with patch.object(fcntl, "flock", wraps=fcntl.flock) as lock:
+            snapshot = records.read_lines(self.events)
+            self.assertEqual(lock.call_args.args[1], fcntl.LOCK_SH)
+        self.start()
+        with self.assertRaisesRegex(ValueError, "retry"):
+            records.append_event(self.events, {}, snapshot)
+        self.assertEqual(len(self.read_events()), 2)
+        self.events.write_bytes(b'{"unfinished":')
+        self.start()
+        self.assertEqual(records.read_events(self.events)[0]["event"], "launch.started")
+
+    def test_reconcile_only_completes_the_verified_prefix(self):
+        self.start()
+        first = self.read_events()[0]
+        thread = "01900000-0000-7000-8000-000000000001"
+        prefix = dict(first, event="launch.thread_ambiguous", verifiedPrefix=thread[:29], threadId=None)
+        with self.events.open("a") as out:
+            out.write(json.dumps(prefix) + "\n")
+        args = ("reconcile", "--agent", "codex", "--target", first["tmuxTarget"],
+                "--codex-db", str(self.db), "--attempts", "1")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 2, 2000)",
+                       ("01900000-0001-7000-8000-000000000002", first["cwd"]))
+        self.assertEqual(self.run_record(*args).stdout, "")
+        self.assertEqual(len(self.read_events()), 2)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 2, 2000)", (thread, first["cwd"]))
+        self.assertEqual(self.run_record(*args).stdout.strip(), thread)
+        self.assertEqual(self.run_record(*args).stdout.strip(), thread)
+        self.assertEqual(len(self.read_events()), 3)
 
     def test_reconcile_marks_multiple_candidates_ambiguous(self):
         self.start()

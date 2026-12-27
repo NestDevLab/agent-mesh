@@ -163,12 +163,14 @@ Every successfully launched bridge session appends a private JSONL event to
 with `MESH_LAUNCH_RECORD_FILE`). The stable schema name is
 `agent-mesh.bridge-launch-event.v1`. A `launch.started` event records the bridge
 origin, launch id, caller id when available, tmux target, cwd, profile, Limen
-model/effort, route status, launch time, and a known thread id for resumes. After
-the first successful Codex prompt, `agent-send.sh` queries `state_5.sqlite` in
-read-only mode for a non-child thread with the same cwd created after launch. It
-appends `launch.thread_resolved` only for exactly one candidate and updates the
-graph runtime UUID; zero or multiple candidates append
-`launch.thread_ambiguous` and remain unattributed rather than guessing.
+model/effort, route status, launch time, and a known thread id for resumes.
+A verified remote title can resolve a launch before paste. A normal send also
+reconciles after submission and updates the graph when the full UUID is known.
+Reconciliation reads root threads in the launch directory from Codex SQLite.
+It filters by any verified title prefix before counting matches. Without a title,
+the original single-candidate rule applies. Only a full id goes into
+`launch.thread_resolved`. A shortened title without a row is stored as
+`verifiedPrefix` on `launch.thread_ambiguous` with a null `threadId`.
 
 Inspect the stream and graph after rollout without changing state:
 
@@ -392,21 +394,30 @@ since the CLI exits on an unknown one. `never` stops approval prompts but keeps
 the sandbox, so sandbox-blocked commands fail back to the model instead of
 asking.
 
-For Codex panes without a local writer lock (`--remote`), `agent-send.sh` checks
-the pane's thread-id title against the launch before pasting and before every
-submit key. It waits up to 1.5 seconds for the initial title. A resume or resolved
-launch supplies the expected id. Before the first prompt, Codex may show only
-a shortened UUIDv7 and have no database row. Its creation time must fall within
-the first 60 seconds after launch, allowing for startup while excluding later
-thread switches. The send itself can happen later. The bridge pins the prefix
-for this send and rejects a match owned by another target. If the local database
-has launch candidates, exactly one root thread must match the title. A missing
-database allows the same title check. A read error adds a warning.
-The pane and sender must use the same `CODEX_HOME`.
-A conflicting title reports `WRONG_CONVERSATION`. Missing evidence,
-unreadable or corrupt records and guard failures report `UNVERIFIED_CONVERSATION`.
-Both exit `6`. Inspect the composer before retrying because a draft may already
-be present. Targets with no launch record allow delivery with a warning.
+When the pane runs `codex --remote` or `codex app-server`, `agent-send.sh` checks the
+thread-id title before paste and each submit key. The initial check waits up
+to 1.5 seconds. The sender and the Codex process must use the same `CODEX_HOME`.
+Standalone panes use writer locks. With no lock, a standalone pane accepts
+sends with a warning. Targets outside the launch log also accept sends with a warning.
+
+Resumes and resolved launches use the recorded id. For a new launch the UUIDv7
+title must name a thread created from one second before launch through 60 seconds
+after it and unclaimed by another target. Only root threads matching the shown
+prefix count, even when several panes share a directory. Multiple matches block
+delivery. With no match, the bridge saves the displayed id or prefix before paste,
+including for `--submit-only`. A database read error adds a warning. Later sends
+must match that launch, even after `/new`. Until the full id appears, the bridge
+can only compare visible characters. A switch before the first check within
+the launch window can still pass if the new thread is unclaimed.
+
+Conversation refusals exit `6`. Inspect the composer for a draft and check
+whether the previous turn started before retrying. For `WRONG_CONVERSATION`,
+inspect the pane for a dialog or another thread and resume the intended id.
+For `UNVERIFIED_CONVERSATION`, retry after startup. Relaunch older panes that
+lack the thread-id title or use a custom title, and resume the intended id
+after a clock or startup delay outside the window. A damaged log line after
+the target's latest start blocks delivery. Repair the reported file and line
+or relaunch the target. Earlier damage is ignored.
 
 For large prompts, `agent-send.sh` waits for bracketed-paste rendering to settle
 before submitting, then confirms the submit with a real working/done marker

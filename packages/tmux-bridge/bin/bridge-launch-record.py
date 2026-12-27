@@ -16,44 +16,62 @@ from pathlib import Path
 
 
 SCHEMA = "agent-mesh.bridge-launch-event.v1"
+CLOCK_SKEW_MS = 1000
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def append_event(path: Path, event: dict) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        path.parent.chmod(0o700)
-    except OSError:
-        pass
+def append_event(path: Path, event: dict, snapshot: list[bytes] | None = None) -> None:
+    if snapshot is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            path.parent.chmod(0o700)
+        except OSError:
+            pass
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         os.chmod(lock_path, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with path.open("a", encoding="utf-8") as stream:
+        # Title checks and database retries run outside the lock. Never commit
+        # their result over a concurrent resolution or a replacement launch.
+        if snapshot is not None and path.read_bytes() != b"".join(snapshot):
+            raise ValueError(f"{path} changed during verification; retry")
+        with path.open("a+", encoding="utf-8") as stream:
             os.chmod(path, 0o600)
+            if stream.tell() and os.pread(stream.fileno(), 1, stream.tell() - 1) != b"\n":
+                stream.write("\n")
             stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
 
 
-def read_events(path: Path) -> list[dict]:
-    if not path.is_file():
+def read_lines(path: Path) -> list[bytes]:
+    try:
+        path.stat()
+    except FileNotFoundError:
         return []
-    events = []
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(value, dict) and value.get("schema") == SCHEMA:
-                    events.append(value)
+        with path.open("rb") as stream:
+            return stream.readlines()
+
+
+def read_events(path: Path) -> list[dict]:
+    return parse_events(read_lines(path))
+
+
+def parse_events(lines: list[bytes]) -> list[dict]:
+    events = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and value.get("schema") == SCHEMA:
+            events.append(value)
     return events
 
 
@@ -113,7 +131,9 @@ def latest_launch(events: list[dict], target: str, agent: str) -> dict | None:
     return None
 
 
-def codex_candidates(db_path: Path, cwd: str, launched_at_ms: int) -> list[str]:
+def codex_candidates(db_path: Path, cwd: str, launched_at_ms: int, prefix: str = "") -> list[str]:
+    if prefix:
+        launched_at_ms -= CLOCK_SKEW_MS
     uri = f"file:{db_path}?mode=ro"
     with sqlite3.connect(uri, uri=True, timeout=1) as connection:
         rows = connection.execute(
@@ -129,19 +149,40 @@ def codex_candidates(db_path: Path, cwd: str, launched_at_ms: int) -> list[str]:
             """,
             (cwd, launched_at_ms),
         ).fetchall()
-    return [row[0] for row in rows]
+    return [row[0] for row in rows if row[0].startswith(prefix)]
+
+
+def thread_event(launch: dict, thread_id: str | None, count: int, reason: str) -> dict:
+    return {
+        "schema": SCHEMA,
+        "event": "launch.thread_resolved" if thread_id else "launch.thread_ambiguous",
+        "eventId": str(uuid.uuid4()),
+        "launchId": launch["launchId"],
+        "recordedAt": utc_now(),
+        "origin": "tmux-bridge",
+        "agent": launch["agent"],
+        "tmuxTarget": launch["tmuxTarget"],
+        "threadId": thread_id,
+        "candidateCount": count,
+        "reason": reason,
+    }
 
 
 def reconcile(args: argparse.Namespace) -> int:
-    events = read_events(args.state)
+    snapshot = read_lines(args.state)
+    events = parse_events(snapshot)
     launch = latest_launch(events, args.target, args.agent)
     if launch is None:
         return 0
+    prefix = ""
     for event in reversed(events):
-        if (event.get("launchId") == launch.get("launchId")
-                and event.get("event") == "launch.thread_resolved" and event.get("threadId")):
+        if event.get("launchId") != launch["launchId"]:
+            continue
+        if event.get("event") == "launch.thread_resolved" and event.get("threadId"):
             print(event["threadId"])
             return 0
+        if not prefix and event.get("event") == "launch.thread_ambiguous":
+            prefix = event.get("verifiedPrefix", "")
     if launch.get("threadId"):
         print(launch["threadId"])
         return 0
@@ -155,7 +196,7 @@ def reconcile(args: argparse.Namespace) -> int:
     else:
         for attempt in range(args.attempts):
             try:
-                candidates = codex_candidates(args.codex_db, launch["cwd"], launch["launchedAtMs"])
+                candidates = codex_candidates(args.codex_db, launch["cwd"], launch["launchedAtMs"], prefix)
             except (OSError, sqlite3.Error) as exc:
                 error = f"database_error:{type(exc).__name__}"
                 break
@@ -164,20 +205,16 @@ def reconcile(args: argparse.Namespace) -> int:
             time.sleep(args.retry_ms / 1000)
 
     thread_id = candidates[0] if len(candidates) == 1 else None
-    event = {
-        "schema": SCHEMA,
-        "event": "launch.thread_resolved" if thread_id else "launch.thread_ambiguous",
-        "eventId": str(uuid.uuid4()),
-        "launchId": launch["launchId"],
-        "recordedAt": utc_now(),
-        "origin": "tmux-bridge",
-        "agent": args.agent,
-        "tmuxTarget": args.target,
-        "threadId": thread_id,
-        "candidateCount": len(candidates),
-        "reason": error or ("exact_match" if thread_id else "candidate_count_not_one"),
-    }
-    append_event(args.state, event)
+    if prefix and not thread_id:
+        # The title already recorded this unresolved launch.
+        return 0
+    reason = error or ("exact_match" if thread_id else "candidate_count_not_one")
+    event = thread_event(launch, thread_id, len(candidates), reason)
+    try:
+        append_event(args.state, event, snapshot)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if thread_id:
         print(thread_id)
     return 0

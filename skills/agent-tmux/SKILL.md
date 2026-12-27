@@ -230,10 +230,10 @@ model/effort; never invent a replacement model.
 
 Every launch appends `agent-mesh.bridge-launch-event.v1` JSONL to
 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-mesh/launches/events.jsonl`. Resumes
-record their known runtime UUID immediately. A new Codex thread is reconciled
-after its first successful send only when the read-only `state_5.sqlite` query
-finds exactly one matching non-child thread; ambiguity is recorded, never
-guessed. Inspect one target with:
+record their known runtime UUID immediately. A verified remote title can resolve
+a launch before paste. After a regular send, reconciliation filters root threads
+in the launch directory by any verified prefix. It records a full runtime UUID
+only for one match. Inspect one target with:
 
 ```bash
 python3 "$BIN/bridge-launch-record.py" \
@@ -425,23 +425,30 @@ paste or submit — its submit key would blind-confirm the dialog. Do not poll o
 resend: only a human can answer it. Have the user attach (writable, no `-r`),
 or relaunch the worker with an explicit `--approval-policy` (below).
 
-Exit `6` / `WRONG_CONVERSATION` means the pane is on the trust dialog, the Agent
-Command Center or a thread open elsewhere, or that a standalone Codex process
-holds a thread its launch did not open. Nothing more is typed. Inspect the pane,
-then `kill` the target and launch again; never resend into it.
+When the pane runs `codex --remote` or `codex app-server`, `agent-send.sh` checks the
+thread-id title before paste and each submit key. The initial check waits up
+to 1.5 seconds. The sender and the Codex process must use the same `CODEX_HOME`.
+Standalone panes use writer locks. With no lock, a standalone pane accepts
+sends with a warning. Targets outside the launch log also accept sends with a warning.
 
-For Codex behind an app-server (`--remote`), the pane's thread-id title must
-match the launch before paste and each submit key. The first check waits up to
-1.5 seconds for a title. Resumes and resolved launches use the recorded id.
-Until resolution, the bridge pins the displayed UUIDv7 prefix for each send.
-The thread must have been created in the first 60 seconds after launch and
-must belong to no other target. A first prompt can precede the database row.
-If there are local candidates, exactly one root thread must match. A missing
-database allows the title check and a read error adds a warning. A different thread gives
-`WRONG_CONVERSATION`. Missing evidence, a different `CODEX_HOME`, unreadable or
-corrupt launch data, or a guard failure gives `UNVERIFIED_CONVERSATION` (also
-exit `6`). Inspect the pane for an unsent draft. Targets without a launch
-record still accept sends with a warning that thread identity is unverified.
+Resumes and resolved launches use the recorded id. For a new launch the UUIDv7
+title must name a thread created from one second before launch through 60 seconds
+after it and unclaimed by another target. Only root threads matching the shown
+prefix count, even when several panes share a directory. Multiple matches block
+delivery. With no match, the bridge saves the displayed id or prefix before paste,
+including for `--submit-only`. A database read error adds a warning. Later sends
+must match that launch, even after `/new`. Until the full id appears, the bridge
+can only compare visible characters. A switch before the first check within
+the launch window can still pass if the new thread is unclaimed.
+
+Conversation refusals exit `6`. Inspect the composer for a draft and check
+whether the previous turn started before retrying. For `WRONG_CONVERSATION`,
+inspect the pane for a dialog or another thread and resume the intended id.
+For `UNVERIFIED_CONVERSATION`, retry after startup. Relaunch older panes that
+lack the thread-id title or use a custom title, and resume the intended id
+after a clock or startup delay outside the window. A damaged log line after
+the target's latest start blocks delivery. Repair the reported file and line
+or relaunch the target. Earlier damage is ignored.
 
 For Codex, `agent-send.sh` prints the final message recorded in the thread's
 rollout, because the pane shows only the last screen of a long reply.

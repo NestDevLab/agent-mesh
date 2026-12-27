@@ -199,13 +199,13 @@ _require_expected_conversation() {
     local options=()
     pane="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null || true)"
     if mesh_pane_not_conversation "$pane"; then
-        echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); $outcome" >&2
+        echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); inspect the pane and resume the intended thread; $outcome" >&2
         return 1
     fi
     [[ "$AGENT_NAME" == codex ]] || return 0
     pane_pid="$(mtmux display-message -p -t "$TARGET" '#{pane_pid}' 2>/dev/null || true)"
     if [[ ! "$pane_pid" =~ ^[1-9][0-9]*$ ]]; then
-        echo "WRONG_CONVERSATION: cannot identify the process in '$TARGET'; $outcome" >&2
+        echo "WRONG_CONVERSATION: cannot identify the process in '$TARGET'; retry when ready; $outcome" >&2
         return 1
     fi
     [[ -z "$EXPECTED_THREAD" ]] || options+=(--expected-thread "$EXPECTED_THREAD")
@@ -216,9 +216,9 @@ _require_expected_conversation() {
     else
         status=$?
         if [[ "$status" == 4 ]]; then
-            echo "WRONG_CONVERSATION: $outcome" >&2
+            echo "WRONG_CONVERSATION: $outcome; resume the intended thread or relaunch" >&2
         else
-            echo "UNVERIFIED_CONVERSATION: Codex identity check failed (exit $status); $outcome" >&2
+            echo "UNVERIFIED_CONVERSATION: Codex identity check failed (exit $status); inspect the pane before retrying; $outcome" >&2
         fi
         return 1
     fi
@@ -329,14 +329,13 @@ for _attempt in 1 2 3 4 5 6 7 8; do
     # The CLI can die after the paste. Check each retry so Enter never reaches
     # the bare shell that tmux leaves behind.
     _require_live_agent_tui || exit 5
-    # An approval dialog can also appear between retries; the submit key would
-    # confirm it. Re-check before every keypress.
+    _require_expected_conversation "submit halted; inspect the composer before retrying" --recheck || exit 6
+    # A dialog can appear during identity verification. Check again immediately before Enter.
     _now="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null)"
     if mesh_pane_approval_pending "$_now"; then
-        _approval_blocked_msg "submit halted"
+        _approval_blocked_msg "submit halted; inspect the composer"
         exit 6
     fi
-    _require_expected_conversation "submit halted" --recheck || exit 6
     mtmux send-keys -t "$TARGET" "$AGENT_SUBMIT_KEY"
     sleep 1
     _now="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null)"
