@@ -16,8 +16,6 @@ from datetime import datetime
 from pathlib import Path
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
-# Codex shortens a long terminal title and ends it with dots.
-THREAD_TITLE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{5,12})(?:\.\.\.|…)?")
 EXIT_ARCHIVED = 3
 EXIT_WRITER = 4
 EXIT_DESKTOP = 6
@@ -213,8 +211,7 @@ def pane_title(args: argparse.Namespace, timeout: float = 10) -> str | None:
 
 
 def title_thread(text: str) -> str | None:
-    shown = THREAD_TITLE.fullmatch(text.strip())
-    return shown.group(1) if shown else None
+    return importlib.import_module("bridge-launch-record").title_thread(text)
 
 
 def remote_process(pids: set[int]) -> int | None:
@@ -225,7 +222,9 @@ def remote_process(pids: set[int]) -> int | None:
             continue
         if os.path.basename(argv[0]) in (b"node", b"nodejs"):
             argv = argv[1:]
-        if not argv or os.path.basename(argv[0]) != b"codex":
+            while argv and argv[0].startswith(b"-") and argv[0] != b"--":
+                argv = argv[1:]
+        if not argv or not re.fullmatch(rb"codex(?:\.js|-[0-9][\w.-]*)?", os.path.basename(argv[0])):
             continue
         # Ignore prompt text after the option delimiter.
         options = argv[1:argv.index(b"--")] if b"--" in argv else argv[1:]
@@ -282,9 +281,10 @@ def displayed_thread(args: argparse.Namespace) -> str:
         time.sleep(0.1)
 
 
-def remote_check(args: argparse.Namespace, home: Path, launch: dict, resolved: dict, lines: list[bytes]) -> int:
+def remote_check(args: argparse.Namespace, home: Path, launch: dict, resolved: dict, lines: list[bytes],
+                 shown: str | None = None) -> int:
     records = importlib.import_module("bridge-launch-record")
-    shown = displayed_thread(args)
+    shown = shown or displayed_thread(args)
     started = launch.get("launchedAtMs")
     expected = launch.get("threadId")
     prefix = launch.get("verifiedPrefix", "")
@@ -292,10 +292,7 @@ def remote_check(args: argparse.Namespace, home: Path, launch: dict, resolved: d
     if expected and not expected.startswith(pinned):
         raise ValueError("launch thread changed during send")
     if not expected and not prefix:
-        created = int(shown.replace("-", "")[:12], 16)
-        if shown[19] not in "89ab":
-            raise ValueError("invalid UUIDv7 title")
-        if not started - records.CLOCK_SKEW_MS <= created <= started + 60_000:
+        if not records.in_launch_window(shown, started):
             raise ValueError("created outside the launch window; relaunch")
 
     # A full id pinned during this send survives a shortened title and DB loss.
@@ -381,30 +378,36 @@ def check_launch(args: argparse.Namespace) -> int:
     pids = descendants({args.pane_pid})
     held = set() if args.expected_thread else held_threads(pids, home)
     remote = None if held else remote_process(pids)
-    if args.expected_thread and not remote:
-        raise ValueError("remote Codex process disappeared during send")
+    shown = None
     if not held and not remote:
-        if not args.recheck:
-            print("WARN: standalone pane has no writer lock; Codex thread identity was not verified", file=sys.stderr)
-        return 0
+        shown = title_thread(pane_title(args, timeout=1.5) or "")
+        if not shown:
+            if args.expected_thread:
+                raise ValueError("Codex process or thread-id title disappeared during send")
+            if not args.recheck:
+                print("WARN: pane has no writer lock or recognizable remote process; Codex thread identity was not verified",
+                      file=sys.stderr)
+            return 0
     records = importlib.import_module("bridge-launch-record")
     try:
         lines = records.read_lines(args.launches)
     except OSError:
         raise ValueError(f"cannot read {args.launches}; check access and retry")
-    if remote and not lines and (args.launches.exists() or args.launches.is_symlink()):
+    check_title = bool(remote or shown)
+    if check_title and not lines and (args.launches.exists() or args.launches.is_symlink()):
         raise ValueError(f"empty or broken launch record {args.launches}")
-    launch, resolved = launch_records(args, lines, bool(remote))
+    launch, resolved = launch_records(args, lines, check_title)
     if launch is None:
         if args.expected_thread:
             raise ValueError("launch record disappeared during send")
-        if remote and not args.recheck:
+        if check_title and not args.recheck:
             print(f"WARN: no launch record for '{args.target}'; Codex thread identity was not verified",
                   file=sys.stderr)
         return 0
     if remote:
         verify_pane_home(remote, home)
-        return remote_check(args, home, launch, resolved, lines)
+    if check_title:
+        return remote_check(args, home, launch, resolved, lines, shown)
     for thread in sorted(held - {launch.get("threadId")}):
         cwd, child = thread_origin(home, thread)
         if child:

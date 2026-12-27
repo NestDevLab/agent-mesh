@@ -26,6 +26,8 @@ mesh_launch_record_start() {
 mesh_launch_record_reconcile() {
     local agent="$1" target="$2"
     local db="${CODEX_STATE_DB:-${CODEX_HOME:-$HOME/.codex}/state_5.sqlite}"
+    local title
+    title="$(mtmux display-message -p -t "=$target:" '#{?pane_dead,,#{pane_title}}' 2>/dev/null || true)"
     python3 "$MESH_LAUNCH_RECORD_BIN" --state "$MESH_LAUNCH_RECORD_FILE" reconcile \
-        --agent "$agent" --target "$target" --codex-db "$db"
+        --agent "$agent" --target "$target" --codex-db "$db" --pane-title="$title"
 }

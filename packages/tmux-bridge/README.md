@@ -167,9 +167,11 @@ model/effort, route status, launch time, and a known thread id for resumes.
 A verified remote title can resolve a launch before paste. A normal send also
 reconciles after submission and updates the graph when the full UUID is known.
 Reconciliation reads root threads in the launch directory from Codex SQLite.
-It filters by any verified title prefix before counting matches. Without a title,
-the original single-candidate rule applies. Only a full id goes into
-`launch.thread_resolved`. A shortened title without a row is stored as
+It filters by the recorded id or prefix and checks the live pane title when
+available. Without a title, one unclaimed row in the launch window suffices
+only when no other launch in that directory overlaps the window. Overlapping
+launches without distinguishing evidence stay ambiguous. Only a full id goes
+into `launch.thread_resolved`. A shortened title without a row is stored as
 `verifiedPrefix` on `launch.thread_ambiguous` with a null `threadId`.
 
 Inspect the stream and graph after rollout without changing state:
@@ -397,8 +399,15 @@ asking.
 When the pane runs `codex --remote` or `codex app-server`, `agent-send.sh` checks the
 thread-id title before paste and each submit key. The initial check waits up
 to 1.5 seconds. The sender and the Codex process must use the same `CODEX_HOME`.
-Standalone panes use writer locks. With no lock, a standalone pane accepts
-sends with a warning. Targets outside the launch log also accept sends with a warning.
+Standalone panes use writer locks. When the bridge finds no lock and cannot
+identify the process, it still checks a thread-id title against the launch log.
+Without either source of identity, the send proceeds with a warning. A target
+outside the launch log also accepts sends with a warning.
+
+Each launch-log lock wait lasts at most three seconds. A timeout stops the
+Codex check with a retry message and releases the delivery gate. Concurrent
+writes for unrelated targets can proceed. A replacement launch or a competing
+thread claim requires another check.
 
 Resumes and resolved launches use the recorded id. For a new launch the UUIDv7
 title must name a thread created from one second before launch through 60 seconds

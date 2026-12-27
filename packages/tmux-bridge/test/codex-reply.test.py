@@ -2,6 +2,7 @@
 """A collected Codex reply belongs to the thread and turn of its own send."""
 
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -150,7 +151,25 @@ class CodexReply(unittest.TestCase):
         (child / "cmdline").write_bytes(b"codex\0app-server\0")
         check(records, 7, "CODEX_HOME")
         (child / "cmdline").write_bytes(b"codex\0--\0--remote\0")
+        self.show("Loading")
         check(records, 0, "no writer lock")
+        self.show(OTHER)
+        wrappers = (b"codex-0.180.0\0--remote\0", b"node\0/bin/codex.js\0--remote\0",
+                    b"node\0--flag\0/bin/codex\0--remote\0")
+        for command in wrappers:
+            (child / "cmdline").write_bytes(command)
+            check(records, 7, "CODEX_HOME")
+        (child / "environ").write_bytes(os.fsencode(f"CODEX_HOME={self.home}\0"))
+        for command in (*wrappers, b"wrapper\0"):
+            (child / "cmdline").write_bytes(command)
+            check(records, 4, "another Codex thread")
+        self.show(OWN)
+        self.assertEqual(check(records, 0, "", "--expected-thread", OWN, "--recheck"), OWN)
+        self.show("Loading")
+        check(records, 7, "disappeared", "--expected-thread", OWN, "--recheck")
+        self.show(OTHER)
+        check(records, 4, "", "--expected-thread", OWN, "--recheck")
+        self.show(OWN)
         (child / "cmdline").write_bytes(b"codex\0--remote=unix://test\0")
         (child / "environ").write_bytes(os.fsencode(f"CODEX_HOME={self.home}\0"))
         check(json.dumps(dict(start, threadId=OWN.replace("-7000-", "-4000-"))), 7, "relaunch")
@@ -198,6 +217,25 @@ class CodexReply(unittest.TestCase):
         check(fresh + "\n" + json.dumps(resolution), 0, "", "--expected-thread", OWN)
         self.show(OWN[:-1] + "c")
         check(fresh, 4, "another Codex thread", "--expected-thread", OWN, "--recheck")
+
+    def test_unrelated_launch_during_title_lookup(self):
+        self.remote()
+        self.show(OWN)
+        events = self.root / "launches"
+        start = dict(event="launch.started", agent="codex", tmuxTarget="unused", launchId="new",
+                     launchedAtMs=int(OWN[:8] + OWN[9:13], 16), cwd=str(self.root))
+        events.write_text(json.dumps(start) + "\n")
+        other = dict(start, tmuxTarget="another", launchId="other")
+        (self.root / "bin/tmux").write_text("""#!/bin/sh
+echo "$OTHER_START" >> "$EVENTS"
+cat "$PANE_FILE"
+""")
+        self.env.update(EVENTS=str(events), OTHER_START=json.dumps(other), PANE_FILE=str(self.root / "pane"))
+        result = self.run_guard("send-check", "--launches", str(events))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), OWN)
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        self.assertEqual([row["launchId"] for row in rows], ["new", "other", "new"])
 
     def test_same_directory_launches_in_both_orders(self):
         self.remote()
@@ -300,9 +338,23 @@ exit 0
 """)
         self.show(OWN)
 
-        def submit(prompt):
-            return subprocess.run([str(GUARD.parent / "agent-send.sh"), "--agent", "codex", "--submit-only",
-                                   "unused", prompt], env=self.env, capture_output=True, text=True, timeout=15)
+        def submit(prompt, agent="codex", timeout=15):
+            return subprocess.run([str(GUARD.parent / "agent-send.sh"), "--agent", agent, "--submit-only",
+                                   "unused", prompt], env=self.env, capture_output=True, text=True, timeout=timeout)
+
+        # The global delivery gate must release even while the log stays locked.
+        (config / "claude.conf").write_bytes((config / "codex.conf").read_bytes())
+        with events.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            refused = submit("busy log", timeout=5)
+            self.assertEqual(refused.returncode, 6, refused.stderr)
+            self.assertIn("UNVERIFIED_CONVERSATION", refused.stderr)
+            self.assertIn("retry", refused.stderr)
+            self.assertFalse((self.root / "pasted").exists())
+            accepted = submit("other runtime", "claude", timeout=5)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        (self.root / "submitted").unlink()
+        (self.root / "pasted").unlink()
 
         (self.root / "block").touch()
         result = submit("test prompt")
@@ -505,7 +557,8 @@ exit 0
                     return text
 
                 out = io.StringIO()
-                with mock.patch.dict(os.environ, self.env, clear=True), \
+                with mock.patch.object(sys, "path", [str(GUARD.parent), *sys.path]), \
+                        mock.patch.dict(os.environ, self.env, clear=True), \
                         mock.patch.object(guard, "recorded_reply", read_then_change), \
                         mock.patch.object(sys, "argv", ["guard", "reply", "--cursor", cursor, *PANE]), \
                         mock.patch.object(sys, "stdin", io.StringIO(PROMPT)), contextlib.redirect_stdout(out):
