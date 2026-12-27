@@ -47,7 +47,8 @@ export function verifyLinks(graph, observations, { apply = false, session, at = 
     const target = successor(graph, node);
     const observed = target.error ? { status: 'dead', reason: target.error } : observations[target.session] || { status: 'missing', reason: 'native-evidence-unavailable' };
     const prior = node.sessionLink;
-    const link = observed.status === 'ok' ? observed.link || null : lastKnownLink(graph, node, target.session, observed);
+    const identity = target.error ? sessionIdOf(node) : target.session;
+    const link = observed.status === 'ok' ? observed.link || null : lastKnownLink(graph, node, identity, observed);
     const lastKnown = observed.status !== 'ok' && link !== null;
     const changed = observed.status === 'ok' && (prior?.link !== observed.link || prior?.resolvedSession !== target.session || prior?.status !== 'ok');
     const result = { nodeId: node.id, session: sessionIdOf(node), resolvedSession: target.session, role: node.catalogRole || 'unclassified', project: node.catalogProject || null, title: node.catalogTitle || node.title, ...observed, link, lastKnown, status: changed ? 'changed' : observed.status, chain: target.chain, previousLink: prior?.link || null };

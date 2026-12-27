@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { openSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -25,6 +25,32 @@ test('scope, successor chains, cycles and dangling successors', () => {
   assert.equal(successor(graph,graph.nodes[0]).error,'successor-cycle');
   graph.nodes.pop(); assert.equal(successor(graph,graph.nodes[0]).error,'successor-not-found');
 });
+for (const reason of ['successor-not-found', 'ambiguous-successor', 'successor-cycle']) {
+  for (const apply of [false, true]) {
+    test(`${reason} at Codex retains each node's own evidence on ${apply ? 'apply' : 'dry run'}`, () => {
+      const stop = `codex:${b}`;
+      const own = `codex:${a}`;
+      const url = 'https://claude.ai/code/session_Prior';
+      const nodes = [
+        node('claude', a, {sessionLink:{link:url}}),
+        node('cloud', a, {origin:'cloud', cloudIdentity:{provider:'claude-cloud', accountScope:'fixture', nativeId:'session_Prior'}, refs:['session-link:session_Prior']}),
+        node('codex', a, {agent:'codex', sessionLink:{link:own}}),
+        node('foreign', a, {agent:'codex', sessionLink:{link:stop}}),
+      ].map(n => ({...n, supersededBy:stop}));
+      const graph = {nodes};
+      const member = next => node(next, b, {agent:'codex', catalogRole:'unclassified', supersededBy:next});
+      if (reason === 'successor-cycle') nodes.push(member(stop));
+      if (reason === 'ambiguous-successor') nodes.push(member(own), member(`claude:${a}`));
+      const report = verifyLinks(graph, {}, {apply, makeEvent:event});
+      const results = report.result.results;
+      assert.ok(results.every(r => r.status === 'dead' && r.reason === reason && r.resolvedSession === stop));
+      const expected = [[url,true], [url,true], [own,true], [null,false]];
+      const evidence = ({link,lastKnown}) => [link,lastKnown];
+      assert.deepEqual(results.map(evidence), expected);
+      assert.deepEqual(report.events.map(e => evidence(e.node.sessionLink)), apply ? expected : []);
+    });
+  }
+}
 test('dry-run is pure; apply records refs and timestamp without lifecycle mutation; repeat is ok', () => {
   const graph = {nodes:[node('a'),node('excluded',b,{catalogRole:'unclassified'})]};
   const observations = {[`claude:${a}`]:{status:'ok',link:'https://claude.ai/code/session_FixtureA',source:'claude-transcript'}};
@@ -106,14 +132,60 @@ for path, rows in [(primary, [(a, 1)]), (secondary, [(a, 0), (b, 0)])]:
   assert.equal(active.status, 'ok');
   assert.deepEqual(found, {status:'ok', link:sessions[1], source:'codex-threads'});
   assert.deepEqual(absent, {status:'dead', reason:'thread-not-found'});
+  assert.deepEqual(run({CODEX_STATE_DBS:['', '', secondary, ''].join(delimiter)}), [active, found, absent]);
+  assert.deepEqual(run({CODEX_STATE_DBS:''}).map(v=>v.status), ['archived','dead','dead']);
   const extra = [join(root,'absent.sqlite'), secondary].join(delimiter);
   const unavailable = {status:'missing', reason:'native-store-unavailable'};
   assert.deepEqual(run({CODEX_STATE_DBS:extra}), [active, found, unavailable]);
   assert.deepEqual(run({CODEX_STATE_DB:primary, CODEX_STATE_DBS:extra}).map(v=>v.status), ['archived','dead','dead']);
-  writeFileSync(secondary, 'invalid database');
-  assert.deepEqual(run().map(v=>v.status), ['archived','missing','missing']);
+  const loop = join(root, 'loop.sqlite');
+  symlinkSync(loop, loop);
+  assert.deepEqual(run({CODEX_STATE_DBS:[loop, secondary].join(delimiter)}), [active, found, unavailable]);
+  const invalid = join(root, 'invalid.sqlite');
+  writeFileSync(invalid, 'invalid database');
+  assert.deepEqual(run({CODEX_STATE_DBS:invalid}).map(v=>v.status), ['archived','missing','missing']);
   writeFileSync(config, JSON.stringify({codex_state_dbs:['relative.sqlite']}));
   assert.match(probe().stderr, /codex_state_dbs.*absolute/);
+  rmSync(primary);
+  assert.deepEqual(run({CODEX_STATE_DBS:secondary}), [active, found, unavailable]);
+  assert.deepEqual(run({CODEX_STATE_DB:secondary}), [active, found, absent]);
+});
+
+test('Codex tries a locked store only once across multiple sessions', t => {
+  const root = mkdtempSync(join(tmpdir(), 'session-links-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const locked = join(root, 'locked.sqlite');
+  const healthy = join(root, 'healthy.sqlite');
+  const probe = spawnSync('python3', ['-c', `
+import json, runpy, sqlite3, sys
+locked, healthy, active = sys.argv[1:]
+writer = sqlite3.connect(locked)
+writer.execute('create table threads(id text, archived integer)')
+writer.execute('begin exclusive')
+with sqlite3.connect(healthy) as db:
+    db.execute('create table threads(id text, archived integer)')
+    db.execute('insert into threads values (?, 0)', (active,))
+
+class CountingConnection(sqlite3.Connection):
+    attempts = 0
+    def execute(self, *args):
+        CountingConnection.attempts += 1
+        return super().execute(*args)
+
+connect = sqlite3.connect
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=CountingConnection, **kwargs)
+collect = runpy.run_path('bin/session-link-sources.py')['collect']
+sessions = [f'codex:33333333-3333-4333-8333-{i:012d}' for i in range(10)] + ['codex:' + active]
+values = collect(sessions)
+print(json.dumps([CountingConnection.attempts, [values[s]['status'] for s in sessions]]))
+`, locked, healthy, a], {
+    cwd:new URL('..',import.meta.url), encoding:'utf8', timeout:5000,
+    env:{HOME:root, PATH:process.env.PATH, CODEX_STATE_DBS:[locked, healthy].join(delimiter)}
+  });
+  assert.equal(probe.status, 0, probe.error?.message || probe.stderr);
+  const [attempts, statuses] = JSON.parse(probe.stdout);
+  assert.deepEqual(statuses, [...Array(10).fill('missing'), 'ok']);
+  assert.equal(attempts, statuses.length + 1);
 });
 
 test('Codex successors retain only their own thread identity', () => {

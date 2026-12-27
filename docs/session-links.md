@@ -16,10 +16,16 @@ session association and do not establish a working link.
 Codex checks `~/.codex/state_5.sqlite` plus the files listed in `codex_state_dbs`
 in `~/.config/agent-mesh/links.json`. Use a JSON array of absolute paths or
 `~/` paths. `CODEX_STATE_DBS` replaces that array with an OS path-separated list.
-`CODEX_STATE_DB` selects a single database exclusively. All opens are read-only.
-An active thread wins over archived copies. If no row matches, any unavailable
-store yields `missing`; only a complete search yields `dead`. A resolved Codex
-target can retain only its own thread identity.
+Empty entries are ignored. `CODEX_STATE_DB` selects a single database exclusively.
+All opens are read-only. After a query fails, the verifier skips that store for
+the rest of the run.
+
+An active thread wins over archived copies. If no row matches, a complete search
+yields `dead` and any unavailable store yields `missing`. An absent default store
+counts as unavailable, so unmatched threads stay `missing` unless `CODEX_STATE_DB`
+selects an available store. A resolved Codex target can retain only its own thread
+identity. If the successor chain fails, the original node's identity determines
+which link it can retain.
 
 Missing Claude bridge evidence yields `missing`. A newly resolved or replaced link
 yields `changed`, subsequent matching checks yield `ok`. `archived` reflects native
@@ -43,7 +49,7 @@ resolved session, role/project, status, evidence source, reason and successor ch
 Malformed configuration and Claude source errors fail the command.
 
 Source roots use the existing `CLAUDE_SESSION_ROOT`,
-`CLAUDE_SESSION_METADATA_ROOT`, and `CODEX_STATE_DB` environment variables, plus
+`CLAUDE_SESSION_METADATA_ROOT`, `CODEX_STATE_DB`, and `CODEX_STATE_DBS` environment variables, plus
 `CLAUDE_DESKTOP_SESSION_ROOT` for Desktop records. Defaults derive from the current
 user home. Fixtures must isolate the home directory and all native roots.
 

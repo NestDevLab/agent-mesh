@@ -23,7 +23,7 @@ def codex_stores(home):
     if 'CODEX_STATE_DB' in os.environ:
         return [Path(os.environ['CODEX_STATE_DB'])]
     if 'CODEX_STATE_DBS' in os.environ:
-        paths = os.environ['CODEX_STATE_DBS'].split(os.pathsep)
+        paths = [path for path in os.environ['CODEX_STATE_DBS'].split(os.pathsep) if path]
     else:
         config = home / '.config/agent-mesh/links.json'
         settings = read_json(config) if config.exists() else {}
@@ -41,13 +41,14 @@ def codex_stores(home):
 
 def codex_thread(stores, session, uuid):
     unavailable = archived = False
-    for connection in stores:
+    for index, connection in enumerate(stores):
         if connection is None:
             unavailable = True
             continue
         try:
             row = connection.execute('SELECT archived FROM threads WHERE id = ?', (uuid,)).fetchone()
         except sqlite3.Error:
+            stores[index] = None
             unavailable = True
             continue
         if row is not None:
@@ -85,8 +86,8 @@ def collect(sessions):
         if any(session.startswith('codex:') for session in sessions):
             for db in codex_stores(home):
                 try:
-                    connection = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)
-                except (OSError, sqlite3.Error):
+                    connection = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+                except (OSError, RuntimeError, sqlite3.Error):
                     stores.append(None)
                 else:
                     stack.callback(connection.close)
