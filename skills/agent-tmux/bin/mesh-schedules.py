@@ -16,7 +16,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest='command', required=True)
     commands.add_parser('list', parents=[common])
-    commands.add_parser('losses', parents=[common], help='Oldest 50 unreviewed terminal losses')
+    commands.add_parser('losses', parents=[common], help='List losses, interrupted sends and unconfirmed deliveries')
     for name in ('show', 'pause', 'resume', 'remove', 'run'):
         sub = commands.add_parser(name, parents=[common])
         sub.add_argument('id')
@@ -24,7 +24,7 @@ def main():
             sub.add_argument('--limit', type=int, default=50, help='Recent run history, 1..1000 (default 50)')
         if name == 'run':
             sub.add_argument('--request-id', required=True, help='Stable idempotency key for this manual request')
-    ack = commands.add_parser('ack', parents=[common], help='Acknowledge a terminal loss without retrying it')
+    ack = commands.add_parser('ack', parents=[common], help='Operator review of a loss or a dispatch interrupted for at least 10 minutes')
     ack.add_argument('run_key')
     ack.add_argument('--by', required=True)
     ack.add_argument('--reason', required=True)

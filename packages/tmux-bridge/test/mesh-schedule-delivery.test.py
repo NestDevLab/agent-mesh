@@ -454,6 +454,20 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.store.health(91)['dispatching'], {'count': 1, 'oldest_age_seconds': 31})
         self.assertEqual(self.send(91)['status'], 'quiet')
         self.assertFalse(self.store.begin_attempt(key, 91))
+        self.assertEqual(self.store.losses(659), [])
+        with self.assertRaisesRegex(ValueError, '10 minutes'):
+            self.store.acknowledge(key, 'operator', 'checked', now=659)
+        self.assertEqual(self.store.losses(660)[0]['state'], 'dispatching')
+        self.store.acknowledge(key, 'operator', 'checked', now=660)
+        self.assertEqual(self.store.losses(661), [])
+        self.assertEqual(self.store.health(661)['dispatching']['count'], 0)
+        self.assertEqual(self.store.health(661)['acknowledged']['count'], 1)
+        with self.assertRaises(ValueError):
+            self.store.finish_attempt(key, 'refused', 661, proven_pre_enqueue=True)
+        self.assertIsNone(self.store.pending_cycle(661))
+        self.assertFalse(self.store.begin_attempt(key, 661))
+        self.assertEqual(self.latest()['state'], 'dispatching')
+        self.assertIsNone(self.latest()['confirmation'])
         self.assertEqual(len(self.calls), 1)
 
     def test_two_controllers_admit_once(self):
@@ -522,7 +536,9 @@ class DeliveryTest(unittest.TestCase):
         with patch('mesh_schedule_store.time.time', return_value=71):
             self.assertTrue(self.store.projection()['entries'][0]['late'])
         with patch('mesh_schedule_store.time.time', return_value=70 + 86400):
-            self.assertFalse(self.store.projection()['entries'][0]['late'])
+            self.assertTrue(self.store.projection()['entries'][0]['late'])
+            self.assertTrue(self.store.show('entry')['late'])
+            self.assertEqual(self.store.health(70 + 86400)['late']['count'], 0)
         before = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
         self.store.confirm(key, FIRST, 'proof:verified', now=72)
         with patch('mesh_schedule_store.time.time', return_value=73):

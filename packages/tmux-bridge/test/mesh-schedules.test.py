@@ -366,6 +366,35 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.store.health(101)['late']['count'], 0)
         self.assertEqual(self.store.health(101)['unknown']['count'], 2)
 
+    def test_remove_suppresses_waiting_runs_and_cancels_backoff(self):
+        self.store.add(entry(grace_seconds=1), 1)
+        retry = self.store.run('example', 'retry', 10)
+        self.store.begin_attempt(retry, 11)
+        self.store.finish_attempt(retry, 'refused', 12, proven_pre_enqueue=True)
+        self.store.scan(60)
+        self.assertEqual(self.store.health(62)['pending']['count'], 2)
+        removed = self.store.change('example', 'remove', 63)
+        self.assertEqual(removed['run_count'], 2)
+        for run in removed['runs']:
+            self.assertEqual(run['state'], 'suppressed')
+            self.assertEqual(run['outcome'], 'suppressed: removed')
+            self.assertIsNone(run['next_attempt'])
+        self.assertEqual(self.store.health(100000)['pending']['count'], 0)
+        self.assertIsNone(self.store.pending_cycle(100000))
+
+    def test_old_remove_and_late_refusal_cannot_strand_a_retry(self):
+        self.store.add(entry(grace_seconds=1), 1)
+        key = self.store.run('example', 'sending', 10)
+        self.store.begin_attempt(key, 11)
+        self.store.change('example', 'remove', 12)
+        self.store.finish_attempt(key, 'refused', 13, proven_pre_enqueue=True)
+        self.assertEqual(self.runs()[0]['state'], 'suppressed')
+        with self.store.transaction(True) as db:
+            db.execute("UPDATE runs SET state='pending',next_attempt=15 WHERE run_key=?", (key,))
+        self.store.scan(16)
+        self.assertEqual(self.runs()[0]['outcome'], 'suppressed: removed')
+        self.assertEqual(self.store.health(17)['pending']['count'], 0)
+
     def test_pending_all_origins_and_bounded_confirmation_grace(self):
         value = entry(grace_seconds=10)
         self.store.add(value, 1)
@@ -384,9 +413,49 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(self.store.health(73)['late'], {'count': 2, 'oldest_age_seconds': 63})
         with self.assertRaises(ValueError):
             self.store.acknowledge(event, 'operator', 'delivered')
-        self.assertEqual(self.store.health(30 + 86400 - 1)['late']['count'], 1)
-        self.assertEqual(self.store.health(30 + 86400)['late']['count'], 0)
+        self.assertEqual(self.store.health(72 + 86400 - 1)['late']['count'], 2)
+        self.assertEqual(self.store.health(72 + 86400)['late']['count'], 0)
         self.assertEqual(self.store.health(90000)['pending']['count'], 1)
+
+    def test_delayed_delivery_leaves_alarm_but_stays_discoverable_and_confirmable(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 500)
+        self.store.finish_attempt(key, 'delivered', 501, destination='session', group_id='group', evidence='receipt')
+        end = 501 + 86400
+        self.assertEqual(self.store.health(end - 1)['late']['count'], 1)
+        self.assertEqual(self.store.losses(end - 1), [])
+        self.assertEqual(self.store.health(end)['late']['count'], 0)
+        loss, = self.store.losses(end)
+        self.assertEqual((loss['state'], loss['run_key'], loss['last_delivery']), ('unconfirmed', key, 501))
+        self.assertEqual(self.runs()[0]['state'], 'delivered')
+        self.store.confirm(key, 'session', 'proof:done', now=end + 1)
+        self.assertEqual(self.store.losses(end + 1), [])
+
+    def test_missing_delivery_time_uses_due_time_for_the_alarm_cutoff(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 70)
+        self.store.finish_attempt(key, 'delivered', 80, destination='session', group_id='group', evidence='receipt')
+        with self.store.transaction(True) as db:
+            db.execute('UPDATE runs SET last_delivery=NULL WHERE run_key=?', (key,))
+        self.assertEqual(self.store.health(60 + 86400 - 1)['late']['count'], 1)
+        self.assertEqual(self.store.health(60 + 86400)['late']['count'], 0)
+        self.assertEqual(self.store.losses(60 + 86400)[0]['state'], 'unconfirmed')
+
+    def test_list_and_show_keep_latest_unverified_timed_run_late_after_review(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'unknown', 61)
+        self.store.acknowledge(key, 'operator', 'checked', now=62)
+        for at, late in [(70, False), (71, True), (90000, True)]:
+            with patch('mesh_schedule_store.time.time', return_value=at):
+                self.assertEqual(self.store.projection()['entries'][0]['late'], late)
+                self.assertEqual(self.store.show('example')['late'], late)
+        self.store.scan(120)
+        with patch('mesh_schedule_store.time.time', return_value=130):
+            self.assertFalse(self.store.show('example')['late'])
 
     def test_upgrade_partitions_history_once_and_keeps_version_three(self):
         self.store.add(entry(grace_seconds=1), 1)

@@ -304,6 +304,8 @@ pending runs, so they cannot be delivered late after resume. In-flight, unknown
 and delivered runs are never superseded or cancelled by pause. Resume records any
 remaining paused triggers before resuming; it starts from the next occurrence,
 without paused catch-up. Disabled and retired definitions do not admit runs.
+Removal closes all pending runs, including event batches and retries in backoff,
+as `suppressed: removed`. History and the event cursor survive retirement.
 
 Admission commits an uncertain `dispatching` marker before the group call.
 Restarting an uncertain dispatch never makes it eligible again. Group delivery
@@ -344,12 +346,11 @@ to its actual local session; this is a trusted host CLI, not an unauthenticated
 remote endpoint. Confirmation is a separate immutable record; the same session
 and evidence are idempotent, conflicting evidence is rejected. Evidence must be a reference in `scheme:identifier` form, for example
 `proof:verification-42`. The wake text gives this format. Delivery evidence
-is retained separately. `grace_seconds` is per entry (default 3600); list/show mark
-an entry `late` while its latest applicable timed run is pending past grace or
-delivered without confirmation during the 24 hours after grace expires.
-Confirmation itself creates no run, event or group message. Uncertain interrupted
-dispatches remain unavailable for blind retries or confirmation until their
-transport receipt is reconciled by an operator.
+is retained separately. `grace_seconds` is per entry (default 3600). Schedule
+list/show mark an entry `late` when its latest timed run, excluding suppressed
+and superseded runs, is past due plus grace without verified success. This flag
+survives operator review and alarm expiry. Confirmation creates no run, event
+or group message. An uncertain dispatch cannot be retried or confirmed.
 
 Wake-caused turns and receipts do not feed a wake loop. The built-in follower
 propagates the schedule run key from the data header into its question/completion
@@ -466,8 +467,11 @@ signed process authorship. Source revision hashes the canonical follower fact; a
 is zero/unknown. All payloads are untrusted and confer no permission.
 
 Batch reservation and bookmarks share a transaction; payload history belongs to groups.
-Run-key and responsible turns are receipts. Pending/dispatching/unknown runs fence later
-batches; unknown never expires. Delivered runs release on confirmation, a bound correlated
+Run-key and responsible turns are receipts. Pending runs block later batches.
+An uncertain `dispatching` or `unknown` run blocks them until explicit operator
+acknowledgement. The next reservation selects only events beyond the committed
+cursor. Review never rewinds the cursor or reopens the original batch.
+Delivered runs release on confirmation, a bound correlated
 turn receipt or grace expiry; questions remain observations and do not release runs.
 Without confirmation, old deliveries remain visibly unconfirmed.
 Pause retains events and pending event runs; resume coalesces them. Broken ancestry blocks.
@@ -625,7 +629,7 @@ when schedules are expected. Null includes an absent or unreadable database.
 
 Alarm on a positive `count` in any of the following buckets, across timed, manual
 and event runs. Each bucket also reports `oldest_age_seconds` (null when empty).
-Ages start at the last attempt for `unknown` and `dispatching`, and at the due
+Ages start at the last attempt for `unknown`, `dispatching` and `blocked_events`, and at the due
 time for other buckets. Use the existing reminder and recovery policy.
 
 | Bucket | Runs counted |
@@ -636,7 +640,8 @@ time for other buckets. Use the existing reminder and recovery policy.
 | `missed` | Catch-up expired or a newer trigger closed a retry |
 | `gate_refused`, `gate_expired` | Gate denied the wake or its decision expired |
 | `pending` | Still waiting beyond grace, including when no responsible session exists |
-| `late` | Delivered without confirmation, from just after due time plus grace until 24 hours after that deadline |
+| `late` | Delivered without confirmation, after due time plus grace and before 24 hours from last delivery (due time if missing) |
+| `blocked_events` | Distinct active entries with events waiting behind an uncertain event run, including historical runs |
 
 The 24-hour limit clears only the confirmation alarm. The receipt stays in
 history and the recipient can still confirm. A later success cannot clear an
@@ -646,10 +651,17 @@ recorded at the first upgraded write, before the controller scans for new work.
 Pending and in-flight work stays monitored. `acknowledged` counts reviewed losses.
 Both use the same age fields and omit run keys and operator details.
 
-Use `agent-mesh schedule losses --json` for the oldest 50 active terminal losses
-and `agent-mesh schedule show <id> --limit 1000 --json` for recent history. Check
-transport evidence before acknowledging an uncertain enqueue. Use the exact
-`run_key` for an `unknown`, `missed`, `exhausted`, `gate_refused` or `gate_expired` run.
+Use `agent-mesh schedule losses --json` to find run keys outside recent history.
+It lists up to 50 losses, oldest actionable runs first, including historical
+runs blocking new events. A monitored delivery leaving the alarm window appears
+as `unconfirmed` after actionable losses until the recipient confirms. Its stored
+state stays `delivered`. Only the recipient can clear it with confirmation.
+
+**Only an operator decides whether to acknowledge a loss. Agents must never
+acknowledge losses on their own.** Check transport evidence before releasing an
+uncertain batch. Use the exact `run_key` for an `unknown`, `missed`, `exhausted`,
+`gate_refused` or `gate_expired` run. A `dispatching` run alarms after 30 seconds
+and becomes eligible for review at **10 minutes** from the last attempt.
 
 ```sh
 agent-mesh schedule ack <run-key> --by operator --reason "Reviewed delivery evidence"
@@ -657,10 +669,11 @@ agent-mesh schedule ack <run-key> --by operator --reason "Reviewed delivery evid
 
 The trusted local command records the supplied actor, time and reason in
 `acknowledgement`. Repeating the same review returns the original timestamp.
-Conflicting reviews fail. Only the alarm classification changes. The run keeps
-its outcome, retry eligibility, evidence and confirmation status. Acknowledgement
-never sends a wake or releases an uncertain event run. The next fresh cycle
-shows the new counts. The additive `schedule_reviews` table leaves schema version
+Conflicting reviews fail. The run keeps its outcome, evidence and confirmation
+status. Review releases later events for the next scan. It never sends a wake,
+retries the reviewed run or marks the old events read. A historical baseline
+alone cannot release a batch. The next fresh cycle shows the new counts.
+The additive `schedule_reviews` table leaves schema version
 3 and existing tables intact. A rollback to `5b706771` ignores the reviews and
 continues reading and writing runs. On upgrade again the recorded baseline holds.
 
