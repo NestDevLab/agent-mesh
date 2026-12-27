@@ -13,9 +13,21 @@ identities supply their own link when no Desktop record matches. This preserves
 the registered identity and does not prove remote availability. Bridge-spawn directories alone contain no authoritative local
 session association and do not establish a working link.
 
-Codex links are thread IDs: the native SQLite row must exist and be unarchived.
-The database is opened read-only. Missing native stores or bridge evidence yield
-`missing`; a missing thread row yields `dead`. A newly resolved or replaced link
+Codex checks `~/.codex/state_5.sqlite` plus the files listed in `codex_state_dbs`
+in `~/.config/agent-mesh/links.json`. Use a JSON array of absolute paths or
+`~/` paths. `CODEX_STATE_DBS` replaces that array with an OS path-separated list.
+Empty entries are ignored. `CODEX_STATE_DB` selects a single database exclusively.
+All opens are read-only. After a query fails, the verifier skips that store for
+the rest of the run.
+
+An active thread wins over archived copies. If no row matches, a complete search
+yields `dead` and any unavailable store yields `missing`. An absent default store
+counts as unavailable, so unmatched threads stay `missing` unless `CODEX_STATE_DB`
+selects an available store. A resolved Codex target can retain only its own thread
+identity. If the successor chain fails, the original node's identity determines
+which link it can retain.
+
+Missing Claude bridge evidence yields `missing`. A newly resolved or replaced link
 yields `changed`, subsequent matching checks yield `ok`. `archived` reflects native
 metadata. Claude `ok` means a locally evidenced link, not authenticated remote
 reachability: this command makes no network calls and never restarts Remote Control.
@@ -23,7 +35,7 @@ reachability: this command makes no network calls and never restarts Remote Cont
 Without `--apply` the graph is unchanged. Apply appends replayable node events
 containing `sessionLink` with checked/changed timestamps and a `session-link:` ref
 through existing graph links. Historical refs stay in the link event history.
-Missing/dead/archived outcomes retain the last known link from `sessionLink.link`,
+Claude missing/dead/archived outcomes retain the last known link from `sessionLink.link`,
 then current `session-link:session_*` refs (authoritative open graph links when
 migrated, node refs otherwise). Migrated refs prefer the newest `since` timestamp
 with a stable identity tie-break; legacy refs use lexical order. An observed link
@@ -34,12 +46,12 @@ consult `sessionLink.status`; a retained URL is not remote reachability proof. N
 
 JSON output includes `checkedAt`, `applied` and `results`, each with node/session,
 resolved session, role/project, status, evidence source, reason and successor chain.
-Native source failures fail the command instead of presenting an incomplete success.
+Malformed configuration and Claude source errors fail the command.
 
 Source roots use the existing `CLAUDE_SESSION_ROOT`,
-`CLAUDE_SESSION_METADATA_ROOT`, and `CODEX_STATE_DB` environment variables, plus
+`CLAUDE_SESSION_METADATA_ROOT`, `CODEX_STATE_DB`, and `CODEX_STATE_DBS` environment variables, plus
 `CLAUDE_DESKTOP_SESSION_ROOT` for Desktop records. Defaults derive from the current
-user home. Fixtures must override all four roots.
+user home. Fixtures must isolate the home directory and all native roots.
 
 ## Self observation and catalog metadata
 

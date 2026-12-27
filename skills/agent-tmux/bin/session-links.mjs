@@ -29,14 +29,17 @@ export function successor(graph, node) {
   }
   return { session, chain, error: 'session-identity-unavailable' };
 }
-function lastKnownLink(graph, node) {
+function lastKnownLink(graph, node, target, observed) {
+  if (target?.startsWith('codex:')) {
+    return node.sessionLink?.link === target || observed.link === target ? target : null;
+  }
   if (node.sessionLink?.link) return node.sessionLink.link;
   const refs = graph.migrated
     ? (graph.links || []).filter(l => l.session === sessionIdOf(node) && l.until === null)
       .sort((a, b) => String(b.since || '').localeCompare(String(a.since || '')) || String(a.id || a.ref).localeCompare(String(b.id || b.ref))).map(l => l.ref)
     : [...(node.refs || [])].sort();
   const ref = refs.find(r => /^session-link:session_[A-Za-z0-9]{1,128}$/.test(r));
-  return ref ? `https://claude.ai/code/${ref.slice('session-link:'.length)}` : null;
+  return ref ? `https://claude.ai/code/${ref.slice('session-link:'.length)}` : observed.link || null;
 }
 export function verifyLinks(graph, observations, { apply = false, session, at = new Date().toISOString(), makeEvent } = {}) {
   const events = [], results = [], refSubjects = new Set();
@@ -44,7 +47,8 @@ export function verifyLinks(graph, observations, { apply = false, session, at = 
     const target = successor(graph, node);
     const observed = target.error ? { status: 'dead', reason: target.error } : observations[target.session] || { status: 'missing', reason: 'native-evidence-unavailable' };
     const prior = node.sessionLink;
-    const link = observed.status === 'ok' ? observed.link || null : lastKnownLink(graph, node) || observed.link || null;
+    const identity = target.error ? sessionIdOf(node) : target.session;
+    const link = observed.status === 'ok' ? observed.link || null : lastKnownLink(graph, node, identity, observed);
     const lastKnown = observed.status !== 'ok' && link !== null;
     const changed = observed.status === 'ok' && (prior?.link !== observed.link || prior?.resolvedSession !== target.session || prior?.status !== 'ok');
     const result = { nodeId: node.id, session: sessionIdOf(node), resolvedSession: target.session, role: node.catalogRole || 'unclassified', project: node.catalogProject || null, title: node.catalogTitle || node.title, ...observed, link, lastKnown, status: changed ? 'changed' : observed.status, chain: target.chain, previousLink: prior?.link || null };
