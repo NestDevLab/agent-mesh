@@ -8,6 +8,9 @@ import { withCodexAppServer } from "./codex-app-server.mjs";
 const NO_ACTIVE_TURN = 3;
 const STANDALONE_SESSION = 80;
 const OWNERSHIP_UNKNOWN = 81;
+const BEFORE_TURN = 82;
+let turnAttempted = false;
+let bounded = false;
 
 try {
   const { values, positionals } = parseArgs({
@@ -15,6 +18,7 @@ try {
       agent: { type: "string" },
       message: { type: "string" },
       json: { type: "boolean", default: false },
+      "delivery-timeout-ms": { type: "string" },
     },
     allowPositionals: true,
     strict: true,
@@ -31,11 +35,19 @@ try {
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 600000) {
     throw new Error("AGENT_STEER_TIMEOUT_MS must be an integer from 1 to 600000");
   }
-  const result = await steerCodex(sessionId, values.message, timeout);
+  bounded = values["delivery-timeout-ms"] !== undefined;
+  const budget = Number(values["delivery-timeout-ms"] ?? timeout);
+  if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("invalid delivery timeout");
+  const result = await steerCodex(sessionId, values.message, Math.min(timeout, budget));
   console.log(values.json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
 } catch (error) {
   console.error(`agent-steer: ${error.message}`);
+  // Only a normal exit from this adapter can prove the write was never reached.
   process.exitCode = error.exitCode || 1;
+  if (!turnAttempted && bounded &&
+      ![NO_ACTIVE_TURN, STANDALONE_SESSION, OWNERSHIP_UNKNOWN].includes(process.exitCode)) {
+    process.exitCode = BEFORE_TURN;
+  }
 }
 
 async function steerCodex(threadId, text, timeout) {
@@ -70,6 +82,7 @@ async function steerCodex(threadId, text, timeout) {
       }
       throw Object.assign(new Error(`thread ${threadId} has no active turn; nothing was sent, use codex queue --thread ${threadId} --message <text> --resume`), { exitCode: NO_ACTIVE_TURN });
     }
+    turnAttempted = true;
     const { turnId } = await request("turn/steer", {
       threadId,
       input: [{ type: "text", text, text_elements: [] }],

@@ -334,8 +334,9 @@ class ScheduleStore:
                     value = definition(json.loads(row['definition']), now)
                     if value['id'] != row['id']:
                         raise ValueError('schedule identity mismatch')
-                    key = self._scan_entry(db, row, value, row['next_run'], now,
-                                           item_state=(item_states or {}).get(value['item_ref']))
+                    item_state = (item_states or {}).get(value['item_ref'])
+                    key = self._scan_entry(db, row, value, row['next_run'], now, item_state=item_state)
+                    self._expire_pending(db, value, now, unreadable=isinstance(item_state, str))
                     if key is not None:
                         keys.append(key)
                 except (ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as error:
@@ -349,6 +350,16 @@ class ScheduleStore:
             raise ValueError('schedule scan errors: ' + json.dumps(errors))
         return keys
 
+    @staticmethod
+    def _expire_pending(db, value, now, *, unreadable=False):
+        # A newer timed occurrence fences retries even inside the catch-up window.
+        # Preserve pause precedence while ancestry is unreadable for a first wake.
+        db.execute("""UPDATE runs SET state='missed',outcome='missed: delivery window closed',next_attempt=NULL
+                      WHERE entry_id=? AND state='pending' AND (attempts>0 OR (origin='timed' AND NOT ?)) AND
+                      (occurrence<? OR (origin='timed' AND occurrence<(
+                       SELECT max(occurrence) FROM runs WHERE entry_id=? AND origin='timed')))""",
+                   (value['id'], unreadable, now - value.get('catchup_window', 3600), value['id']))
+
     def begin_attempt(self, key, now, *, routing=None):
         """Future dispatch admission: commit uncertain intent before any external call."""
         finite(now, 'clock')
@@ -357,6 +368,10 @@ class ScheduleStore:
             if run is None:
                 raise ValueError('run not found')
             row, value = self._entry(db, run['entry_id'])
+            if (run['state'] == 'pending' and (run['origin'] == 'timed' or run['attempts'])
+                    and now - run['occurrence'] > value.get('catchup_window', 3600)):
+                self._expire_pending(db, value, now)
+                return False
             continuation = json.loads(run['routing'] or '{}').get('deferred') is True
             if (row['retired'] or value['paused'] or not value['enabled'] or value['kind'] != 'managed'
                     or run['state'] != 'pending' or run['attempts'] >= value['max_attempts'] and not continuation
@@ -365,6 +380,7 @@ class ScheduleStore:
             if run['origin'] == 'timed' and db.execute(
                     "SELECT 1 FROM runs WHERE entry_id=? AND origin='timed' AND occurrence>? LIMIT 1",
                     (run['entry_id'], run['occurrence'])).fetchone():
+                self._expire_pending(db, value, now)
                 return False
             db.execute("UPDATE runs SET state='dispatching', outcome='dispatching: enqueue outcome unknown until receipt', attempts=attempts+?,last_attempt=?,next_attempt=NULL,routing=? WHERE run_key=?", (0 if continuation else 1, now, json.dumps(routing) if routing is not None else None, key))
             return True
@@ -401,6 +417,8 @@ class ScheduleStore:
                            (outcome, reason or outcome, key))
             else:
                 db.execute("UPDATE runs SET state='unknown',outcome='unknown enqueue outcome',next_attempt=NULL WHERE run_key=?", (key,))
+            if outcome in ('refused', 'deferred') and proven_pre_enqueue is True:
+                self._expire_pending(db, value, now)
 
     def work_items(self, now):
         """All due/pending item refs, in the same fair rotation as delivery."""
@@ -598,6 +616,30 @@ class ScheduleStore:
             recent = db.execute('SELECT * FROM runs WHERE entry_id=? ORDER BY created_at DESC,run_key DESC LIMIT ?',
                                 (row['id'], limit)).fetchall()
             result['runs'] = [present(run) for run in reversed(recent)]
+        return result
+
+    def health(self, now, *, dispatch_seconds=30):
+        """Bounded watcher output across all runs, including interrupted older sends."""
+        result = {name: {'count': 0, 'oldest_age_seconds': None}
+                  for name in ('unknown', 'dispatching', 'exhausted', 'missed', 'late')}
+        with self.transaction() as db:
+            if db is None:
+                return result
+            rows = db.execute("""
+                SELECT state, count(*), min(CASE WHEN state IN ('dispatching','unknown')
+                    THEN coalesce(last_attempt,created_at) ELSE occurrence END)
+                FROM runs WHERE state IN ('unknown','exhausted','missed')
+                    OR (state='dispatching' AND coalesce(last_attempt,created_at)<?)
+                GROUP BY state
+                UNION ALL
+                SELECT 'late', count(*), min(occurrence) FROM runs r JOIN entries e ON e.id=r.entry_id
+                WHERE origin='timed' AND state NOT IN ('suppressed','superseded')
+                    AND last_verified_success IS NULL AND json_valid(e.definition)
+                    AND occurrence + coalesce(json_extract(e.definition,'$.grace_seconds'),3600) < ?
+            """, (now - dispatch_seconds, now))
+            for name, count, oldest in rows:
+                if count:
+                    result[name] = {'count': count, 'oldest_age_seconds': max(0, int(now - oldest))}
         return result
 
     def projection(self):

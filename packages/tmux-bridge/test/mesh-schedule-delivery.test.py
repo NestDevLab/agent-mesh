@@ -241,6 +241,23 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
         self.assertEqual(self.latest()['destination'], FIRST)
 
+    def test_provider_refusal_recovers_after_restart_with_one_immutable_wake(self):
+        self.store = ScheduleStore(self.root / 'recovery')
+        self.add_entry(backoff_seconds=2, catchup_window=5)
+        self.outcomes = [{'outcome': 'pre_enqueue_refused', 'proven_pre_enqueue': True}, 'accepted']
+        first = self.send()
+        self.store = ScheduleStore(self.store.root)
+        self.assertEqual(self.send(61)['status'], 'quiet')
+        second = self.send(62)
+        self.assertEqual(second['status'], 'accepted')
+        self.assertEqual(first['run_key'], second['run_key'])
+        self.assertEqual([call[0] for call in self.calls], [FIRST, FIRST])
+        self.assertEqual(self.calls[0][2], self.calls[1][2])
+        self.assertEqual(self.calls[1][1], self.calls[0][1] + '-attempt-2')
+        history = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
+        self.assertEqual([row['message_id'] for row in history], [first['run_key']])
+        self.assertEqual(self.send(63)['status'], 'quiet')
+
     def test_pre_enqueue_refusal_has_backoff_exhaustion_and_no_fallback(self):
         self.store = ScheduleStore(self.root / 'bounded-refusal')
         self.add_entry(backoff_seconds=2, max_attempts=2)
@@ -420,6 +437,22 @@ class DeliveryTest(unittest.TestCase):
         count = len(self.calls)
         self.send()
         self.assertEqual(len(self.calls), count)
+
+    def test_crash_after_turn_write_before_transport_receipt_is_visible_and_never_resent(self):
+        def interrupted(*args):
+            self.calls.append(args)
+            raise SystemExit('lost receipt')
+        self.transport = interrupted
+        with self.assertRaises(SystemExit):
+            self.send()
+        key = self.latest()['run_key']
+        self.store = ScheduleStore(self.store.root)
+        self.assertEqual(self.latest()['state'], 'dispatching')
+        self.assertEqual(self.store.health(90)['dispatching']['count'], 0)
+        self.assertEqual(self.store.health(91)['dispatching'], {'count': 1, 'oldest_age_seconds': 31})
+        self.assertEqual(self.send(91)['status'], 'quiet')
+        self.assertFalse(self.store.begin_attempt(key, 91))
+        self.assertEqual(len(self.calls), 1)
 
     def test_two_controllers_admit_once(self):
         self.store.scan(60)

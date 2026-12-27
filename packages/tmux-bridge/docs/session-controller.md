@@ -245,6 +245,18 @@ queue `--resume` remains enabled. All transport children inherit the guarded pro
 and reap their local subtree before emitting a receipt.
 An emergency outer timeout remains unknown, never proof of non-delivery.
 
+The graph lock spans the provider wait. The communications gate checks the
+running role's proof in the lock directory, and takeover must wait until the
+old writer and its transport children have stopped. Releasing after reservation
+would let a replacement claim take over while the old provider can still write.
+On normal exit the role runner releases the lock after cleanup. Killing the
+runner itself can skip cleanup. A contender waits up to five seconds per
+acquisition and can reclaim an abandoned lock only after its directory has
+aged past 60 seconds and recorded survivors have exited. A stop during a send
+can therefore delay recovery by roughly 60–70 seconds with restart delays.
+This recovery interval is separate from the provider timeout. A restart
+preserves uncertain dispatches and reports them through schedule health.
+
 A quick proven-unavailable first recipient may allow a second call in the same
 cycle. Otherwise the dispatcher durably records the unattempted fallback position
 and defers it before enqueue. The next admitted attempt continues that position
@@ -278,8 +290,11 @@ one latest occurrence: within `catchup_window` it stays pending; outside that
 window a missed record is retained. The next interval remains on its original
 anchor. When a newer timed trigger is recorded, older never-attempted timed
 pending runs become terminal `superseded`; manual and attempted runs are retained.
-Only the latest timed occurrence can be admitted, even if an older proven refusal
-still has a backoff receipt. Exhausted retries are terminal `exhausted`.
+Only the latest timed occurrence can be admitted. A pending retry overtaken by
+a newer timed trigger becomes `missed`. Retries use the original occurrence's
+inclusive `catchup_window`, including manual and event retries. A scan closes
+expired retries even during backoff. Admission rechecks the deadline. The final
+proven refusal at `max_attempts` is terminal `exhausted`.
 
 Paused triggers are recorded at their coalesced occurrence time as terminal
 `suppressed: paused`, and the cursor advances. Pausing also suppresses existing
@@ -296,6 +311,15 @@ backoff. A membership change or wrapper receipt with `delivery.attempted: false`
 is a pre-enqueue refusal; it never authorizes switching to the second recipient.
 Gate decisions `gate_refused` and `gate_expired` are terminal, visible outcomes,
 never unknown or retryable. An ambiguous blocked result remains unknown.
+
+Bounded Codex delivery asks the steer adapter for a phase-specific exit. Socket
+discovery, connection, upgrade, initialization and read failures precede the
+turn write. Exit 82 proves this boundary and blocks queue fallback. Only the
+no-active-turn decision permits queueing. A failure to launch the provider or
+an explicit direct-input refusal also proves non-delivery. A generic queue
+failure after launch, a lost acknowledgement, a malformed response or a timeout
+after starting the turn write leaves the outcome unknown. A crash before
+recording a receipt leaves the durable dispatch intent in place.
 
 Only proof that no recipient was enqueued may reopen the same delivery intent.
 It reuses the message ID and immutable payload without appending another group
@@ -577,8 +601,8 @@ the threshold, including unavailable preparation with zero observed facts, and c
 after preparation recovers and held input is processed. No notification is sent
 by Mesh and no second alarm loop is added.
 
-A small atomic `controller-alarm-state.json` beside the controller state repeats only
-`last_cycle.at` and `input_hold`, remaining readable under the independent reader's
+A small atomic `controller-alarm-state.json` beside the controller state repeats
+`last_cycle.at`, `input_hold` and `schedule_health`, remaining readable under the independent reader's
 size bound even when pending controller data grows. Point the reader's existing
 `state_file` setting at this projection; do not add a monitor or notification transport.
 The independent alarm reader must inspect this field even when `last_cycle.at` is
@@ -586,6 +610,20 @@ fresh, validate its values, treat `state=alert` as the existing controller incid
 include first-held time/count in its message, and use its existing reminder/recovery
 state. That reader lives outside this repository; its integration remains required
 before activation. No alarm-reader repository or live configuration is changed here.
+
+Inspect `schedule_health` on every fresh cycle. A null value means the registry
+could not be read. Each bucket contains only `count` and `oldest_age_seconds`
+(null when empty). The snapshot covers durable history, so a newer successful
+wake cannot hide an older loss. Counts may overlap. Ages start at the last
+attempt for `unknown` and `dispatching`, and at the due time for other buckets.
+
+| Bucket | Runs counted |
+| --- | --- |
+| `unknown` | Uncertain transport outcome |
+| `dispatching` | No receipt after the 30-second guarded step |
+| `exhausted` | Retry limit reached |
+| `missed` | Catch-up expired or a newer trigger closed a retry |
+| `late` | Timed runs past confirmation grace without verified success, excluding suppressed and superseded runs |
 
 Only small synthetic policy cases are committed under `test/`. Real-day sources,
 relations, timings, results and replay models remain private. Replay is a prediction,

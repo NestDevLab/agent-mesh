@@ -301,8 +301,77 @@ class ScheduleTest(unittest.TestCase):
         self.store.begin_attempt(old, 60)
         self.store.finish_attempt(old, 'refused', 61, proven_pre_enqueue=True)
         newer = self.store.scan(120)[0]
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertEqual(self.store.health(121)['missed'], {'count': 1, 'oldest_age_seconds': 61})
         self.assertFalse(self.store.begin_attempt(old, 121))
         self.assertTrue(self.store.begin_attempt(newer, 121))
+
+    def test_first_wake_waiting_for_a_responsible_also_expires(self):
+        self.store.add(entry(catchup_window=5), 1)
+        key = self.store.scan(60)[0]
+        self.store.scan(66)
+        self.assertFalse(self.store.begin_attempt(key, 66))
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertEqual(self.runs()[0]['attempts'], 0)
+
+    def test_retry_window_includes_boundary_and_expires_pending_backoff(self):
+        self.store.add(entry(catchup_window=5, backoff_seconds=5), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'refused', 60, proven_pre_enqueue=True)
+        self.assertTrue(self.store.begin_attempt(key, 65))
+        self.store.finish_attempt(key, 'refused', 65, proven_pre_enqueue=True)
+        self.store.scan(66)
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertIsNone(self.runs()[0]['next_attempt'])
+        self.assertIsNone(self.store.pending_cycle(75))
+        self.assertFalse(self.store.begin_attempt(key, 75))
+
+    def test_manual_retry_rechecks_window_at_admission(self):
+        self.store.add(entry(catchup_window=3, backoff_seconds=1), 1)
+        key = self.store.run('example', 'manual', 5)
+        self.store.begin_attempt(key, 5)
+        self.store.finish_attempt(key, 'refused', 6, proven_pre_enqueue=True)
+        self.assertFalse(self.store.begin_attempt(key, 9))
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+
+    def test_alarm_counts_old_losses_even_after_success_without_private_data(self):
+        config = self.config(1)
+        self.store.add(entry(max_attempts=1, grace_seconds=10, purpose='hidden details'), 1)
+        for at, result in [(1, 'unknown'), (2, 'unknown'), (3, 'refused'), (4, None), (90, None)]:
+            key = self.store.run('example', 'request-' + str(at), at)
+            self.store.begin_attempt(key, at)
+            if result:
+                self.store.finish_attempt(key, result, at, proven_pre_enqueue=True, reason='private reason')
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'delivered', 61, destination='session', group_id='group', evidence='private receipt')
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'):
+            report = controller.step(config, now=100)
+        alarm = controller.read(self.root / 'controller-alarm-state.json')
+        health = alarm['schedule_health']
+        self.assertEqual(report['schedule_health'], health)
+        self.assertEqual(health['unknown'], {'count': 2, 'oldest_age_seconds': 99})
+        self.assertEqual(health['dispatching'], {'count': 1, 'oldest_age_seconds': 96})
+        self.assertEqual(health['exhausted'], {'count': 1, 'oldest_age_seconds': 97})
+        self.assertEqual(health['missed'], {'count': 0, 'oldest_age_seconds': None})
+        self.assertEqual(health['late'], {'count': 1, 'oldest_age_seconds': 40})
+        self.assertNotIn('private', json.dumps(alarm))
+        self.assertNotIn('hidden', json.dumps(alarm))
+        self.assertNotIn(key, json.dumps(alarm))
+        self.store.confirm(key, 'session', 'proof:done', now=101)
+        self.assertEqual(self.store.health(101)['late']['count'], 0)
+        self.assertEqual(self.store.health(101)['unknown']['count'], 2)
+
+    def test_alarm_exposes_unavailable_registry_without_error_text(self):
+        config = self.config(1)
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'), \
+                patch.object(controller.ScheduleStore, 'health', side_effect=ValueError('private failure')):
+            report = controller.step(config, now=60)
+        alarm = controller.read(self.root / 'controller-alarm-state.json')
+        self.assertIsNone(alarm['schedule_health'])
+        self.assertNotIn('private failure', json.dumps(alarm))
+        self.assertIn('private failure', str(report['errors']))
 
     def test_external_and_event_definitions_visible_without_timed_dispatch(self):
         self.store.add(entry(kind='external', reason='Owned by a separate watchdog'), 1)
