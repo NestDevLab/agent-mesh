@@ -419,6 +419,15 @@ must match that launch, even after `/new`. Until the full id appears, the bridge
 can only compare visible characters. A switch before the first check within
 the launch window can still pass if the new thread is unclaimed.
 
+After a proven refusal before paste, retry the same prompt once the pane is
+ready. A paste attempt with an unknown outcome blocks automatic resends.
+A blocked delivery receipt exits `78`. Only queued or delivered receipts
+return checkpoint `4` at the gate.
+
+If an app-server holds the intended thread and refuses `resume`, use
+`codex queue --thread <id> --message <text> --resume` after confirming
+the prompt was never pasted.
+
 Conversation refusals exit `6`. Inspect the composer for a draft and check
 whether the previous turn started before retrying. For `WRONG_CONVERSATION`,
 inspect the pane for a dialog or another thread and resume the intended id.

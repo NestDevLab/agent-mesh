@@ -50,7 +50,9 @@ def acquire_lock(lock, mode: int) -> None:
 def overlaps(launch: dict, other: dict) -> bool:
     return (other.get("agent") == launch["agent"] and other.get("event") == "launch.started"
             and other.get("launchId") != launch["launchId"] and other.get("cwd") == launch["cwd"]
-            and abs(other["launchedAtMs"] - launch["launchedAtMs"]) <= LAUNCH_WINDOW_MS + CLOCK_SKEW_MS)
+            # Without a timestamp we cannot safely attribute a thread by cwd alone.
+            and (not isinstance(other.get("launchedAtMs"), int)
+                 or abs(other["launchedAtMs"] - launch["launchedAtMs"]) <= LAUNCH_WINDOW_MS + CLOCK_SKEW_MS))
 
 
 def claimed(identity: str, other: dict) -> bool:

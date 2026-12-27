@@ -353,7 +353,7 @@ def admit(db, spec):
     exempt = controller_origin(spec, db)
     if mode == 'off' and not exempt:
         raise ValueError('inter-session communications are off; message rejected, nothing stored')
-    previous = db.execute('SELECT digest,status FROM deliveries WHERE id=?', (ident,)).fetchone()
+    previous = db.execute('SELECT digest,status,detail,cap_used FROM deliveries WHERE id=?', (ident,)).fetchone()
     if spec['kind'] == 'native' and spec['runtime'] == 'codex' and spec.get('resume'):
         # Older defaults stored resume=False. Preserve their IDs, payloads and holds,
         # including native specs without a correlation (whose ID hashes the payload).
@@ -368,12 +368,20 @@ def admit(db, spec):
             raise ValueError('correlation reused with different payload')
         if previous[1] == 'unknown':
             raise ValueError('delivery outcome unknown; inspect, never retry blindly')
-        return {'status': previous[1], 'id': ident, 'duplicate': True}
+        # A completed replay (cap_used=2) records its explicit rejection in
+        # status. Direct sends also store the pre-paste proof in detail.
+        retryable = (spec['kind'] == 'tmux' and previous[1] == 'refused' and
+                     (previous[2] == 'proven pre-enqueue refusal' or previous[3] == 2))
+        if not retryable:
+            return {'status': previous[1], 'id': ident, 'duplicate': True}
     if db.execute("SELECT count(*) FROM deliveries WHERE status IN ('queued','unknown')").fetchone()[0] >= 1000:
         raise ValueError('comms queue full')
     now = time.time()
     pending = db.execute("SELECT 1 FROM deliveries WHERE runtime=? AND (status='queued' OR (status='unknown' AND detail LIKE 'queued dispatch%'))", (spec['runtime'],)).fetchone()
     state = 'unknown' if exempt or (mode == 'on' and not pending) else 'queued'
+    if previous:
+        # Replace in the same transaction so a retry takes its current FIFO position.
+        db.execute('DELETE FROM deliveries WHERE id=?', (ident,))
     db.execute('INSERT INTO deliveries(id,runtime,digest,payload,origin,created,expires,status,destination,body_digest) VALUES (?,?,?,?,?,?,?,?,?,?)',
                (ident, spec['runtime'], digest, encode(spec), 'controller' if exempt else 'peer', now,
                 now + min(max(int(spec.get('ttl', 86400)), 1), 604800), state, spec['destination'],

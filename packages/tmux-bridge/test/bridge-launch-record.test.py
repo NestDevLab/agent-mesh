@@ -164,6 +164,10 @@ class BridgeLaunchRecordTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "retry"):
                     records.append_event(self.events, event, snapshot)
 
+    def test_undated_peer_cannot_rule_out_overlap(self):
+        launch = dict(event="launch.started", agent="codex", launchId="one", cwd="/workspace")
+        self.assertTrue(self.records.overlaps(dict(launch, launchedAtMs=123), dict(launch, launchId="two")))
+
     def test_reconcile_waits_for_the_right_pane(self):
         created = int("019000000000", 16)
         self.start("a", str(created))
