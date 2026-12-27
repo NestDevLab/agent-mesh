@@ -192,10 +192,11 @@ _require_empty_composer() {
     fi
 }
 
-# Refuse unless the pane shows a conversation and, where the CLI itself holds
-# the thread lock, that thread belongs to this launch.
+# Pin the verified remote thread across paste and every submit attempt.
+EXPECTED_THREAD=""
 _require_expected_conversation() {
-    local pane pane_pid outcome="$1"
+    local pane pane_pid outcome="$1" thread status
+    local options=()
     pane="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null || true)"
     if mesh_pane_not_conversation "$pane"; then
         echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); $outcome" >&2
@@ -207,9 +208,18 @@ _require_expected_conversation() {
         echo "WRONG_CONVERSATION: cannot identify the process in '$TARGET'; $outcome" >&2
         return 1
     fi
-    if ! python3 "$SCRIPT_DIR/codex-thread-guard.py" send-check \
-        --target "$TARGET" --pane-pid "$pane_pid" --launches "$MESH_LAUNCH_RECORD_FILE"; then
-        echo "WRONG_CONVERSATION: $outcome" >&2
+    [[ -z "$EXPECTED_THREAD" ]] || options+=(--expected-thread "$EXPECTED_THREAD")
+    [[ -z "${2:-}" ]] || options+=(--recheck)
+    if thread="$(python3 "$SCRIPT_DIR/codex-thread-guard.py" send-check --socket "$MESH_TMUX_SOCKET" \
+        --target "$TARGET" --pane-pid "$pane_pid" --launches "$MESH_LAUNCH_RECORD_FILE" "${options[@]}")"; then
+        EXPECTED_THREAD="$thread"
+    else
+        status=$?
+        if [[ "$status" == 4 ]]; then
+            echo "WRONG_CONVERSATION: $outcome" >&2
+        else
+            echo "UNVERIFIED_CONVERSATION: Codex identity check failed (exit $status); $outcome" >&2
+        fi
         return 1
     fi
 }
@@ -260,7 +270,6 @@ if mesh_pane_approval_pending "$_pane_before"; then
 fi
 _require_idle_agent_tui || exit 6
 _require_empty_composer || exit 6
-_require_expected_conversation "prompt was not pasted" || exit 6
 if [[ "$AGENT_NAME" == codex && -n "$RESULT_TOKEN" ]]; then
     PRE_SEND_OUTPUT="$(mtmux capture-pane -t "$TARGET" -p -S - 2>/dev/null)" || exit 5
     if [[ "$PRE_SEND_OUTPUT" == *"$RESULT_BEGIN"* || "$PRE_SEND_OUTPUT" == *"$RESULT_END"* || "$PRE_SEND_OUTPUT" == *"$PROTOCOL_ANCHOR"* ]]; then
@@ -283,6 +292,7 @@ trap 'rm -f "$TMPFILE"; mtmux delete-buffer -b "$BUFFER_NAME" 2>/dev/null || tru
 printf '%s' "$PROMPT" > "$TMPFILE"
 mtmux load-buffer -b "$BUFFER_NAME" "$TMPFILE"
 rm -f "$TMPFILE"
+_require_expected_conversation "prompt was not pasted" --recheck || exit 6
 COMMS_TOUCHED=true
 # Without bracketed paste tmux sends every newline as Enter, and a busy TUI can
 # submit the lines as separate turns.
@@ -319,7 +329,6 @@ for _attempt in 1 2 3 4 5 6 7 8; do
     # The CLI can die after the paste. Check each retry so Enter never reaches
     # the bare shell that tmux leaves behind.
     _require_live_agent_tui || exit 5
-    _require_expected_conversation "submit halted" || exit 6
     # An approval dialog can also appear between retries; the submit key would
     # confirm it. Re-check before every keypress.
     _now="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null)"
@@ -327,6 +336,7 @@ for _attempt in 1 2 3 4 5 6 7 8; do
         _approval_blocked_msg "submit halted"
         exit 6
     fi
+    _require_expected_conversation "submit halted" --recheck || exit 6
     mtmux send-keys -t "$TARGET" "$AGENT_SUBMIT_KEY"
     sleep 1
     _now="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null)"

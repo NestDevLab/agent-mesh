@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ THREAD_TITLE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0
 EXIT_ARCHIVED = 3
 EXIT_WRITER = 4
 EXIT_DESKTOP = 6
+EXIT_UNVERIFIED = 7
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 
@@ -202,31 +204,156 @@ def thread_origin(home: Path, thread: str) -> tuple[str | None, bool]:
         return None, False
 
 
-def send_check(args: argparse.Namespace) -> int:
-    """Refuse a send when the pane's process holds a thread its launch did not open.
+def pane_title(args: argparse.Namespace, timeout: float = 10) -> str | None:
+    """Read the title and check the pane process in the same tmux snapshot."""
+    pane = subprocess.run(["tmux", "-L", args.socket, "display-message", "-p", "-t", args.target,
+                           "#{pane_pid} #{pane_title}"], capture_output=True, text=True, timeout=timeout)
+    pid, _, title = pane.stdout.strip().partition(" ")
+    return title if not pane.returncode and pid == str(args.pane_pid) else None
 
-    With an app-server the pane holds no thread lock, so there is nothing to compare here.
-    """
+
+def title_thread(text: str) -> str | None:
+    shown = THREAD_TITLE.fullmatch(text.strip())
+    return shown.group(1) if shown else None
+
+
+def verify_pane_home(pid: int, home: Path) -> None:
+    try:
+        environ = (proc_root() / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        raise ValueError("cannot read CODEX_HOME from the pane process")
+    paths = dict(field.split(b"=", 1) for field in environ if field.startswith((b"CODEX_HOME=", b"HOME=")))
+    if not paths.get(b"CODEX_HOME") and not paths.get(b"HOME"):
+        raise ValueError("cannot determine the pane's CODEX_HOME")
+    pane_home = paths.get(b"CODEX_HOME") or os.path.join(paths[b"HOME"], b".codex")
+    if not os.path.isabs(pane_home) or Path(os.fsdecode(pane_home)).resolve() != home.resolve():
+        raise ValueError("pane and sender use different CODEX_HOME directories")
+
+
+def launch_candidate(home: Path, launch: dict) -> str | None:
+    started = launch["launchedAtMs"]
+    if not launch.get("cwd"):
+        raise ValueError("missing launch directory")
+
+    # Codex can defer persistence until the first prompt. Any available
+    # reconciliation evidence must corroborate the launch and title.
+    db = state_db(home)
+    if not db:
+        return None
+    try:
+        candidates = importlib.import_module("bridge-launch-record").codex_candidates(db, launch["cwd"], started)
+    except sqlite3.Error:
+        print("WARN: cannot read the Codex thread database; using the launch and pane title", file=sys.stderr)
+        return None
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise ValueError("launch does not identify a unique Codex thread")
+    return candidates[0]
+
+
+def fresh_title_matches(shown: str, launch: dict, resolved: dict) -> bool:
+    # The first 12 hex digits survive title truncation. Bound creation, not the
+    # send time: allow a slow startup without accepting a much later /new.
+    started = launch["launchedAtMs"]
+    created = int(shown.replace("-", "")[:12], 16)
+    if shown[19] not in "89ab" or not started <= created <= started + 60_000:
+        return False
+    return all(target == launch["tmuxTarget"] or not thread.startswith(shown)
+               for thread, target in resolved.items())
+
+
+def remote_check(args: argparse.Namespace, home: Path, launch: dict, resolved: dict) -> int:
+    started = launch.get("launchedAtMs")
+    if type(started) is not int or started <= 0:
+        raise ValueError("missing or invalid launch time")
+    verify_pane_home(args.pane_pid, home)
+    expected = launch.get("threadId")
+    fresh = expected is None
+    if fresh:
+        expected = launch_candidate(home, launch)
+    if expected is not None:
+        if not isinstance(expected, str) or len(expected) != 36 or title_thread(expected) != expected:
+            raise ValueError("invalid launch thread id")
+        if not fresh and args.expected_thread and not expected.startswith(args.expected_thread):
+            raise ValueError("launch thread changed during send")
+
+    deadline = time.monotonic() + 1.5
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("pane has no Codex thread-id title")
+        title = pane_title(args, timeout=remaining)
+        if title is None:
+            raise ValueError("pane process changed or title lookup failed")
+        shown = title_thread(title)
+        if shown:
+            thread = expected or shown
+            matches = thread.startswith(shown) and thread.startswith(args.expected_thread or "")
+            if matches and (not fresh or fresh_title_matches(shown, launch, resolved)):
+                print(thread)
+                return 0
+            print("ERROR: pane title names another Codex thread", file=sys.stderr)
+            return EXIT_WRITER
+        if args.recheck:
+            raise ValueError("pane has no Codex thread-id title")
+        time.sleep(0.1)
+
+
+def check_launch(args: argparse.Namespace) -> int:
     home = codex_home()
-    held = held_threads(descendants({args.pane_pid}), home)
-    if not held or not args.launches.is_file():
-        return 0
+    held = set() if args.expected_thread else held_threads(descendants({args.pane_pid}), home)
+    try:
+        lines = args.launches.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        if args.launches.is_symlink():
+            raise ValueError("broken launch record link")
+        lines = []
+    except (OSError, UnicodeError):
+        raise ValueError("cannot read the launch record")
+    else:
+        if not held and not lines:
+            raise ValueError("empty launch record")
     launch, resolved = None, {}
-    for line in args.launches.read_text(encoding="utf-8").splitlines():
+    for line in lines:
         try:
             event = json.loads(line)
         except ValueError:
+            if not held:
+                raise ValueError("corrupt launch record line")
             continue
+        if not held:
+            keys = ("event", "tmuxTarget", "agent", "launchId")
+            if not isinstance(event, dict) or not all(isinstance(event.get(k), str) and event[k].strip() for k in keys):
+                raise ValueError("incomplete launch record line")
         if not isinstance(event, dict) or event.get("agent") != "codex":
             continue
-        if event.get("event") == "launch.started" and event.get("tmuxTarget") == args.target:
-            launch = event
+        if event.get("tmuxTarget") == args.target:
+            if event.get("event") == "launch.started":
+                launch = event
+            elif not held:
+                if not launch:
+                    raise ValueError("launch record has no start event")
+                if event["event"] == "launch.thread_resolved" and not event.get("threadId"):
+                    raise ValueError("missing resolved thread id")
+                if event["event"] not in ("launch.thread_resolved", "launch.thread_ambiguous"):
+                    raise ValueError("unknown launch event")
         if event.get("threadId"):
             resolved[event["threadId"]] = event.get("tmuxTarget")
             if launch and event.get("launchId") == launch.get("launchId"):
+                if not held and (event.get("tmuxTarget") != args.target or
+                                 launch.get("threadId") not in (None, event["threadId"])):
+                    raise ValueError("conflicting launch records")
                 launch = {**launch, "threadId": event["threadId"]}
     if launch is None:
+        if args.expected_thread:
+            raise ValueError("launch record disappeared during send")
+        if not held and not args.recheck:
+            print(f"WARN: no launch record for '{args.target}'; Codex thread identity was not verified",
+                  file=sys.stderr)
         return 0
+    if not held:
+        return remote_check(args, home, launch, resolved)
     for thread in sorted(held - {launch.get("threadId")}):
         cwd, child = thread_origin(home, thread)
         if child:
@@ -246,6 +373,15 @@ def send_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def send_check(args: argparse.Namespace) -> int:
+    try:
+        return check_launch(args)
+    except Exception as error:
+        reason = str(error) if type(error) is ValueError else f"guard failed ({type(error).__name__})"
+        print(f"ERROR: cannot verify Codex thread for '{args.target}': {reason}", file=sys.stderr)
+        return EXIT_UNVERIFIED
+
+
 def live_rollouts(home: Path, thread: str) -> list[Path]:
     """Rollout files of a thread, oldest first (their names start with the creation time)."""
     return sorted((p for p in rollout_files(home / "sessions", thread, True) if p.name.endswith(".jsonl")),
@@ -263,14 +399,12 @@ def confirmed_thread(home: Path, args: argparse.Namespace, *titles: str) -> str 
 
     Any program can set a terminal title, so it can only rule a thread out.
     """
-    pane = subprocess.run(["tmux", "-L", args.socket, "display-message", "-p", "-t", args.target,
-                           "#{pane_pid} #{pane_title}"], capture_output=True, text=True, timeout=10)
-    pid, _, title = pane.stdout.strip().partition(" ")
-    if pane.returncode or pid != str(args.pane_pid):
+    title = pane_title(args)
+    if title is None:
         return None
     thread = pane_thread(home, args.pane_pid)
-    for shown in filter(None, (THREAD_TITLE.fullmatch(text.strip()) for text in (title, *titles))):
-        if thread and not thread.startswith(shown.group(1)):
+    for shown in filter(None, map(title_thread, (title, *titles))):
+        if thread and not thread.startswith(shown):
             return None
     return thread
 
@@ -523,7 +657,8 @@ def main() -> int:
     serve.add_argument("--session", action="append", required=True)
     serve.add_argument("--pane-pid", type=int, action="append", required=True)
     send = sub.add_parser("send-check")
-    send.add_argument("--target", required=True)
+    send.add_argument("--recheck", action="store_true")
+    send.add_argument("--expected-thread")
     send.add_argument("--pane-pid", type=int, required=True)
     send.add_argument("--launches", type=Path, required=True)
     mark = sub.add_parser("reply-cursor")
@@ -532,7 +667,7 @@ def main() -> int:
     answer.add_argument("--pane-pid", type=int, required=True)
     answer.add_argument("--cursor", required=True)
     answer.add_argument("--sent-title", default="")
-    for command in (mark, answer):
+    for command in (send, mark, answer):
         command.add_argument("--socket", required=True)
         command.add_argument("--target", required=True)
     args = parser.parse_args()

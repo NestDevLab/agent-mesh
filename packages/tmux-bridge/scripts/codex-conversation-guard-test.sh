@@ -10,10 +10,12 @@ BIN="${MESH_TEST_BIN:-$BRIDGE_DIR/bin}"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/codex-conversation-guard.XXXXXX")"
 
 export MESH_TMUX_SOCKET="codex-guard-test-$$"
+export TMUX_TMPDIR="$WORKDIR" HOME="$WORKDIR"
 export CODEX_HOME="$WORKDIR/codex" CODEX_NO_REMOTE=1
 export XDG_STATE_HOME="$WORKDIR/state" XDG_RUNTIME_DIR="$WORKDIR/run" XDG_CONFIG_HOME="$WORKDIR/config"
 export MESH_GRAPH_DISABLE=1 AGENT_POLL_INTERVAL=1 AGENT_IDLE_ROUNDS=1
-unset CODEX_REMOTE_SOCK CODEX_STATE_DB MESH_LAUNCH_RECORD_FILE MESH_GRAPH_STATE AGENT_WRITER_PROC_ROOT MESH_STRICT_READY
+unset CODEX_REMOTE_SOCK CODEX_STATE_DB MESH_GRAPH_STATE MESH_STRICT_READY
+export AGENT_WRITER_PROC_ROOT="$WORKDIR/proc" MESH_LAUNCH_RECORD_FILE="$WORKDIR/state/launch/events.jsonl"
 OTHER_LOG="$WORKDIR/other-conversation.log"
 OWN_LOG="$WORKDIR/own-conversation.log"
 export FAKE_OTHER_LOG="$OTHER_LOG" FAKE_OWN_LOG="$OWN_LOG"
@@ -28,7 +30,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-mkdir -p "$CODEX_HOME/thread-writer-locks" "$WORKDIR/agents" "$WORKDIR/run" "$WORKDIR/project"
+mkdir -p "$CODEX_HOME/thread-writer-locks" "$WORKDIR/agents" "$WORKDIR/run" "$WORKDIR/project" "$WORKDIR/proc"
 : > "$OTHER_LOG"
 : > "$OWN_LOG"
 AGENTS_SOURCE="${MESH_TEST_AGENTS:-$BRIDGE_DIR/agents}"
@@ -40,10 +42,22 @@ CONF
 export AGENT_MESH_AGENTS_DIR="$WORKDIR/agents"
 
 cat > "$WORKDIR/fake-codex.py" <<'PY'
-import datetime, json, os, re, select, sys, termios, textwrap, time, tty, uuid
+import datetime, json, os, re, select, sqlite3, sys, termios, textwrap, time, tty, uuid
+from pathlib import Path
 
 view, text, log = sys.argv[1], "", []
 lock = None
+proc = Path(os.environ["AGENT_WRITER_PROC_ROOT"]) / str(os.getpid())
+proc.mkdir()
+(proc / "fd").mkdir()
+(proc / "environ").write_bytes(b"CODEX_HOME=" + os.environb[b"CODEX_HOME"] + b"\0")
+own = "01900000-0000-7000-8000-000000000001"
+other = "01900000-0000-7000-8000-000000000002"
+
+
+def title(thread):
+    sys.stdout.write(f"\033]0;{thread}\007")
+    sys.stdout.flush()
 
 
 def hold(age_ms):
@@ -56,9 +70,13 @@ def hold(age_ms):
         lock.close()
     os.makedirs(os.path.join(os.environ["CODEX_HOME"], "sessions"), exist_ok=True)
     lock = open(os.path.join(os.environ["CODEX_HOME"], "thread-writer-locks", name + ".lock"), "w")
+    (proc / "fd/3").unlink(missing_ok=True)
+    (proc / "fd/3").symlink_to(lock.name)
 
 
 def record(prompt, reply):
+    if lock is None:
+        return
     thread = os.path.basename(lock.name)[:-5]
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     tail = uuid.uuid4().hex[13:]
@@ -129,6 +147,16 @@ if view in ("own", "other", "served", "stale"):
 if view == "served":
     # An app-server owns the thread, so this process holds no lock.
     lock.close()
+    (proc / "fd/3").unlink()
+    thread = os.path.basename(lock.name)[:-5]
+    with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads (id TEXT, cwd TEXT, created_at INTEGER, created_at_ms INTEGER)")
+        db.execute("CREATE TABLE thread_spawn_edges (child_thread_id TEXT)")
+        db.execute("INSERT INTO threads VALUES (?, ?, 0, ?)", (thread, os.getcwd(), time.time_ns() // 1_000_000))
+    title(thread[:29] + "...")
+if view in ("wrong", "switch", "missing", "fresh", "fresh-switch"):
+    title({"wrong": other, "switch": own, "missing": "Loading",
+           "fresh": own[:29] + "...", "fresh-switch": own[:29] + "..."}[view])
 tty.setraw(0)
 sys.stdout.write("\033[?1049h\033[?2004h")
 draw()
@@ -154,7 +182,10 @@ while True:
             submit()
     elif view == "trust":
         view = "center"
-    elif view in ("own", "other", "served", "stale"):
+    elif view in ("own", "other", "served", "stale", "wrong", "switch", "missing", "fresh", "fresh-switch"):
+        if view in ("switch", "fresh-switch"):
+            title(other if view == "switch" else "01900000-0001-7000-8000-00000...")
+            view = "other"
         # Worst case of the real TUI: a newline outside a bracketed paste submits.
         if data.startswith("\033[200~"):
             text += data[6:].split("\033[201~")[0].replace("\r", "\n")
@@ -171,6 +202,108 @@ PY
 PROMPT="This single line prompt is deliberately longer than one terminal row, so its echo wraps"
 send() { "$BIN/agent-send.sh" --quiet --agent codex "$1" "${2:-$PROMPT}" 30; }
 pane() { tmux -L "$MESH_TMUX_SOCKET" capture-pane -p -t "$1"; }
+
+remote() {
+    local identity=(--thread-id 01900000-0000-7000-8000-000000000001)
+    if [[ -n "${3:-}" ]]; then identity=(--launched-at-ms "$3"); fi
+    tmux -L "$MESH_TMUX_SOCKET" new-session -d -s "$1" "exec -a codex python3 '$WORKDIR/fake-codex.py' $2 --remote"
+    python3 "$BIN/bridge-launch-record.py" --state "$MESH_LAUNCH_RECORD_FILE" start --agent codex \
+        --target "$1" --cwd "$WORKDIR/project" "${identity[@]}" \
+        --route-status test >/dev/null
+    for _ in {1..50}; do
+        [[ "$(pane "$1")" == *"gpt-test"* ]] && return 0
+        sleep 0.1
+    done
+    fail "$1 never displayed the composer"
+}
+blocked() {
+    local target="$1" reason="$2" before status=0 output
+    before="$(pane "$target")"
+    output="$(send "$target" "private draft $reason" 2>&1)" || status=$?
+    [[ "$status" == 6 && "$output" == *"$reason"* && "$output" != *Traceback* ]] \
+        || fail "$target was not refused: exit $status ($output)"
+    [[ "$(pane "$target")" == "$before" && ! -s "$OTHER_LOG" && ! -s "$OWN_LOG" ]] \
+        || fail "$target received input before verification"
+}
+
+# A fresh remote TUI publishes a shortened UUIDv7 before the first turn creates a row.
+started=$((0x019000000000))
+export CODEX_STATE_DB="$WORKDIR/fresh.sqlite"
+python3 - <<'PY'
+import os, sqlite3
+with sqlite3.connect(os.environ["CODEX_STATE_DB"]) as db:
+    db.execute("CREATE TABLE threads (id TEXT, cwd TEXT, created_at INTEGER, created_at_ms INTEGER)")
+    db.execute("CREATE TABLE thread_spawn_edges (child_thread_id TEXT)")
+PY
+remote guard-fresh fresh "$started"
+submit() { "$BIN/agent-send.sh" --quiet --agent codex --submit-only guard-fresh "$1" 30; }
+submit "first prompt" || fail "fresh thread without a row refused"
+grep -q 'first prompt' "$OWN_LOG" || fail "first prompt lost"
+: > "$OWN_LOG"
+remote guard-old fresh "$((started + 1))"
+blocked guard-old WRONG_CONVERSATION
+remote guard-future fresh "$((started - 120000))"
+blocked guard-future WRONG_CONVERSATION
+remote guard-fresh-switch fresh-switch "$started"
+status=0
+output="$(send guard-fresh-switch "pinned draft" 2>&1)" || status=$?
+[[ "$status" == 6 && "$output" == *WRONG_CONVERSATION*"submit halted"* &&
+   "$(pane guard-fresh-switch)" == *"pinned draft"* && ! -s "$OTHER_LOG" && ! -s "$OWN_LOG" ]] \
+    || fail "fresh title switch after paste: exit $status ($output)"
+python3 - "$WORKDIR/project" "$started" <<'PY'
+import os, sqlite3, sys
+with sqlite3.connect(os.environ["CODEX_STATE_DB"]) as db:
+    db.execute("INSERT INTO threads VALUES (?, ?, 0, ?)",
+               ("01900000-0000-7000-8000-000000000001", sys.argv[1], int(sys.argv[2])))
+PY
+remote guard-conflict fresh "$started"
+tmux -L "$MESH_TMUX_SOCKET" select-pane -t guard-conflict -T 01900000-0001-7000-8000-00000...
+blocked guard-conflict WRONG_CONVERSATION
+python3 "$BIN/bridge-launch-record.py" --state "$MESH_LAUNCH_RECORD_FILE" reconcile --agent codex \
+    --target guard-fresh --codex-db "$CODEX_STATE_DB" >/dev/null
+unset CODEX_STATE_DB
+submit "resolved prompt" || fail "second send after resolution refused"
+grep -q 'resolved prompt' "$OWN_LOG" || fail "resolved prompt lost"
+: > "$OWN_LOG"
+remote guard-claimed fresh "$started"
+blocked guard-claimed WRONG_CONVERSATION
+
+# Resumes have an exact thread id even when the pane holds no lock. These two
+# threads share the shortened prefix, so a full title must match to the end.
+remote guard-wrong wrong
+blocked guard-wrong WRONG_CONVERSATION
+remote guard-missing missing
+blocked guard-missing UNVERIFIED_CONVERSATION
+remote guard-switch switch
+CODEX_HOME="$WORKDIR/elsewhere" blocked guard-switch CODEX_HOME
+MESH_LAUNCH_RECORD_FILE="$WORKDIR/project" blocked guard-switch UNVERIFIED_CONVERSATION
+cp "$MESH_LAUNCH_RECORD_FILE" "$WORKDIR/bad"
+echo '{' >> "$WORKDIR/bad"
+MESH_LAUNCH_RECORD_FILE="$WORKDIR/bad" blocked guard-switch "corrupt launch record"
+sed -E 's/"launchedAtMs":[0-9]+,//g' "$MESH_LAUNCH_RECORD_FILE" > "$WORKDIR/incomplete"
+MESH_LAUNCH_RECORD_FILE="$WORKDIR/incomplete" blocked guard-switch "launch time"
+status=0
+output="$(send guard-switch "do not submit" 2>&1)" || status=$?
+[[ "$status" == 6 && "$output" == *WRONG_CONVERSATION*"submit halted"* &&
+   "$(pane guard-switch)" == *"do not submit"* && ! -s "$OTHER_LOG" && ! -s "$OWN_LOG" ]] \
+    || fail "submit after a title switch: exit $status ($output)"
+
+# The title can arrive after the composer. Only the initial check may wait.
+remote guard-late-title missing
+(sleep 0.7; tmux -L "$MESH_TMUX_SOCKET" select-pane -t guard-late-title -T 01900000-0000-7000-8000-00000...) &
+publisher=$!
+"$BIN/agent-send.sh" --quiet --agent codex --submit-only guard-late-title "late title" 30 \
+    || fail "delayed title never accepted"
+wait "$publisher"
+grep -q 'late title' "$OWN_LOG" || fail "delayed title lost the prompt"
+
+# A target outside the bridge still works, with an explicit warning.
+remote guard-manual missing
+MESH_LAUNCH_RECORD_FILE="$WORKDIR/absent" "$BIN/agent-send.sh" --quiet --agent codex --submit-only \
+    guard-manual "manual send" 30 >/dev/null 2>"$WORKDIR/err" || fail "manual target refused"
+grep -q 'no launch record.*guard-manual.*thread identity' "$WORKDIR/err" || fail "missing provenance warning"
+grep -q 'manual send' "$OWN_LOG" || fail "manual send lost the prompt"
+: > "$OWN_LOG"
 
 # An untrusted folder: the launch settles the dialog, the prompt stays in its own
 # conversation, and the reply is collected although the echoed prompt wraps.

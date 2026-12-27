@@ -392,6 +392,22 @@ since the CLI exits on an unknown one. `never` stops approval prompts but keeps
 the sandbox, so sandbox-blocked commands fail back to the model instead of
 asking.
 
+For Codex panes without a local writer lock (`--remote`), `agent-send.sh` checks
+the pane's thread-id title against the launch before pasting and before every
+submit key. It waits up to 1.5 seconds for the initial title. A resume or resolved
+launch supplies the expected id. Before the first prompt, Codex may show only
+a shortened UUIDv7 and have no database row. Its creation time must fall within
+the first 60 seconds after launch, allowing for startup while excluding later
+thread switches. The send itself can happen later. The bridge pins the prefix
+for this send and rejects a match owned by another target. If the local database
+has launch candidates, exactly one root thread must match the title. A missing
+database allows the same title check. A read error adds a warning.
+The pane and sender must use the same `CODEX_HOME`.
+A conflicting title reports `WRONG_CONVERSATION`. Missing evidence,
+unreadable or corrupt records and guard failures report `UNVERIFIED_CONVERSATION`.
+Both exit `6`. Inspect the composer before retrying because a draft may already
+be present. Targets with no launch record allow delivery with a warning.
+
 For large prompts, `agent-send.sh` waits for bracketed-paste rendering to settle
 before submitting, then confirms the submit with a real working/done marker
 instead of treating any pane repaint as success.

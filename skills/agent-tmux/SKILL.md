@@ -428,16 +428,26 @@ or relaunch the worker with an explicit `--approval-policy` (below).
 Exit `6` / `WRONG_CONVERSATION` means the pane is on the trust dialog, the Agent
 Command Center or a thread open elsewhere, or that a standalone Codex process
 holds a thread its launch did not open. Nothing more is typed. Inspect the pane,
-then `kill` the target and launch again; never resend into it. A Codex session
-served by an app-server (`--remote`) holds no thread lock, so only the view is
-checked there.
+then `kill` the target and launch again; never resend into it.
+
+For Codex behind an app-server (`--remote`), the pane's thread-id title must
+match the launch before paste and each submit key. The first check waits up to
+1.5 seconds for a title. Resumes and resolved launches use the recorded id.
+Until resolution, the bridge pins the displayed UUIDv7 prefix for each send.
+The thread must have been created in the first 60 seconds after launch and
+must belong to no other target. A first prompt can precede the database row.
+If there are local candidates, exactly one root thread must match. A missing
+database allows the title check and a read error adds a warning. A different thread gives
+`WRONG_CONVERSATION`. Missing evidence, a different `CODEX_HOME`, unreadable or
+corrupt launch data, or a guard failure gives `UNVERIFIED_CONVERSATION` (also
+exit `6`). Inspect the pane for an unsent draft. Targets without a launch
+record still accept sends with a warning that thread identity is unverified.
 
 For Codex, `agent-send.sh` prints the final message recorded in the thread's
 rollout, because the pane shows only the last screen of a long reply.
 `REPLY-FROM-PANE` on stderr means no recorded reply was proven to answer this
 send, so the pane text may be incomplete. The proof is the one thread lock held
-by the pane. It is missing behind an app-server (`--remote`), where Codex gives
-no way to check which thread a client shows, and after `/new`, when the pane
+by the pane. It is missing behind an app-server (`--remote`) and after `/new`, when the pane
 holds two locks: those sends always take this path, and with `--result-token`
 they exit `67` when a marker has scrolled away. Launches also put the thread id
 in the pane title. A title that names another thread rejects the reply, but a
