@@ -111,6 +111,232 @@ class CodexReply(unittest.TestCase):
         return subprocess.run([sys.executable, str(GUARD), *args, *PANE],
                               input=stdin, env=self.env, capture_output=True, text=True)
 
+    def remote(self):
+        shell = self.proc / str(PANE_PID)
+        (shell / "cmdline").write_bytes(b"bash\0")
+        (shell / "environ").write_bytes(b"HOME=/different\0")
+        child = self.proc / str(PANE_PID + 1)
+        child.mkdir()
+        (child / "status").write_text(f"PPid:\t{PANE_PID}\n")
+        (child / "cmdline").write_bytes(b"/bin/codex\0--remote\0unix://test\0")
+        (child / "environ").write_bytes(os.fsencode(f"CODEX_HOME={self.home}\0"))
+        return child
+
+    def test_remote_send_identity(self):
+        events = self.root / "launches"
+        child = self.remote()
+        start = dict(event="launch.started", agent="codex", tmuxTarget="unused", launchId="new",
+                     launchedAtMs=1, cwd=str(self.root))
+        resolution = dict(start, event="launch.thread_resolved", threadId=OWN)
+
+        def check(lines, expected, message="", *args):
+            events.write_text(lines)
+            result = self.run_guard("send-check", "--launches", str(events), *args)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            return result.stdout.strip()
+
+        self.show(title(OWN))
+        records = json.dumps(start) + "\n" + json.dumps(resolution)
+        check(records, 0)
+        check("{\nnull\n" + records, 0)
+        check(records + "\n{", 7, f"{events}:3; repair")
+        check(records + "\n" + json.dumps(dict(start, launchedAtMs=None)), 7, f"{events}:3")
+        check(records + "\n{\n" + json.dumps(dict(start, tmuxTarget="another")), 7, f"{events}:3")
+        check(records + "\n{\n" + json.dumps(dict(start, launchId="again", threadId=OWN)), 0)
+        (child / "environ").write_bytes(b"CODEX_HOME=/different\0")
+        check(records, 7, "CODEX_HOME")
+        (child / "cmdline").write_bytes(b"codex\0app-server\0")
+        check(records, 7, "CODEX_HOME")
+        (child / "cmdline").write_bytes(b"codex\0--\0--remote\0")
+        check(records, 0, "no writer lock")
+        (child / "cmdline").write_bytes(b"codex\0--remote=unix://test\0")
+        (child / "environ").write_bytes(os.fsencode(f"CODEX_HOME={self.home}\0"))
+        check(json.dumps(dict(start, threadId=OWN.replace("-7000-", "-4000-"))), 7, "relaunch")
+        self.show(OTHER)
+        check(records, 4, "another Codex thread")
+        self.show(OWN, PANE_PID + 1)
+        check(records, 7, "pane process")
+        self.show(OWN)
+        check(records, 7, "changed", "--expected-thread", OTHER)
+        check(records + "\n" + json.dumps(dict(resolution, threadId=OTHER)), 7, "conflicting")
+        check(records + "\nnull", 7, "incomplete")
+        check(records + "\n{", 7, "corrupt")
+        check(json.dumps(dict(start, launchedAtMs=None, threadId=OWN)), 7, "launch time")
+        check(json.dumps(dict(start, tmuxTarget="another")), 0, "no launch record")
+        created = int(OWN[:8] + OWN[9:13], 16)
+        fresh = json.dumps(dict(start, launchedAtMs=created))
+        self.show(title(OWN))
+        with sqlite3.connect(self.home / "state_5.sqlite") as db:
+            db.execute("ALTER TABLE threads ADD COLUMN created_at INTEGER")
+            db.execute("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER")
+        pinned = check(fresh, 0)
+        self.assertEqual(pinned, OWN[:29])
+        self.assertEqual(check(json.dumps(dict(start, launchedAtMs=created + 600)), 0), pinned)
+        for offset in (1001, -60_001):
+            check(json.dumps(dict(start, launchedAtMs=created + offset)), 7, "created outside the launch window; relaunch")
+        check(fresh + "\n" + json.dumps(dict(resolution, tmuxTarget="another", launchId="old")), 4)
+        self.assertEqual(check(records, 0, "", "--expected-thread", pinned), OWN)
+        self.show(OTHER)
+        check(fresh, 4, "", "--expected-thread", pinned, "--recheck")
+        with sqlite3.connect(self.home / "state_5.sqlite") as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)", (OWN, str(self.root), created))
+        # A different row cannot identify a new thread that has no row yet.
+        self.assertEqual(check(fresh, 0), OTHER)
+        self.show(title(OWN))
+        self.assertEqual(check(fresh, 0), OWN)
+        with sqlite3.connect(self.home / "state_5.sqlite") as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)", (OTHER, str(self.root), created))
+        self.assertEqual(check(fresh, 0), OWN)
+        with sqlite3.connect(self.home / "state_5.sqlite") as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)", (OWN[:-1] + "c", str(self.root), created))
+        check(fresh, 7, "unique")
+        self.env["CODEX_STATE_DB"] = str(self.root / "missing.sqlite")
+        self.assertEqual(check(fresh, 0, "", "--expected-thread", OWN, "--recheck"), OWN)
+        self.assertEqual(check(fresh, 0, "database"), pinned)
+        check(fresh + "\n" + json.dumps(resolution), 0, "", "--expected-thread", OWN)
+        self.show(OWN[:-1] + "c")
+        check(fresh, 4, "another Codex thread", "--expected-thread", OWN, "--recheck")
+
+    def test_same_directory_launches_in_both_orders(self):
+        self.remote()
+        events = self.root / "events.jsonl"
+        created = int(OWN[:8] + OWN[9:13], 16)
+        threads = {"a": OWN, "b": "01900000-0001-7000-9000-00000000000b"}
+        db_path = self.home / "state_5.sqlite"
+        with sqlite3.connect(db_path) as db:
+            db.execute("ALTER TABLE threads ADD COLUMN created_at INTEGER")
+            db.execute("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER")
+        starts = [dict(event="launch.started", agent="codex", tmuxTarget=name, launchId=name,
+                       launchedAtMs=created + index, cwd=str(self.root)) for index, name in enumerate(threads)]
+
+        def send(name, shown, expected=0):
+            self.show(title(shown))
+            result = subprocess.run([sys.executable, str(GUARD), "send-check", "--launches", str(events),
+                                     *PANE[:-1], name], env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout.strip()
+
+        for order in ("ab", "ba"):
+            with self.subTest(order=order), sqlite3.connect(db_path) as db:
+                db.execute("DELETE FROM threads")
+                db.commit()
+                ambiguous = dict(starts[0], event="launch.thread_ambiguous", candidateCount=2)
+                events.write_text("".join(json.dumps(row) + "\n" for row in [*starts, ambiguous]))
+                for name in order:
+                    thread = threads[name]
+                    self.assertEqual(send(name, thread), thread[:29])
+                    db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)",
+                               (thread, str(self.root), created + (name == "b")))
+                    db.commit()
+                for name in order:
+                    self.assertEqual(send(name, threads[name]), threads[name])
+                    self.assertEqual(send(name, threads[name]), threads[name])
+                rows = [json.loads(line) for line in events.read_text().splitlines()]
+                self.assertEqual([row["launchId"] for row in rows if row.get("verifiedPrefix")], list(order))
+                self.assertEqual([row["threadId"] for row in rows if row["event"] == "launch.thread_resolved"],
+                                 [threads[name] for name in order])
+                send("a", "01900000-0002-7000-8000-000000000003", 4)
+                send("b", OWN, 4)
+                # Re-enter with both rows already present and no earlier pin.
+                events.write_text("".join(json.dumps(row) + "\n" for row in [*starts, ambiguous]))
+                for name in order:
+                    self.assertEqual(send(name, threads[name]), threads[name])
+
+    def test_unpersisted_first_send_pins_title(self):
+        self.remote()
+        events = self.root / "launches"
+        created = int(OWN[:8] + OWN[9:13], 16)
+        start = dict(event="launch.started", agent="codex", tmuxTarget="unused", launchId="new",
+                     launchedAtMs=created, cwd=str(self.root))
+        events.write_text(json.dumps(start) + "\n")
+        self.show(title(OWN))
+        args = ("send-check", "--launches", str(events))
+        self.assertEqual(self.run_guard(*args).stdout.strip(), OWN[:29])
+        self.assertEqual(self.run_guard(*args).stdout.strip(), OWN[:29])
+        self.assertEqual(len(events.read_text().splitlines()), 2)
+        self.show("01900000-0001-7000-8000-00000000000b")
+        self.assertEqual(self.run_guard(*args).returncode, 4)
+        self.show(OWN)
+        self.assertEqual(self.run_guard(*args).stdout.strip(), OWN)
+        self.show(title(OWN))
+        self.assertEqual(self.run_guard(*args).stdout.strip(), OWN)
+        self.assertEqual(len(events.read_text().splitlines()), 3)
+        self.show(OWN[:-1] + "c")
+        self.assertEqual(self.run_guard(*args).returncode, 4)
+
+    def test_submit_only_records_before_paste_and_checks_approval_after_title(self):
+        self.remote()
+        events = self.root / "launches"
+        start = dict(event="launch.started", agent="codex", tmuxTarget="unused", launchId="new",
+                     launchedAtMs=int(OWN[:8] + OWN[9:13], 16), cwd=str(self.root))
+        events.write_text(json.dumps(start) + "\n")
+        config = self.root / "agents"
+        config.mkdir()
+        (config / "codex.conf").write_text("""
+AGENT_SUBMIT_KEY=Enter
+AGENT_ALIVE_PATTERN=Ready
+AGENT_APPROVAL_PATTERN=Approval
+AGENT_WORKING_PATTERN=Working
+""")
+        self.env.update(HOME=str(self.root), XDG_RUNTIME_DIR=str(self.root), XDG_STATE_HOME=str(self.root),
+                        MESH_COMMS_STATE=str(self.root / "comms"), AGENT_MESH_AGENTS_DIR=str(config),
+                        MESH_LAUNCH_RECORD_FILE=str(events))
+        (self.root / "bin/tmux").write_text(r"""#!/bin/bash
+case "$3" in
+    capture-pane)
+        if [[ -e "$HOME/submitted" ]]; then echo Working; else echo Ready; fi
+        if [[ -e "$HOME/dialog" ]]; then echo Approval; fi ;;
+    display-message)
+        if [[ "$*" == *pane_title* ]]; then
+            if [[ -e "$HOME/pasted" && -e "$HOME/block" ]]; then touch "$HOME/dialog"; fi
+            cat "$HOME/pane"
+        else echo 100; fi ;;
+    paste-buffer) cp "$MESH_LAUNCH_RECORD_FILE" "$HOME/pasted" ;;
+    send-keys) [[ "$*" != *Enter* ]] || touch "$HOME/submitted" ;;
+esac
+exit 0
+""")
+        self.show(OWN)
+
+        def submit(prompt):
+            return subprocess.run([str(GUARD.parent / "agent-send.sh"), "--agent", "codex", "--submit-only",
+                                   "unused", prompt], env=self.env, capture_output=True, text=True, timeout=15)
+
+        (self.root / "block").touch()
+        result = submit("test prompt")
+        self.assertEqual(result.returncode, 6, result.stderr)
+        self.assertIn("APPROVAL", result.stderr)
+        self.assertFalse((self.root / "submitted").exists())
+        pasted = (self.root / "pasted").read_text()
+        self.assertEqual(json.loads(pasted.splitlines()[1])["threadId"], OWN)
+        self.assertEqual(events.read_text(), pasted)
+        (self.root / "block").unlink()
+        (self.root / "dialog").unlink()
+        result = submit("approved test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "submitted").exists())
+        (self.root / "submitted").unlink()
+        self.show("01900000-0001-7000-8000-00000000000b")
+        result = submit("after /new")
+        self.assertEqual(result.returncode, 6, result.stderr)
+        self.assertIn("WRONG_CONVERSATION", result.stderr)
+        self.assertFalse((self.root / "submitted").exists())
+        self.assertEqual(events.read_text(), pasted)
+
+    def test_send_guard_crash_refuses_without_traceback(self):
+        spec = importlib.util.spec_from_file_location("codex_thread_guard", GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        error = io.StringIO()
+        with mock.patch.object(guard, "check_launch", side_effect=RuntimeError("unexpected")), \
+                mock.patch.object(sys, "argv", ["guard", "send-check", "--launches", "unused", *PANE]), \
+                contextlib.redirect_stderr(error):
+            self.assertEqual(guard.main(), 7)
+        self.assertIn("guard failed", error.getvalue())
+        self.assertNotIn("Traceback", error.getvalue())
+
     def cursor(self):
         result = self.run_guard("reply-cursor")
         self.assertEqual(result.returncode, 0, result.stderr)

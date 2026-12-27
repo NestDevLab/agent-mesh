@@ -35,7 +35,7 @@ test("bridge lifecycle registers generated nodes, reconciliation, and delegated 
   const agent = "codex";
   const target = `mesh-${agent}-main`;
   const parentTarget = "mesh-parent";
-  const runtimeUuid = "55555555-5555-4555-8555-555555555555";
+  const proc = join(root, "proc");
   const environment = {
     ...process.env,
     AGENT_MESH_AGENTS_DIR: agents,
@@ -44,6 +44,8 @@ test("bridge lifecycle registers generated nodes, reconciliation, and delegated 
     MESH_GRAPH_PARENT_TARGET: parentTarget,
     MESH_LAUNCH_RECORD_FILE: launchEvents,
     CODEX_STATE_DB: codexDb,
+    CODEX_HOME: root,
+    AGENT_WRITER_PROC_ROOT: proc,
     MESH_TMUX_SOCKET: socket,
     XDG_CONFIG_HOME: join(root, "config"),
     MESH_WORK_CLASS: "L1",
@@ -83,6 +85,18 @@ test("bridge lifecycle registers generated nodes, reconciliation, and delegated 
     assert.equal(launched.stdout.trim(), target);
 
     const launch = JSON.parse((await readFile(launchEvents, "utf8")).trim());
+    const created = launch.launchedAtMs + 1;
+    const timestamp = created.toString(16).padStart(12, "0");
+    const runtimeUuid = `${timestamp.slice(0, 8)}-${timestamp.slice(8)}-7555-8555-555555555555`;
+    const pane = await run("tmux", ["-L", socket, "display-message", "-p", "-t", target, "#{pane_pid}"], environment);
+    assert.equal(pane.code, 0, pane.stderr);
+    assert.match(pane.stdout.trim(), /^[1-9][0-9]*$/);
+    const processDir = join(proc, pane.stdout.trim());
+    await mkdir(processDir, { recursive: true });
+    await writeFile(join(processDir, "cmdline"), "codex\0--remote\0unix://test\0");
+    await writeFile(join(processDir, "environ"), `CODEX_HOME=${root}\0`);
+    const title = await run("tmux", ["-L", socket, "select-pane", "-t", target, "-T", `${runtimeUuid.slice(0, 29)}...`], environment);
+    assert.equal(title.code, 0, title.stderr);
     const createDb = await run("python3", ["-c", `
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
@@ -90,9 +104,9 @@ connection.executescript("""
 CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL, created_at_ms INTEGER);
 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);
 """)
-connection.execute("INSERT INTO threads(id, cwd, created_at, created_at_ms) VALUES(?, ?, ?, ?)", (sys.argv[2], sys.argv[4], 1, int(sys.argv[3]) + 1))
+connection.execute("INSERT INTO threads(id, cwd, created_at, created_at_ms) VALUES(?, ?, ?, ?)", (sys.argv[2], sys.argv[4], int(sys.argv[3]) // 1000, int(sys.argv[3])))
 connection.commit()
-`, codexDb, runtimeUuid, String(launch.launchedAtMs), launch.cwd], environment);
+`, codexDb, runtimeUuid, String(created), launch.cwd], environment);
     assert.equal(createDb.code, 0, createDb.stderr);
 
     const delivered = await run(sendBin, [
@@ -114,7 +128,10 @@ connection.commit()
     assert.ok(payload.edges.some((edge) => edge.from === parentNode.id && edge.to === worker.id && edge.type === "delegates-to"));
     assert.match(await readFile(join(state, "events.jsonl"), "utf8"), /node\.upserted/);
     const launchRecords = (await readFile(launchEvents, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    assert.ok(launchRecords.some(event => event.event === "launch.thread_resolved" && event.threadId === runtimeUuid));
+    const resolutions = launchRecords.filter(event => event.event === "launch.thread_resolved");
+    assert.equal(resolutions.length, 1);
+    assert.equal(resolutions[0].threadId, runtimeUuid);
+    assert.equal(resolutions[0].reason, "pane_title");
   } finally {
     await run("tmux", ["-L", socket, "kill-server"], environment);
     await rm(root, { recursive: true, force: true });
