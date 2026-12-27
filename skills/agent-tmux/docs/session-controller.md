@@ -640,10 +640,13 @@ time for other buckets. Use the existing reminder and recovery policy.
 | `missed` | Catch-up expired or a newer trigger closed a retry |
 | `gate_refused`, `gate_expired` | Gate denied the wake or its decision expired |
 | `pending` | Still waiting beyond grace, including when no responsible session exists |
-| `late` | Delivered without confirmation, after due time plus grace and before 24 hours from last delivery (due time if missing) |
+| `late` | Delivered without confirmation, strictly after due time plus grace and before the alarm window ends |
 | `blocked_events` | Distinct active entries with events waiting behind an uncertain event run, including historical runs |
 
-The 24-hour limit clears only the confirmation alarm. The receipt stays in
+The alarm window ends 24 hours after the later of the grace deadline (due time
+plus `grace_seconds`) and the last delivery time. If the delivery time is missing,
+use the due time in its place. At that cutoff the confirmation alarm clears and
+`schedule losses` lists the run as `unconfirmed`. The receipt stays in
 history and the recipient can still confirm. A later success cannot clear an
 earlier loss. Two buckets are informational and must never page or hold recovery
 open. `historical` covers existing terminal losses and unconfirmed deliveries

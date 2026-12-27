@@ -432,16 +432,37 @@ class ScheduleTest(unittest.TestCase):
         self.store.confirm(key, 'session', 'proof:done', now=end + 1)
         self.assertEqual(self.store.losses(end + 1), [])
 
-    def test_missing_delivery_time_uses_due_time_for_the_alarm_cutoff(self):
+    def test_on_time_delivery_gets_a_full_day_of_alarm_after_grace(self):
+        for grace in (3600, 86399, 86400, 172800):
+            with self.subTest(grace=grace):
+                store = ScheduleStore(self.root / str(grace))
+                store.add(entry(grace_seconds=grace), 1)
+                key = store.scan(60)[0]
+                store.begin_attempt(key, 60)
+                store.finish_attempt(key, 'delivered', 60, destination='session', group_id='group', evidence='receipt')
+                deadline = 60 + grace
+                end = deadline + 86400
+                self.assertEqual(store.health(deadline)['late']['count'], 0)
+                self.assertEqual(store.losses(deadline), [])
+                self.assertEqual(store.health(deadline + 1)['late']['count'], 1)
+                self.assertEqual(store.health(end - 1)['late']['count'], 1)
+                self.assertEqual(store.losses(end - 1), [])
+                self.assertEqual(store.health(end)['late']['count'], 0)
+                loss, = store.losses(end)
+                self.assertEqual((loss['state'], loss['run_key']), ('unconfirmed', key))
+
+    def test_missing_delivery_time_uses_grace_deadline_for_the_alarm_cutoff(self):
         self.store.add(entry(grace_seconds=10), 1)
         key = self.store.scan(60)[0]
         self.store.begin_attempt(key, 70)
         self.store.finish_attempt(key, 'delivered', 80, destination='session', group_id='group', evidence='receipt')
         with self.store.transaction(True) as db:
             db.execute('UPDATE runs SET last_delivery=NULL WHERE run_key=?', (key,))
-        self.assertEqual(self.store.health(60 + 86400 - 1)['late']['count'], 1)
-        self.assertEqual(self.store.health(60 + 86400)['late']['count'], 0)
-        self.assertEqual(self.store.losses(60 + 86400)[0]['state'], 'unconfirmed')
+        end = 60 + 10 + 86400
+        self.assertEqual(self.store.health(end - 1)['late']['count'], 1)
+        self.assertEqual(self.store.losses(end - 1), [])
+        self.assertEqual(self.store.health(end)['late']['count'], 0)
+        self.assertEqual(self.store.losses(end)[0]['state'], 'unconfirmed')
 
     def test_list_and_show_keep_latest_unverified_timed_run_late_after_review(self):
         self.store.add(entry(grace_seconds=10), 1)
