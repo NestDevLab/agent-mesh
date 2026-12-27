@@ -23,6 +23,9 @@ LOSS_PARAMS = ','.join('?' for _ in LOSSES)
 DISPATCH_GUARD = 30
 DISPATCH_REVIEW_SECONDS = 10 * 60
 LATE_WINDOW = 24 * 3600
+DEADLINE_SQL = """CASE WHEN json_valid(e.definition) THEN
+    r.occurrence + coalesce(json_extract(e.definition,'$.grace_seconds'),3600) END"""
+LATE_END_SQL = f"max(coalesce(r.last_delivery,r.occurrence), {DEADLINE_SQL}) + {LATE_WINDOW}"
 REF = re.compile(r'[a-z][a-z0-9+.-]{0,63}:[^\s\x00-\x1f]{1,256}')
 
 
@@ -550,13 +553,14 @@ class ScheduleStore:
             rows = db.execute(f"""WITH blocked AS ({self._blocked_events(db)})
                 SELECT r.entry_id,r.run_key,CASE WHEN r.state='delivered' THEN 'unconfirmed' ELSE r.state END AS state,
                        r.occurrence,r.outcome,r.last_delivery
-                FROM runs r LEFT JOIN schedule_reviews v ON v.run_key=r.run_key AND v.state=r.state
+                FROM runs r JOIN entries e ON e.id=r.entry_id
+                LEFT JOIN schedule_reviews v ON v.run_key=r.run_key AND v.state=r.state
                 WHERE (v.run_key IS NULL AND (r.state IN ({LOSS_PARAMS})
                     OR (r.state='dispatching' AND coalesce(r.last_attempt,r.created_at)<=?)
-                    OR (r.state='delivered' AND coalesce(r.last_delivery,r.occurrence)<=?)))
+                    OR (r.state='delivered' AND {LATE_END_SQL}<=?)))
                     OR r.run_key IN (SELECT run_key FROM blocked)
                 ORDER BY r.state='delivered',r.occurrence,r.run_key LIMIT 50""",
-                (now - DISPATCH_GUARD, *LOSSES, now - DISPATCH_REVIEW_SECONDS, now - LATE_WINDOW))
+                (now - DISPATCH_GUARD, *LOSSES, now - DISPATCH_REVIEW_SECONDS, now))
             return [dict(row) for row in rows]
 
     def acknowledge(self, key, actor, reason, now=None):
@@ -718,9 +722,7 @@ class ScheduleStore:
             rows = db.execute(f"""
                 WITH candidates AS (
                     SELECT r.state, r.run_key, occurrence, e.retired, coalesce(last_attempt,created_at) AS attempted,
-                        coalesce(last_delivery,occurrence) AS delivered,
-                        CASE WHEN json_valid(e.definition) THEN
-                            occurrence + coalesce(json_extract(e.definition,'$.grace_seconds'),3600) END AS deadline
+                        {DEADLINE_SQL} AS deadline, {LATE_END_SQL} AS late_end
                     FROM runs r JOIN entries e ON e.id=r.entry_id
                     WHERE r.state IN ({LOSS_PARAMS},'dispatching','pending','delivered')
                 )
@@ -732,9 +734,9 @@ class ScheduleStore:
                 WHERE v.run_key IS NOT NULL OR r.state IN ({LOSS_PARAMS})
                     OR (r.state='dispatching' AND attempted<?)
                     OR (r.state='pending' AND r.retired=0 AND deadline<?)
-                    OR (r.state='delivered' AND deadline<? AND delivered>?)
+                    OR (r.state='delivered' AND deadline<? AND late_end>?)
                 GROUP BY bucket
-            """, (*LOSSES, *LOSSES, now - dispatch_seconds, now, now, now - LATE_WINDOW))
+            """, (*LOSSES, *LOSSES, now - dispatch_seconds, now, now, now))
             for name, count, oldest in rows:
                 if count:
                     result[name] = {'count': count, 'oldest_age_seconds': max(0, int(now - oldest))}
