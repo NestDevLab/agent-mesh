@@ -1,13 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { openSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { verifyLinks, successor } from '../bin/session-links.mjs';
 const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222';
 const node = (id, uuid = a, extra = {}) => ({ id, agent:'claude', runtimeUuid:uuid, catalogRole:'director', refs:[], status:'quiet', ...extra });
 const event = (type, body) => ({type, ...body});
+function probeSources(env, sessions) {
+  const input = join(env.HOME, 'sessions.json');
+  writeFileSync(input, JSON.stringify(sessions));
+  const fd = openSync(input, 'r');
+  try {
+    return spawnSync('python3', ['bin/session-link-sources.py'], {
+      cwd:new URL('..',import.meta.url), env, stdio:[fd,'pipe','pipe'], encoding:'utf8', timeout:5000
+    });
+  } finally { closeSync(fd); }
+}
 test('scope, successor chains, cycles and dangling successors', () => {
   const graph = {nodes:[node('a'), node('b',b)], renewals:[{from:`claude:${a}`,to:`claude:${b}`} ]};
   assert.equal(successor(graph,graph.nodes[0]).session, `claude:${b}`);
@@ -35,8 +45,8 @@ test('native fixtures: transcript priority, pid liveness, Desktop archive, Codex
     writeFileSync(join(metadata,`${process.pid}.json`),JSON.stringify({pid:process.pid,sessionId:a,bridgeSessionId:'cse_Pid'}));
     const desktopPath=join(desktop,'account','project','local_fixture.json');
     writeFileSync(desktopPath,JSON.stringify({cliSessionId:a,bridgeSessionIds:['cse_Desktop'],isArchived:false}));
-    const env={...process.env,CLAUDE_SESSION_ROOT:transcripts,CLAUDE_SESSION_METADATA_ROOT:metadata,CLAUDE_DESKTOP_SESSION_ROOT:desktop,CODEX_STATE_DB:db};
-    const run=(sessions)=>{const p=spawnSync('python3',['bin/session-link-sources.py'],{cwd:new URL('..',import.meta.url),env,input:JSON.stringify(sessions),encoding:'utf8'});assert.equal(p.status,0,p.stderr);return JSON.parse(p.stdout);};
+    const env={...process.env,HOME:root,CLAUDE_SESSION_ROOT:transcripts,CLAUDE_SESSION_METADATA_ROOT:metadata,CLAUDE_DESKTOP_SESSION_ROOT:desktop,CODEX_STATE_DB:db};
+    const run=(sessions)=>{const p=probeSources(env,sessions);assert.equal(p.status,0,p.stderr);return JSON.parse(p.stdout);};
     for (const nativeId of ['cse_CloudFixture', 'session_CloudFixture']) {
       const cloud=`claude-cloud:fixture:${nativeId}`;
       assert.deepEqual(run([cloud])[cloud],{status:'ok',link:'https://claude.ai/code/session_CloudFixture',source:'cloud-identity',reason:'remote-reachability-unverified'});
@@ -62,6 +72,63 @@ test('native fixtures: transcript priority, pid liveness, Desktop archive, Codex
     assert.equal(cli(['links','verify','--apply','--json']).results[0].status,'ok');
     const replay=cli(['show','--json']);assert.deepEqual(replay.nodes[0].refs,['session-link:session_Desktop']);assert.equal(replay.links.filter(l=>l.until===null).length,1);
   } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('Codex searches declared stores, preferring active threads and distinguishing unavailable stores', t => {
+  const root = mkdtempSync(join(tmpdir(), 'session-links-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const config = join(root, '.config', 'agent-mesh', 'links.json');
+  const primary = join(root, '.codex', 'state_5.sqlite');
+  const secondary = join(root, 'other.sqlite');
+  mkdirSync(join(root, '.config', 'agent-mesh'), {recursive:true});
+  mkdirSync(join(root, '.codex'));
+  const env = {HOME:root, PATH:process.env.PATH, CLAUDE_SESSION_ROOT:join(root,'projects'),
+    CLAUDE_SESSION_METADATA_ROOT:join(root,'sessions'), CLAUDE_DESKTOP_SESSION_ROOT:join(root,'desktop')};
+  const sessions = [`codex:${a}`, `codex:${b}`, 'codex:33333333-3333-4333-8333-333333333333'];
+  const probe = overrides => probeSources({...env,...overrides}, sessions);
+  const run = overrides => {
+    const p = probe(overrides);
+    assert.equal(p.status, 0, p.stderr);
+    const values = JSON.parse(p.stdout);
+    return sessions.map(id => values[id]);
+  };
+  const setup = spawnSync('python3', ['-c', `
+import sqlite3, sys
+primary, secondary, a, b = sys.argv[1:]
+for path, rows in [(primary, [(a, 1)]), (secondary, [(a, 0), (b, 0)])]:
+    with sqlite3.connect(path) as db:
+        db.execute('create table threads(id text, archived integer)')
+        db.executemany('insert into threads values (?, ?)', rows)
+`, primary, secondary, a, b], {env});
+  assert.equal(setup.status, 0, setup.stderr.toString());
+  writeFileSync(config, JSON.stringify({codex_state_dbs:['~/other.sqlite']}));
+  const [active, found, absent] = run();
+  assert.equal(active.status, 'ok');
+  assert.deepEqual(found, {status:'ok', link:sessions[1], source:'codex-threads'});
+  assert.deepEqual(absent, {status:'dead', reason:'thread-not-found'});
+  const extra = [join(root,'absent.sqlite'), secondary].join(delimiter);
+  const unavailable = {status:'missing', reason:'native-store-unavailable'};
+  assert.deepEqual(run({CODEX_STATE_DBS:extra}), [active, found, unavailable]);
+  assert.deepEqual(run({CODEX_STATE_DB:primary, CODEX_STATE_DBS:extra}).map(v=>v.status), ['archived','dead','dead']);
+  writeFileSync(secondary, 'invalid database');
+  assert.deepEqual(run().map(v=>v.status), ['archived','missing','missing']);
+  writeFileSync(config, JSON.stringify({codex_state_dbs:['relative.sqlite']}));
+  assert.match(probe().stderr, /codex_state_dbs.*absolute/);
+});
+
+test('Codex successors retain only their own thread identity', () => {
+  const target = `codex:${b}`;
+  const graph = {nodes:[node('a',a,{supersededBy:target, refs:['session-link:session_Old']}),
+    node('b',b,{agent:'codex',sessionLink:{link:'https://claude.ai/code/session_Old'}})]};
+  for (const status of ['missing','dead','archived']) {
+    const report = verifyLinks(graph,{[target]:{status}},{apply:true,makeEvent:event});
+    assert.deepEqual(report.events.map(e=>e.node.sessionLink.link), [null,null]);
+    assert.ok(report.result.results.every(r=>!r.lastKnown));
+  }
+  graph.nodes[1].sessionLink.link = `codex:${a}`;
+  assert.equal(verifyLinks(graph,{}).result.results[1].link, null);
+  graph.nodes[1].sessionLink.link = target;
+  assert.equal(verifyLinks(graph,{}).result.results[1].link, target);
 });
 
 test('migrated refs preserve other links and deduplicate duplicate runtime nodes', () => {

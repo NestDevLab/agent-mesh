@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read local native session metadata. Never writes or contacts a provider."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -18,12 +19,52 @@ def files(root, pattern):
 def read_json(path):
     return json.loads(path.read_text())
 
+def codex_stores(home):
+    if 'CODEX_STATE_DB' in os.environ:
+        return [Path(os.environ['CODEX_STATE_DB'])]
+    if 'CODEX_STATE_DBS' in os.environ:
+        paths = os.environ['CODEX_STATE_DBS'].split(os.pathsep)
+    else:
+        config = home / '.config/agent-mesh/links.json'
+        settings = read_json(config) if config.exists() else {}
+        if not isinstance(settings, dict):
+            raise ValueError(f'{config} must contain a JSON object')
+        paths = settings.get('codex_state_dbs', [])
+    stores = [home / '.codex/state_5.sqlite']
+    if not isinstance(paths, list):
+        raise ValueError('codex_state_dbs must be a list of absolute paths')
+    for path in paths:
+        if not isinstance(path, str) or not path.startswith(('/', '~/')) or '\x00' in path:
+            raise ValueError('codex_state_dbs requires absolute paths or ~/ paths')
+        stores.append(Path(path).expanduser())
+    return list(dict.fromkeys(stores))
+
+def codex_thread(stores, session, uuid):
+    unavailable = archived = False
+    for connection in stores:
+        if connection is None:
+            unavailable = True
+            continue
+        try:
+            row = connection.execute('SELECT archived FROM threads WHERE id = ?', (uuid,)).fetchone()
+        except sqlite3.Error:
+            unavailable = True
+            continue
+        if row is not None:
+            if not row[0]:
+                return dict(status='ok', link=session, source='codex-threads')
+            archived = True
+    if archived:
+        return dict(status='archived', link=session, source='codex-threads')
+    if unavailable:
+        return dict(status='missing', reason='native-store-unavailable')
+    return dict(status='dead', reason='thread-not-found')
+
 def collect(sessions):
     home = Path.home()
     root = Path(os.environ.get('CLAUDE_SESSION_ROOT', home / '.claude/projects'))
     pidroot = Path(os.environ.get('CLAUDE_SESSION_METADATA_ROOT', home / '.claude/sessions'))
     desktop = Path(os.environ.get('CLAUDE_DESKTOP_SESSION_ROOT', home / '.config/Claude/claude-code-sessions'))
-    db = Path(os.environ.get('CODEX_STATE_DB', home / '.codex/state_5.sqlite'))
     desktop_rows = []
     for path in files(desktop, '*/*/local_*.json'):
         value = read_json(path)
@@ -39,16 +80,21 @@ def collect(sessions):
         pidrows.append((path.stat().st_mtime_ns, str(path), value))
     pidrows.sort(reverse=True, key=lambda row: (row[0], row[1]))
     result = {}
-    connection = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True) if db.exists() else None
-    try:
+    with ExitStack() as stack:
+        stores = []
+        if any(session.startswith('codex:') for session in sessions):
+            for db in codex_stores(home):
+                try:
+                    connection = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)
+                except (OSError, sqlite3.Error):
+                    stores.append(None)
+                else:
+                    stack.callback(connection.close)
+                    stores.append(connection)
         for session in sessions:
             agent, uuid = session.split(':', 1)
             if agent == 'codex':
-                if connection is None:
-                    result[session] = dict(status='missing', reason='native-store-unavailable')
-                    continue
-                row = connection.execute('SELECT archived FROM threads WHERE id = ?', (uuid,)).fetchone()
-                result[session] = dict(status='dead', reason='thread-not-found') if row is None else dict(status='archived' if row[0] else 'ok', link=session, source='codex-threads')
+                result[session] = codex_thread(stores, session, uuid)
                 continue
             is_cloud = agent == 'claude-cloud'
             cloud_id = bridge(uuid.split(':', 1)[1]) if is_cloud else None
@@ -88,9 +134,6 @@ def collect(sessions):
                 result[session] = dict(status='ok', link='https://claude.ai/code/' + chosen[0], source=chosen[1], reason='local-link-evidence; remote-reachability-unverified')
             else:
                 result[session] = dict(status='missing', reason='bridge-identity-unavailable' if found_transcript or matching else 'native-evidence-unavailable')
-    finally:
-        if connection:
-            connection.close()
     return result
 
 if __name__ == '__main__':
