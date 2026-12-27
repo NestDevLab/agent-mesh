@@ -68,6 +68,15 @@ test("maps a non-zero exit to ok:false with stderr as the error", async () => {
   assert.match(res.error, /STALLED/);
 });
 
+test("treats a blocked comms receipt as a transport failure", async () => {
+  const sender = new ShellTmuxSender({
+    agentSendPath: "/x/agent-send.sh",
+    agentType: "codex",
+    run: async () => ({ code: 78, stdout: '{"duplicate":true,"status":"refused"}', stderr: "delivery refused" })
+  });
+  assert.deepEqual(await sender.send(baseInput), { ok: false, error: "delivery refused" });
+});
+
 test("keeps delivered transport separate from result collection failures", async () => {
   for (const [exitCode, expected] of [
     [4, "result_timeout"],

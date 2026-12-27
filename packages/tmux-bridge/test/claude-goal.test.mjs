@@ -115,6 +115,16 @@ test("Claude goal set and clear type /goal into an idle tmux-hosted session", as
   assert.notEqual(first[5], second[5]);
 });
 
+test("Claude goal rejects gate failure even with a concurrent goal update", async (t) => {
+  const f = await fixture(t);
+  await f.session(ids.live, []);
+  await f.live(ids.live, { status: "idle", tmux: "mesh-claude-x:@1.%1" });
+  const blocked = await f.run(["goal", "set", ids.live, "--objective", "Ship", "--json"], {
+    SEND_SESSION: ids.live, SEND_TRANSCRIPT: f.transcript(ids.live), SEND_EXIT: "78", SEND_RECORD: "1"
+  });
+  assert.equal(blocked.code, 78, blocked.stderr);
+});
+
 test("Claude goal set refuses busy, non-tmux and failed sends on live sessions", async (t) => {
   const f = await fixture(t);
   for (const id of [ids.busy, ids.bare, ids.live]) await f.session(id, []);

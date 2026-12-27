@@ -13,7 +13,7 @@
 # Exit codes: 0 success, 4 progress checkpoint, 5 no live agent TUI,
 # 6 blocked (approval-pending, busy agent, occupied composer, pane not on the
 # expected conversation, or an unconfirmed submit), 65 no textual output,
-# 66 output was not correlated, 67 correlated output could not be parsed,
+# 66 output was not correlated, 67 correlated output could not be parsed, 78 delivery gate blocked,
 # 124 stalled checkpoint.
 #
 # Environment overrides:
@@ -87,7 +87,10 @@ COMMS_STATUS="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["statu
 if [[ "$COMMS_STATUS" != send ]]; then
     echo "$COMMS_RECEIPT"
     wait "$COMMS_PID"
-    exit 4  # Accepted/held checkpoint, never a completed response.
+    case "$COMMS_STATUS" in
+        queued|delivered) exit 4 ;;
+        *) echo "COMMS_BLOCKED: delivery $COMMS_STATUS; inspect before retrying" >&2; exit 78 ;;
+    esac
 fi
 _comms_finish() {
     printf '{"accepted":%s,"rejected":%s}\n' "$1" "${2:-false}" >&"$COMMS_IN" || true
@@ -198,8 +201,12 @@ _require_expected_conversation() {
     local pane pane_pid outcome="$1" thread status
     local options=()
     pane="$(mtmux capture-pane -t "$TARGET" -p 2>/dev/null || true)"
+    local hint=""
+    if [[ "$AGENT_NAME" == codex && "$outcome" == "prompt was not pasted" ]]; then
+        hint=' If an app-server holds the intended thread and resume is refused, use `codex queue --thread <id> --message <text> --resume`.'
+    fi
     if mesh_pane_not_conversation "$pane"; then
-        echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); inspect the pane and resume the intended thread; $outcome" >&2
+        echo "WRONG_CONVERSATION: target '$TARGET' is not showing a conversation (trust dialog, command center, or a thread open elsewhere); inspect the pane and resume the intended thread; $outcome$hint" >&2
         return 1
     fi
     [[ "$AGENT_NAME" == codex ]] || return 0
@@ -216,9 +223,9 @@ _require_expected_conversation() {
     else
         status=$?
         if [[ "$status" == 4 ]]; then
-            echo "WRONG_CONVERSATION: $outcome; resume the intended thread or relaunch" >&2
+            echo "WRONG_CONVERSATION: $outcome; resume the intended thread or relaunch.$hint" >&2
         else
-            echo "UNVERIFIED_CONVERSATION: Codex identity check failed (exit $status); inspect the pane before retrying; $outcome" >&2
+            echo "UNVERIFIED_CONVERSATION: Codex identity check failed (exit $status); inspect the pane before retrying; $outcome$hint" >&2
         fi
         return 1
     fi

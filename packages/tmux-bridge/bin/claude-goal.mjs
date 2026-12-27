@@ -109,6 +109,10 @@ export async function typeClaudeGoal(record, command, timeout) {
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code) => { clearTimeout(timer); resolve({ code, stderr: stderr.trim() }); });
   });
+  // A concurrent goal update cannot establish delivery after a gate failure.
+  if (result.code === 78) {
+    throw Object.assign(new Error(result.stderr || "Goal delivery blocked by the communications gate"), { exitCode: 78 });
+  }
   const goal = await waitForGoal(record.sessionId, started, Math.min(timeout, result.code === 0 ? 10_000 : 3_000));
   // `/goal clear` runs locally without starting a turn, which agent-send reports as not submitted.
   if (result.code !== 0 && !(goal && (command === "/goal clear") === (goal.state === "cleared"))) {

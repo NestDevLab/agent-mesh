@@ -317,6 +317,7 @@ AGENT_SUBMIT_KEY=Enter
 AGENT_ALIVE_PATTERN=Ready
 AGENT_APPROVAL_PATTERN=Approval
 AGENT_WORKING_PATTERN=Working
+AGENT_NONEMPTY_COMPOSER_PATTERN=Draft
 """)
         self.env.update(HOME=str(self.root), XDG_RUNTIME_DIR=str(self.root), XDG_STATE_HOME=str(self.root),
                         MESH_COMMS_STATE=str(self.root / "comms"), AGENT_MESH_AGENTS_DIR=str(config),
@@ -325,7 +326,8 @@ AGENT_WORKING_PATTERN=Working
 case "$3" in
     capture-pane)
         if [[ -e "$HOME/submitted" ]]; then echo Working; else echo Ready; fi
-        if [[ -e "$HOME/dialog" ]]; then echo Approval; fi ;;
+        if [[ -e "$HOME/dialog" ]]; then echo Approval; fi
+        if [[ -e "$HOME/state" ]]; then cat "$HOME/state"; fi ;;
     display-message)
         if [[ "$*" == *pane_title* ]]; then
             if [[ -e "$HOME/pasted" && -e "$HOME/block" ]]; then touch "$HOME/dialog"; fi
@@ -349,6 +351,7 @@ exit 0
             refused = submit("busy log", timeout=5)
             self.assertEqual(refused.returncode, 6, refused.stderr)
             self.assertIn("UNVERIFIED_CONVERSATION", refused.stderr)
+            self.assertIn("codex queue", refused.stderr)
             self.assertIn("retry", refused.stderr)
             self.assertFalse((self.root / "pasted").exists())
             accepted = submit("other runtime", "claude", timeout=5)
@@ -356,16 +359,39 @@ exit 0
         (self.root / "submitted").unlink()
         (self.root / "pasted").unlink()
 
+        for pane, reason in (("Working", "BUSY"), ("Draft", "COMPOSER_OCCUPIED")):
+            (self.root / "state").write_text(pane + "\n")
+            refused = submit("busy log")
+            self.assertEqual(refused.returncode, 6, refused.stderr)
+            self.assertIn(reason, refused.stderr)
+            self.assertFalse((self.root / "pasted").exists())
+        (self.root / "state").unlink()
+        retried = submit("busy log")
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue((self.root / "submitted").exists())
+        (self.root / "submitted").unlink()
+        (self.root / "pasted").unlink()
+        duplicate = submit("busy log")
+        self.assertEqual(duplicate.returncode, 4)
+        self.assertEqual(json.loads(duplicate.stdout)["status"], "delivered")
+        self.assertFalse((self.root / "pasted").exists())
+
         (self.root / "block").touch()
         result = submit("test prompt")
         self.assertEqual(result.returncode, 6, result.stderr)
         self.assertIn("APPROVAL", result.stderr)
+        self.assertNotIn("codex queue", result.stderr)
         self.assertFalse((self.root / "submitted").exists())
         pasted = (self.root / "pasted").read_text()
         self.assertEqual(json.loads(pasted.splitlines()[1])["threadId"], OWN)
         self.assertEqual(events.read_text(), pasted)
         (self.root / "block").unlink()
         (self.root / "dialog").unlink()
+        (self.root / "pasted").unlink()
+        uncertain = submit("test prompt")
+        self.assertEqual(uncertain.returncode, 78, uncertain.stderr)
+        self.assertIn("unknown", uncertain.stderr)
+        self.assertFalse((self.root / "pasted").exists())
         result = submit("approved test")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "submitted").exists())
@@ -374,6 +400,7 @@ exit 0
         result = submit("after /new")
         self.assertEqual(result.returncode, 6, result.stderr)
         self.assertIn("WRONG_CONVERSATION", result.stderr)
+        self.assertIn("codex queue", result.stderr)
         self.assertFalse((self.root / "submitted").exists())
         self.assertEqual(events.read_text(), pasted)
 

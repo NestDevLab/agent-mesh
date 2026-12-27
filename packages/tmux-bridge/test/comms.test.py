@@ -237,6 +237,43 @@ c.observe_inbox(spec, gate.receipt['id'], True)
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'], 'queued')
 
+    def test_unproven_tmux_refusal_is_a_transport_failure(self):
+        c.change('queue', 'claude', 'test', 'test')
+        def send():
+            return subprocess.run([str(BIN/'agent-send.sh'), '--agent', 'claude', 'unused', 'held'],
+                                  capture_output=True, text=True, timeout=5)
+        self.assertEqual(send().returncode, 4)
+        with c.locked() as (db, _):
+            db.execute("UPDATE deliveries SET status='refused',payload=NULL")
+            db.commit()
+        blocked = send()
+        self.assertEqual(blocked.returncode, 78, blocked.stderr)
+        self.assertEqual(json.loads(blocked.stdout)['status'], 'refused')
+        self.assertIn('refused', blocked.stderr)
+
+    def test_tmux_retry_keeps_payload_checks_and_rejoins_queue_at_tail(self):
+        spec = dict(self.spec(), kind='tmux', destination='unused', result_token='1234567890abcdef',
+                    timeout=120, socket='mesh')
+        c.change('queue', 'claude', 'test', 'test')
+        with c.locked() as (db, _):
+            first = c.admit(db, spec)
+        # A missing target rejects the replay after it has claimed its lease.
+        tmux = self.home/'tmux'
+        tmux.write_text('#!/bin/sh\nexit 1\n')
+        tmux.chmod(0o700)
+        with patch.dict(os.environ, {'PATH': str(self.home) + os.pathsep + os.environ['PATH'], 'HOME': str(self.home)}):
+            self.assertEqual(c.change('on', 'claude', 'test', 'test')['counts'], {'refused': 1})
+        c.change('queue', 'claude', 'test', 'test')
+        with c.locked() as (db, _):
+            with self.assertRaisesRegex(ValueError, 'different payload'):
+                c.admit(db, dict(spec, message='changed'))
+            ahead = c.admit(db, dict(spec, correlation='other'))
+            retry = c.admit(db, spec)
+            self.assertEqual(retry, {'status': 'queued', 'id': first['id']})
+            self.assertEqual(db.execute('SELECT id FROM deliveries ORDER BY seq').fetchall(),
+                             [(ahead['id'],), (first['id'],)])
+            self.assertTrue(c.admit(db, spec)['duplicate'])
+
     def test_submit_only_correlation_sends_a_repeated_prompt_again(self):
         c.change('queue', 'claude', 'test', 'test')
         send = lambda *extra: subprocess.run([str(BIN/'agent-send.sh'), '--agent', 'claude', *extra, 'absent-test-target', '/goal Ship'],
