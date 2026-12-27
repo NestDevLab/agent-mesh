@@ -7,6 +7,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -17,6 +18,82 @@ from pathlib import Path
 
 SCHEMA = "agent-mesh.bridge-launch-event.v1"
 CLOCK_SKEW_MS = 1000
+LAUNCH_WINDOW_MS = 60_000
+LOCK_TIMEOUT = 3.0
+# Codex shortens a long terminal title and ends it with dots.
+THREAD_TITLE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{5,12})(?:\.\.\.|…)?")
+
+
+def title_thread(text: str) -> str | None:
+    shown = THREAD_TITLE.fullmatch(text.strip())
+    return shown.group(1) if shown else None
+
+
+def in_launch_window(shown: str, started: int) -> bool:
+    created = int(shown.replace("-", "")[:12], 16)
+    return shown[19] in "89ab" and started - CLOCK_SKEW_MS <= created <= started + LAUNCH_WINDOW_MS
+
+
+def acquire_lock(lock, mode: int) -> None:
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"launch log lock busy at {lock.name}; retry")
+            time.sleep(min(0.05, remaining))
+
+
+def overlaps(launch: dict, other: dict) -> bool:
+    return (other.get("agent") == launch["agent"] and other.get("event") == "launch.started"
+            and other.get("launchId") != launch["launchId"] and other.get("cwd") == launch["cwd"]
+            and abs(other["launchedAtMs"] - launch["launchedAtMs"]) <= LAUNCH_WINDOW_MS + CLOCK_SKEW_MS)
+
+
+def claimed(identity: str, other: dict) -> bool:
+    claim = other.get("threadId") or other.get("verifiedPrefix")
+    return bool(claim and (identity.startswith(claim) or claim.startswith(identity)))
+
+
+def snapshot_valid(current: bytes, snapshot: list[bytes], event: dict) -> bool:
+    # Reread once under the append lock. Only an intact log plus unrelated
+    # appends can reuse the title or database result.
+    before = b"".join(snapshot)
+    if current == before:
+        return True
+    if not current.startswith(before) or not event.get("launchId"):
+        return False
+    identity = event.get("threadId") or event.get("verifiedPrefix")
+    # Only an unfiltered database match depends on competing launch windows.
+    fallback = event.get("reason") == "exact_match"
+    if fallback:
+        launch = latest_launch(parse_events(snapshot), event["tmuxTarget"], event["agent"])
+        if not launch or launch["launchId"] != event["launchId"]:
+            return False
+    extra = current[len(before):]
+    if not before.endswith(b"\n"):
+        if not extra.startswith(b"\n"):
+            return False
+        extra = extra[1:]
+    for line in extra.splitlines():
+        try:
+            other = json.loads(line)
+            if not isinstance(other, dict) or not all(other.get(k) for k in ("launchId", "tmuxTarget", "agent")):
+                return False
+            if other["agent"] != event["agent"]:
+                continue
+            if other["launchId"] == event["launchId"] or other["tmuxTarget"] == event["tmuxTarget"]:
+                return False
+            if other.get("event") not in ("launch.started", "launch.thread_resolved", "launch.thread_ambiguous"):
+                return False
+            if (identity and claimed(identity, other)) or (fallback and overlaps(launch, other)):
+                return False
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
+            return False
+    return True
 
 
 def utc_now() -> str:
@@ -33,10 +110,10 @@ def append_event(path: Path, event: dict, snapshot: list[bytes] | None = None) -
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         os.chmod(lock_path, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire_lock(lock, fcntl.LOCK_EX)
         # Title checks and database retries run outside the lock. Never commit
         # their result over a concurrent resolution or a replacement launch.
-        if snapshot is not None and path.read_bytes() != b"".join(snapshot):
+        if snapshot is not None and not snapshot_valid(path.read_bytes(), snapshot, event):
             raise ValueError(f"{path} changed during verification; retry")
         with path.open("a+", encoding="utf-8") as stream:
             os.chmod(path, 0o600)
@@ -54,7 +131,7 @@ def read_lines(path: Path) -> list[bytes]:
         return []
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
+        acquire_lock(lock, fcntl.LOCK_SH)
         with path.open("rb") as stream:
             return stream.readlines()
 
@@ -132,6 +209,7 @@ def latest_launch(events: list[dict], target: str, agent: str) -> dict | None:
 
 
 def codex_candidates(db_path: Path, cwd: str, launched_at_ms: int, prefix: str = "") -> list[str]:
+    latest = None if prefix else launched_at_ms + LAUNCH_WINDOW_MS
     if prefix:
         launched_at_ms -= CLOCK_SKEW_MS
     uri = f"file:{db_path}?mode=ro"
@@ -142,12 +220,13 @@ def codex_candidates(db_path: Path, cwd: str, launched_at_ms: int, prefix: str =
               FROM threads AS t
              WHERE t.cwd = ?
                AND COALESCE(t.created_at_ms, t.created_at * 1000) >= ?
+               AND (? IS NULL OR COALESCE(t.created_at_ms, t.created_at * 1000) <= ?)
                AND NOT EXISTS (
                    SELECT 1 FROM thread_spawn_edges AS e WHERE e.child_thread_id = t.id
                )
              ORDER BY COALESCE(t.created_at_ms, t.created_at * 1000), t.id
             """,
-            (cwd, launched_at_ms),
+            (cwd, launched_at_ms, latest, latest),
         ).fetchall()
     return [row[0] for row in rows if row[0].startswith(prefix)]
 
@@ -174,18 +253,25 @@ def reconcile(args: argparse.Namespace) -> int:
     launch = latest_launch(events, args.target, args.agent)
     if launch is None:
         return 0
+    shown = title_thread(args.pane_title) if args.agent == "codex" else None
     prefix = ""
     for event in reversed(events):
         if event.get("launchId") != launch["launchId"]:
             continue
-        if event.get("event") == "launch.thread_resolved" and event.get("threadId"):
-            print(event["threadId"])
+        if event.get("threadId"):
+            if not shown or event["threadId"].startswith(shown):
+                print(event["threadId"])
             return 0
         if not prefix and event.get("event") == "launch.thread_ambiguous":
             prefix = event.get("verifiedPrefix", "")
-    if launch.get("threadId"):
-        print(launch["threadId"])
+
+    if shown and prefix and not (shown.startswith(prefix) or prefix.startswith(shown)):
         return 0
+    if shown and not prefix and not in_launch_window(shown, launch["launchedAtMs"]):
+        return 0
+    previous = prefix
+    if shown and len(shown) > len(prefix):
+        prefix = shown
 
     candidates: list[str] = []
     error = None
@@ -205,16 +291,24 @@ def reconcile(args: argparse.Namespace) -> int:
             time.sleep(args.retry_ms / 1000)
 
     thread_id = candidates[0] if len(candidates) == 1 else None
-    if prefix and not thread_id:
-        # The title already recorded this unresolved launch.
+    if thread_id and not prefix and any(overlaps(launch, other) for other in events):
+        error = "overlapping_launches"
+        thread_id = None
+    identity = thread_id or prefix
+    if identity and any(other.get("tmuxTarget") != args.target and other.get("agent") == args.agent
+                        and claimed(identity, other) for other in events):
+        error = "claimed_by_another_target"
+        thread_id = None
+        prefix = ""
+    if previous and not thread_id and (not prefix or prefix == previous):
         return 0
     reason = error or ("exact_match" if thread_id else "candidate_count_not_one")
+    if prefix and thread_id:
+        reason = "pane_title"
     event = thread_event(launch, thread_id, len(candidates), reason)
-    try:
-        append_event(args.state, event, snapshot)
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+    if prefix and not thread_id:
+        event["verifiedPrefix"] = prefix
+    append_event(args.state, event, snapshot)
     if thread_id:
         print(thread_id)
     return 0
@@ -250,6 +344,7 @@ def parser() -> argparse.ArgumentParser:
     start_parser.set_defaults(handler=start)
 
     reconcile_parser = commands.add_parser("reconcile")
+    reconcile_parser.add_argument("--pane-title", default="")
     reconcile_parser.add_argument("--agent", required=True)
     reconcile_parser.add_argument("--target", required=True)
     reconcile_parser.add_argument("--codex-db", type=Path, required=True)
@@ -265,7 +360,11 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
-    return args.handler(args)
+    try:
+        return args.handler(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

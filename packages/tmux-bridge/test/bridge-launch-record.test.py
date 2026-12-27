@@ -3,6 +3,7 @@
 import fcntl
 import importlib.util
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -16,6 +17,12 @@ BIN = ROOT / "bin" / "bridge-launch-record.py"
 
 
 class BridgeLaunchRecordTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("records", BIN)
+        cls.records = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.records)
+
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tempdir.name)
@@ -101,14 +108,27 @@ class BridgeLaunchRecordTest(unittest.TestCase):
         self.assertEqual(repeated.stdout.strip(), result.stdout.strip())
         self.assertEqual(len(self.read_events()), 2)
 
+    def test_busy_log_never_writes_or_reconciles_without_the_lock(self):
+        records = self.records
+        self.start()
+        before = self.events.read_bytes()
+        with self.events.with_suffix(".jsonl.lock").open("a") as lock, patch.object(records, "LOCK_TIMEOUT", 0.05):
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            with self.assertRaisesRegex(ValueError, "retry"):
+                records.append_event(self.events, self.read_events()[0])
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "retry"):
+                records.reconcile(records.parser().parse_args([
+                    "--state", str(self.events), "reconcile", "--agent", "codex", "--target", "mesh-codex-test",
+                    "--codex-db", str(self.db)]))
+        self.assertEqual(self.events.read_bytes(), before)
+
     def test_guard_snapshot_uses_the_log_lock_and_rejects_stale_appends(self):
-        spec = importlib.util.spec_from_file_location("records", BIN)
-        records = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(records)
+        records = self.records
         self.start()
         with patch.object(fcntl, "flock", wraps=fcntl.flock) as lock:
             snapshot = records.read_lines(self.events)
-            self.assertEqual(lock.call_args.args[1], fcntl.LOCK_SH)
+            self.assertEqual(lock.call_args.args[1], fcntl.LOCK_SH | fcntl.LOCK_NB)
         self.start()
         with self.assertRaisesRegex(ValueError, "retry"):
             records.append_event(self.events, {}, snapshot)
@@ -116,6 +136,67 @@ class BridgeLaunchRecordTest(unittest.TestCase):
         self.events.write_bytes(b'{"unfinished":')
         self.start()
         self.assertEqual(records.read_events(self.events)[0]["event"], "launch.started")
+
+    def test_unrelated_append_does_not_invalidate_guard_or_reconcile(self):
+        records = self.records
+        self.start()
+        first = self.read_events()[0]
+        thread = "01900000-0000-7000-8000-000000000001"
+        event = records.thread_event(first, thread, 1, "pane_title")
+        snapshot = records.read_lines(self.events)
+        self.start("other")
+        self.start("later", "90000")
+        fallback = dict(event, reason="exact_match")
+        with self.assertRaisesRegex(ValueError, "retry"):
+            records.append_event(self.events, fallback, snapshot)
+        records.append_event(self.events, event, snapshot)
+        self.assertEqual(self.read_events()[-1], event)
+        self.events.write_bytes(b"".join(snapshot))
+        self.start("later", "90000")
+        records.append_event(self.events, fallback, snapshot)
+        self.assertEqual(self.read_events()[-1], fallback)
+        for change in (dict(first, launchId="replacement"),
+                       dict(event, tmuxTarget="other", launchId="another"),
+                       dict(event, threadId=thread[:-1] + "2")):
+            with self.subTest(change=change):
+                self.events.write_bytes(b"".join(snapshot))
+                records.append_event(self.events, change)
+                with self.assertRaisesRegex(ValueError, "retry"):
+                    records.append_event(self.events, event, snapshot)
+
+    def test_reconcile_waits_for_the_right_pane(self):
+        created = int("019000000000", 16)
+        self.start("a", str(created))
+        self.start("b", str(created + 1))
+        own = "01900000-0000-7000-8000-000000000001"
+        other = "01900000-0001-7000-8000-000000000002"
+        args = ("reconcile", "--agent", "codex", "--target", "a", "--codex-db", str(self.db), "--attempts", "1")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)", (other, "/workspace", created + 1))
+        self.assertEqual(self.run_record(*args).stdout, "")
+        self.assertEqual(self.read_events()[-1]["event"], "launch.thread_ambiguous")
+        self.assertEqual(self.read_events()[-1]["reason"], "overlapping_launches")
+        # The target-session and post-send paths use the same tmux wrapper.
+        shell = r"""
+            source "$1"
+            fake_title="$2"
+            mtmux() { printf '%s\n' "$fake_title"; }
+            mesh_launch_record_reconcile codex a
+        """
+        result = subprocess.run(["bash", "-c", shell, "test", str(BIN.parent / "_mesh-launch-record.sh"),
+                                 own[:29] + "..."], check=True, text=True, capture_output=True, timeout=5,
+                                env={"PATH": os.environ["PATH"], "MESH_LAUNCH_RECORD_FILE": str(self.events),
+                                     "CODEX_STATE_DB": str(self.db), "MESH_LAUNCH_RECORD_BIN": str(BIN)})
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.read_events()[-1]["verifiedPrefix"], own[:29])
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 1, ?)", (own, "/workspace", created))
+        self.assertEqual(self.run_record(*args).stdout.strip(), own)
+        self.assertEqual(self.run_record(*args, "--pane-title", other).stdout, "")
+        args_b = (*args[:4], "b", *args[5:])
+        self.assertEqual(self.run_record(*args_b, "--pane-title", own).stdout, "")
+        self.assertEqual(self.read_events()[-1]["reason"], "claimed_by_another_target")
+        self.assertEqual(self.run_record(*args_b, "--pane-title", other).stdout.strip(), other)
 
     def test_reconcile_only_completes_the_verified_prefix(self):
         self.start()

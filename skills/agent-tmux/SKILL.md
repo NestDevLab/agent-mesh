@@ -232,8 +232,9 @@ Every launch appends `agent-mesh.bridge-launch-event.v1` JSONL to
 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-mesh/launches/events.jsonl`. Resumes
 record their known runtime UUID immediately. A verified remote title can resolve
 a launch before paste. After a regular send, reconciliation filters root threads
-in the launch directory by any verified prefix. It records a full runtime UUID
-only for one match. Inspect one target with:
+in the launch directory by the recorded prefix and the live pane title when
+available. Without either, a single unclaimed row can resolve a launch only
+when no other launch in that directory overlaps its time window. Inspect one target with:
 
 ```bash
 python3 "$BIN/bridge-launch-record.py" \
@@ -428,8 +429,15 @@ or relaunch the worker with an explicit `--approval-policy` (below).
 When the pane runs `codex --remote` or `codex app-server`, `agent-send.sh` checks the
 thread-id title before paste and each submit key. The initial check waits up
 to 1.5 seconds. The sender and the Codex process must use the same `CODEX_HOME`.
-Standalone panes use writer locks. With no lock, a standalone pane accepts
-sends with a warning. Targets outside the launch log also accept sends with a warning.
+Standalone panes use writer locks. When the bridge finds no lock and cannot
+identify the process, it still checks a thread-id title against the launch log.
+Without either source of identity, the send proceeds with a warning. A target
+outside the launch log also accepts sends with a warning.
+
+Each launch-log lock wait lasts at most three seconds. A timeout stops the
+Codex check with a retry message and releases the delivery gate. Concurrent
+writes for unrelated targets can proceed. A replacement launch or a competing
+thread claim requires another check.
 
 Resumes and resolved launches use the recorded id. For a new launch the UUIDv7
 title must name a thread created from one second before launch through 60 seconds
