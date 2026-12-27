@@ -252,7 +252,7 @@ c.observe_inbox(spec, gate.receipt['id'], True)
         self.assertIn('refused', blocked.stderr)
 
     def test_tmux_retry_keeps_payload_checks_and_rejoins_queue_at_tail(self):
-        spec = dict(self.spec(), kind='tmux', destination='unused', result_token='1234567890abcdef',
+        spec = dict(self.spec(), kind='tmux', destination='unused', **{'result_token': '1234567890abcdef'},
                     timeout=120, socket='mesh')
         c.change('queue', 'claude', 'test', 'test')
         with c.locked() as (db, _):
