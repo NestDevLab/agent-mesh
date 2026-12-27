@@ -127,6 +127,7 @@ class DeliveryTest(unittest.TestCase):
     def test_zero_one_expired_or_ambiguous_responsibles(self):
         self.catalog['sessions'] = []
         self.assertIn('no responsible', self.send()['reason'])
+        self.assertEqual(self.store.health(71)['pending'], {'count': 1, 'oldest_age_seconds': 11})
         self.assertFalse(self.calls)
         session = {'sessionId': FIRST, 'status': 'active', 'claims': [{
             'id': 'claim-only', 'role': 'responsible', 'itemRef': 'work:ITEM-42',
@@ -241,6 +242,23 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(len(self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']), 1)
         self.assertEqual(self.latest()['destination'], FIRST)
 
+    def test_provider_refusal_recovers_after_restart_with_one_immutable_wake(self):
+        self.store = ScheduleStore(self.root / 'recovery')
+        self.add_entry(backoff_seconds=2, catchup_window=5)
+        self.outcomes = [{'outcome': 'pre_enqueue_refused', 'proven_pre_enqueue': True}, 'accepted']
+        first = self.send()
+        self.store = ScheduleStore(self.store.root)
+        self.assertEqual(self.send(61)['status'], 'quiet')
+        second = self.send(62)
+        self.assertEqual(second['status'], 'accepted')
+        self.assertEqual(first['run_key'], second['run_key'])
+        self.assertEqual([call[0] for call in self.calls], [FIRST, FIRST])
+        self.assertEqual(self.calls[0][2], self.calls[1][2])
+        self.assertEqual(self.calls[1][1], self.calls[0][1] + '-attempt-2')
+        history = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
+        self.assertEqual([row['message_id'] for row in history], [first['run_key']])
+        self.assertEqual(self.send(63)['status'], 'quiet')
+
     def test_pre_enqueue_refusal_has_backoff_exhaustion_and_no_fallback(self):
         self.store = ScheduleStore(self.root / 'bounded-refusal')
         self.add_entry(backoff_seconds=2, max_attempts=2)
@@ -279,6 +297,7 @@ class DeliveryTest(unittest.TestCase):
                 run = self.latest('entry-' + outcome)
                 self.assertEqual(run['state'], outcome)
                 self.assertEqual(run['outcome'], outcome)
+                self.assertEqual(self.store.health(75)[outcome], {'count': 1, 'oldest_age_seconds': 15})
                 self.assertIsNone(run['next_attempt'])
                 self.assertEqual(len(self.calls), 1)
                 self.assertFalse(self.store.begin_attempt(key, 61))
@@ -421,6 +440,36 @@ class DeliveryTest(unittest.TestCase):
         self.send()
         self.assertEqual(len(self.calls), count)
 
+    def test_crash_after_turn_write_before_transport_receipt_is_visible_and_never_resent(self):
+        def interrupted(*args):
+            self.calls.append(args)
+            raise SystemExit('lost receipt')
+        self.transport = interrupted
+        with self.assertRaises(SystemExit):
+            self.send()
+        key = self.latest()['run_key']
+        self.store = ScheduleStore(self.store.root)
+        self.assertEqual(self.latest()['state'], 'dispatching')
+        self.assertEqual(self.store.health(90)['dispatching']['count'], 0)
+        self.assertEqual(self.store.health(91)['dispatching'], {'count': 1, 'oldest_age_seconds': 31})
+        self.assertEqual(self.send(91)['status'], 'quiet')
+        self.assertFalse(self.store.begin_attempt(key, 91))
+        self.assertEqual(self.store.losses(659), [])
+        with self.assertRaisesRegex(ValueError, '10 minutes'):
+            self.store.acknowledge(key, 'operator', 'checked', now=659)
+        self.assertEqual(self.store.losses(660)[0]['state'], 'dispatching')
+        self.store.acknowledge(key, 'operator', 'checked', now=660)
+        self.assertEqual(self.store.losses(661), [])
+        self.assertEqual(self.store.health(661)['dispatching']['count'], 0)
+        self.assertEqual(self.store.health(661)['acknowledged']['count'], 1)
+        with self.assertRaises(ValueError):
+            self.store.finish_attempt(key, 'refused', 661, proven_pre_enqueue=True)
+        self.assertIsNone(self.store.pending_cycle(661))
+        self.assertFalse(self.store.begin_attempt(key, 661))
+        self.assertEqual(self.latest()['state'], 'dispatching')
+        self.assertIsNone(self.latest()['confirmation'])
+        self.assertEqual(len(self.calls), 1)
+
     def test_two_controllers_admit_once(self):
         self.store.scan(60)
         def transport(*args):
@@ -486,6 +535,10 @@ class DeliveryTest(unittest.TestCase):
         key = self.latest()['run_key']
         with patch('mesh_schedule_store.time.time', return_value=71):
             self.assertTrue(self.store.projection()['entries'][0]['late'])
+        with patch('mesh_schedule_store.time.time', return_value=70 + 86400):
+            self.assertTrue(self.store.projection()['entries'][0]['late'])
+            self.assertTrue(self.store.show('entry')['late'])
+            self.assertEqual(self.store.health(70 + 86400)['late']['count'], 0)
         before = self.groups.history(GroupActor(session_id=SENDER), self.group)['messages']
         self.store.confirm(key, FIRST, 'proof:verified', now=72)
         with patch('mesh_schedule_store.time.time', return_value=73):

@@ -184,11 +184,16 @@ try {
 if (agent === "codex") {
   if (values["steer-or-queue"]) {
     requireDeliveryTime();
+    const steerLimit = Math.min(timeoutSeconds * 1000, remainingDeliveryMs());
+    // Let the adapter report its phase before the outer process deadline.
+    const bounded = deliveryDeadline !== undefined;
+    if (bounded && steerLimit <= 500) fail("insufficient time for Codex steer", 78);
     enqueueStarted = true;
     const steered = await run(process.execPath, [
       fileURLToPath(new URL("./agent-steer.mjs", import.meta.url)),
-      "--agent", "codex", sessionId, "--message", protocolMessage, "--json"
-    ], timeoutSeconds * 1000);
+      "--agent", "codex", sessionId, "--message", protocolMessage, "--json",
+      ...(bounded ? ["--delivery-timeout-ms", String(Math.floor(steerLimit - 500))] : [])
+    ], steerLimit);
     if (steered.code === 0) {
       let receipt;
       try { receipt = JSON.parse(steered.stdout); } catch { /* Unproven acceptance. */ }
@@ -201,8 +206,9 @@ if (agent === "codex") {
     } else if (steered.code === 3) {
       // The existing steer adapter proves no active turn and no send.
       enqueueStarted = false;
-    } else if (steered.code === 80 || steered.code === 81) {
+    } else if (steered.code === 80 || steered.code === 81 || steered.code === 82 || steered.spawnFailed) {
       enqueueStarted = false;
+      if (steered.code === 82 || steered.spawnFailed) fail("Codex steer unavailable before turn request", 78);
       fail(steered.stderr.trim() || "Codex session cannot be steered; nothing was sent", steered.code);
     } else {
       fail("Codex steer outcome is uncertain; no queue fallback; inspect before retrying", 70);
@@ -215,6 +221,10 @@ if (agent === "codex") {
       "queue", "--thread", sessionId, "--message", protocolMessage, ...(resume ? ["--resume"] : [])
     ], (timeoutSeconds + 15) * 1000);
     if (queued.code !== 0) {
+      if (queued.spawnFailed) {
+        enqueueStarted = false;
+        fail("Codex queue provider could not start", 78);
+      }
       if (codexSessionIsNotDirectlyWritable(queued)) {
         enqueueStarted = false;
         fail("Codex spawned sub-agent sessions are readable but do not accept direct queued turns.", 79);
@@ -455,7 +465,8 @@ function run(command, args, timeoutMs, input) {
       clearTimeout(timer);
       transportGroups.delete(child.pid);
       resolveRun({ code: timedOut ? 124 : failure ? 1 : code ?? 1,
-                   stdout, stderr: failure || stderr });
+                   interrupted: timedOut || Boolean(failure) || code === null,
+                   spawnFailed: !child.pid && Boolean(failure), stdout, stderr: failure || stderr });
     });
     child.stdin.end(input);
   });
@@ -467,9 +478,9 @@ function safeError(prefix, result) {
 }
 
 function codexSessionIsNotDirectlyWritable(result) {
-  const detail = `${result.stderr}\n${result.stdout}`.toLowerCase();
-  return detail.includes("direct app-server input is not allowed for unloaded spawned sub-agents")
-    || detail.includes("direct app-server input is not allowed for multi-agent v2 sub-agents");
+  if (result.code !== 1 || result.interrupted) return false;
+  const detail = (result.stdout.trim() || result.stderr.trim()).split(/\r?\n/).at(-1).trim();
+  return /^(?:Error: failed to queue session message: )?thread\/queue\/add failed: direct app-server input is not allowed for (?:unloaded spawned|multi-agent v2) sub-agents(?: \(code -32600\))?$/i.test(detail);
 }
 
 function claudeMessageText(record, role) {

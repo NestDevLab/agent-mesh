@@ -244,6 +244,8 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(command.call_count, 1)
         self.assertEqual(command.call_args.args[0][-2:], ['catalog', 'list'])
         self.assertEqual(report['schedules']['reserved'], [])
+        self.assertIsNone(report['schedule_health'])
+        self.assertIsNone(controller.read(self.root / 'controller-alarm-state.json')['schedule_health'])
         self.assertFalse(self.store.root.exists())
 
     def test_resume_without_scans_consumes_paused_triggers(self):
@@ -301,8 +303,228 @@ class ScheduleTest(unittest.TestCase):
         self.store.begin_attempt(old, 60)
         self.store.finish_attempt(old, 'refused', 61, proven_pre_enqueue=True)
         newer = self.store.scan(120)[0]
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertEqual(self.store.health(121)['missed'], {'count': 1, 'oldest_age_seconds': 61})
         self.assertFalse(self.store.begin_attempt(old, 121))
         self.assertTrue(self.store.begin_attempt(newer, 121))
+
+    def test_first_wake_waiting_for_a_responsible_also_expires(self):
+        self.store.add(entry(catchup_window=5), 1)
+        key = self.store.scan(60)[0]
+        self.store.scan(66)
+        self.assertFalse(self.store.begin_attempt(key, 66))
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertEqual(self.runs()[0]['attempts'], 0)
+        self.assertEqual(self.store.health(66)['missed'], {'count': 1, 'oldest_age_seconds': 6})
+
+    def test_retry_window_includes_boundary_and_expires_pending_backoff(self):
+        self.store.add(entry(catchup_window=5, backoff_seconds=5), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'refused', 60, proven_pre_enqueue=True)
+        self.assertTrue(self.store.begin_attempt(key, 65))
+        self.store.finish_attempt(key, 'refused', 65, proven_pre_enqueue=True)
+        self.store.scan(66)
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+        self.assertIsNone(self.runs()[0]['next_attempt'])
+        self.assertIsNone(self.store.pending_cycle(75))
+        self.assertFalse(self.store.begin_attempt(key, 75))
+
+    def test_manual_retry_rechecks_window_at_admission(self):
+        self.store.add(entry(catchup_window=3, backoff_seconds=1), 1)
+        key = self.store.run('example', 'manual', 5)
+        self.store.begin_attempt(key, 5)
+        self.store.finish_attempt(key, 'refused', 6, proven_pre_enqueue=True)
+        self.assertFalse(self.store.begin_attempt(key, 9))
+        self.assertEqual(self.runs()[0]['state'], 'missed')
+
+    def test_alarm_counts_old_losses_even_after_success_without_private_data(self):
+        config = self.config(1)
+        self.store.add(entry(max_attempts=1, grace_seconds=10, purpose='hidden details'), 1)
+        for at, result in [(1, 'unknown'), (2, 'unknown'), (3, 'refused'), (4, None), (90, None)]:
+            key = self.store.run('example', 'request-' + str(at), at)
+            self.store.begin_attempt(key, at)
+            if result:
+                self.store.finish_attempt(key, result, at, proven_pre_enqueue=True, reason='private reason')
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'delivered', 61, destination='session', group_id='group', evidence='private receipt')
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'):
+            report = controller.step(config, now=100)
+        alarm = controller.read(self.root / 'controller-alarm-state.json')
+        health = alarm['schedule_health']
+        self.assertEqual(report['schedule_health'], health)
+        self.assertEqual(health['unknown'], {'count': 2, 'oldest_age_seconds': 99})
+        self.assertEqual(health['dispatching'], {'count': 1, 'oldest_age_seconds': 96})
+        self.assertEqual(health['exhausted'], {'count': 1, 'oldest_age_seconds': 97})
+        self.assertEqual(health['missed'], {'count': 0, 'oldest_age_seconds': None})
+        self.assertEqual(health['late'], {'count': 1, 'oldest_age_seconds': 40})
+        self.assertNotIn('private', json.dumps(alarm))
+        self.assertNotIn('hidden', json.dumps(alarm))
+        self.assertNotIn(key, json.dumps(alarm))
+        self.store.confirm(key, 'session', 'proof:done', now=101)
+        self.assertEqual(self.store.health(101)['late']['count'], 0)
+        self.assertEqual(self.store.health(101)['unknown']['count'], 2)
+
+    def test_remove_suppresses_waiting_runs_and_cancels_backoff(self):
+        self.store.add(entry(grace_seconds=1), 1)
+        retry = self.store.run('example', 'retry', 10)
+        self.store.begin_attempt(retry, 11)
+        self.store.finish_attempt(retry, 'refused', 12, proven_pre_enqueue=True)
+        self.store.scan(60)
+        self.assertEqual(self.store.health(62)['pending']['count'], 2)
+        removed = self.store.change('example', 'remove', 63)
+        self.assertEqual(removed['run_count'], 2)
+        for run in removed['runs']:
+            self.assertEqual(run['state'], 'suppressed')
+            self.assertEqual(run['outcome'], 'suppressed: removed')
+            self.assertIsNone(run['next_attempt'])
+        self.assertEqual(self.store.health(100000)['pending']['count'], 0)
+        self.assertIsNone(self.store.pending_cycle(100000))
+
+    def test_old_remove_and_late_refusal_cannot_strand_a_retry(self):
+        self.store.add(entry(grace_seconds=1), 1)
+        key = self.store.run('example', 'sending', 10)
+        self.store.begin_attempt(key, 11)
+        self.store.change('example', 'remove', 12)
+        self.store.finish_attempt(key, 'refused', 13, proven_pre_enqueue=True)
+        self.assertEqual(self.runs()[0]['state'], 'suppressed')
+        with self.store.transaction(True) as db:
+            db.execute("UPDATE runs SET state='pending',next_attempt=15 WHERE run_key=?", (key,))
+        self.store.scan(16)
+        self.assertEqual(self.runs()[0]['outcome'], 'suppressed: removed')
+        self.assertEqual(self.store.health(17)['pending']['count'], 0)
+
+    def test_pending_all_origins_and_bounded_confirmation_grace(self):
+        value = entry(grace_seconds=10)
+        self.store.add(value, 1)
+        manual = self.store.run('example', 'manual', 10)
+        event = self.store.reserve_events('example', 'group', [
+            {'seq': 1, 'group_id': 'group', 'event': {
+                'item_ref': value['item_ref'], 'event_id': 'update', 'receipt': False}}], 20)
+        self.store.scan(60)
+        self.assertEqual(self.store.health(70)['pending']['count'], 2)
+        self.assertEqual(self.store.health(71)['pending'], {'count': 3, 'oldest_age_seconds': 61})
+        with self.assertRaises(ValueError):
+            self.store.acknowledge(manual, 'operator', 'still pending')
+        for key in (manual, event):
+            self.store.begin_attempt(key, 71)
+            self.store.finish_attempt(key, 'delivered', 72, destination='session', group_id='group', evidence='receipt')
+        self.assertEqual(self.store.health(73)['late'], {'count': 2, 'oldest_age_seconds': 63})
+        with self.assertRaises(ValueError):
+            self.store.acknowledge(event, 'operator', 'delivered')
+        self.assertEqual(self.store.health(72 + 86400 - 1)['late']['count'], 2)
+        self.assertEqual(self.store.health(72 + 86400)['late']['count'], 0)
+        self.assertEqual(self.store.health(90000)['pending']['count'], 1)
+
+    def test_delayed_delivery_leaves_alarm_but_stays_discoverable_and_confirmable(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 500)
+        self.store.finish_attempt(key, 'delivered', 501, destination='session', group_id='group', evidence='receipt')
+        end = 501 + 86400
+        self.assertEqual(self.store.health(end - 1)['late']['count'], 1)
+        self.assertEqual(self.store.losses(end - 1), [])
+        self.assertEqual(self.store.health(end)['late']['count'], 0)
+        loss, = self.store.losses(end)
+        self.assertEqual((loss['state'], loss['run_key'], loss['last_delivery']), ('unconfirmed', key, 501))
+        self.assertEqual(self.runs()[0]['state'], 'delivered')
+        self.store.confirm(key, 'session', 'proof:done', now=end + 1)
+        self.assertEqual(self.store.losses(end + 1), [])
+
+    def test_missing_delivery_time_uses_due_time_for_the_alarm_cutoff(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 70)
+        self.store.finish_attempt(key, 'delivered', 80, destination='session', group_id='group', evidence='receipt')
+        with self.store.transaction(True) as db:
+            db.execute('UPDATE runs SET last_delivery=NULL WHERE run_key=?', (key,))
+        self.assertEqual(self.store.health(60 + 86400 - 1)['late']['count'], 1)
+        self.assertEqual(self.store.health(60 + 86400)['late']['count'], 0)
+        self.assertEqual(self.store.losses(60 + 86400)[0]['state'], 'unconfirmed')
+
+    def test_list_and_show_keep_latest_unverified_timed_run_late_after_review(self):
+        self.store.add(entry(grace_seconds=10), 1)
+        key = self.store.scan(60)[0]
+        self.store.begin_attempt(key, 60)
+        self.store.finish_attempt(key, 'unknown', 61)
+        self.store.acknowledge(key, 'operator', 'checked', now=62)
+        for at, late in [(70, False), (71, True), (90000, True)]:
+            with patch('mesh_schedule_store.time.time', return_value=at):
+                self.assertEqual(self.store.projection()['entries'][0]['late'], late)
+                self.assertEqual(self.store.show('example')['late'], late)
+        self.store.scan(120)
+        with patch('mesh_schedule_store.time.time', return_value=130):
+            self.assertFalse(self.store.show('example')['late'])
+
+    def test_upgrade_partitions_history_once_and_keeps_version_three(self):
+        self.store.add(entry(grace_seconds=1), 1)
+        old = self.store.run('example', 'old', 2)
+        self.store.begin_attempt(old, 2)
+        self.store.finish_attempt(old, 'unknown', 3)
+        delivered = self.store.run('example', 'queued', 3)
+        self.store.begin_attempt(delivered, 3)
+        self.store.finish_attempt(delivered, 'delivered', 3, destination='session', group_id='group', evidence='receipt')
+        pending = self.store.run('example', 'waiting', 3)
+        with self.store.transaction(True) as db:
+            db.execute('DROP TABLE schedule_reviews')
+        self.assertEqual(self.store.show('example')['run_count'], 3)
+        self.store.scan(4)
+        self.store.begin_attempt(pending, 4)
+        self.store.finish_attempt(pending, 'unknown', 5)
+        restarted = ScheduleStore(self.store.root)
+        restarted.scan(6)
+        health = restarted.health(7)
+        self.assertEqual(health['historical'], {'count': 2, 'oldest_age_seconds': 5})
+        self.assertEqual(health['late']['count'], 0)
+        self.assertEqual(health['unknown'], {'count': 1, 'oldest_age_seconds': 3})
+        with restarted.transaction() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
+        self.assertEqual({run['run_key'] for run in self.runs() if run['historical']}, {old, delivered})
+
+    def test_acknowledgement_is_audited_and_never_reopens_a_loss(self):
+        self.store.add(entry(max_attempts=1, catchup_window=1), 1)
+        keys = self.store.scan(63)
+        for at, result in enumerate(('unknown', 'refused', 'gate_refused', 'gate_expired'), 64):
+            key = self.store.run('example', result, at)
+            self.store.begin_attempt(key, at)
+            self.store.finish_attempt(key, result, at, proven_pre_enqueue=True)
+            keys.append(key)
+        before = self.runs()
+        for key in keys:
+            review = self.store.acknowledge(key, 'operator', 'investigated', now=70)
+            self.assertEqual(review, self.store.acknowledge(key, 'operator', 'investigated', now=71))
+            self.assertFalse(self.store.begin_attempt(key, 72))
+        with self.assertRaises(ValueError):
+            self.store.acknowledge(keys[0], 'another', 'conflict')
+        health = self.store.health(75)
+        self.assertEqual(health['acknowledged'], {'count': 5, 'oldest_age_seconds': 15})
+        self.assertFalse(any(bucket['count'] for name, bucket in health.items() if name != 'acknowledged'))
+        for previous, current in zip(before, self.runs(), strict=True):
+            audit = current.pop('acknowledgement')
+            self.assertEqual(audit, {'by': 'operator', 'reason': 'investigated', 'at': 70})
+            self.assertIsNone(previous.pop('acknowledgement'))
+            self.assertEqual(previous, current)
+
+    def test_unreadable_database_cannot_report_healthy_counts(self):
+        config = self.config(1)
+        self.store.root.mkdir(mode=0o700)
+        self.store.path.write_bytes(b'broken registry')
+        self.store.path.chmod(0o600)
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'):
+            report = controller.step(config, now=60)
+        self.assertIsNone(report['schedule_health'])
+        self.assertIsNone(controller.read(self.root / 'controller-alarm-state.json')['schedule_health'])
+
+    def test_alarm_exposes_unavailable_registry_without_error_text(self):
+        config = self.config(1)
+        with patch.object(controller, 'command', return_value='{"sessions":[]}'), \
+                patch.object(controller.ScheduleStore, 'health', side_effect=ValueError('private failure')):
+            report = controller.step(config, now=60)
+        alarm = controller.read(self.root / 'controller-alarm-state.json')
+        self.assertIsNone(alarm['schedule_health'])
+        self.assertNotIn('private failure', json.dumps(alarm))
+        self.assertIn('private failure', str(report['errors']))
 
     def test_external_and_event_definitions_visible_without_timed_dispatch(self):
         self.store.add(entry(kind='external', reason='Owned by a separate watchdog'), 1)
@@ -345,6 +567,17 @@ class ScheduleTest(unittest.TestCase):
         cli('show', 'example', '--limit', '1001', okay=False)
         one = cli('run', 'example', '--request-id', 'request-1')
         self.assertEqual(cli('run', 'example', '--request-id', 'request-1'), one)
+        key = one['run_key']
+        ack = ('ack', key, '--by', 'operator', '--reason', 'reviewed')
+        cli(*ack, okay=False)
+        created = cli('show', 'example')['latest_run']['created_at']
+        self.store.begin_attempt(key, created)
+        self.store.finish_attempt(key, 'unknown', created)
+        self.assertEqual(cli('losses')[0]['run_key'], key)
+        receipt = cli(*ack)
+        self.assertEqual(cli('losses'), [])
+        self.assertEqual(receipt['by'], 'operator')
+        self.assertEqual(cli('show', 'example')['runs'][0]['acknowledgement']['at'], receipt['at'])
         cli('pause', 'example')
         cli('run', 'example', '--request-id', 'request-2', okay=False)
         cli('resume', 'example')

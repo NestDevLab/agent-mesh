@@ -52,6 +52,15 @@ async function fixture(t, mode = 'active') {
   await writeFile(codex, `#!/usr/bin/env node
 import { appendFile } from 'node:fs/promises';
 await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');
+const mode = process.env.SYNTHETIC_STEER;
+if (mode?.startsWith('queue-')) {
+  console.error('Warning: earlier diagnostic');
+  const refusal = 'Error: failed to queue session message: thread/queue/add failed: direct app-server input is not allowed for multi-agent v2 sub-agents (code -32600)';
+  if (mode === 'queue-bare') console.error('thread/queue/add failed: direct app-server input is not allowed for unloaded spawned sub-agents');
+  else console.error(mode === 'queue-quoted' ? 'previous result: ' + refusal : refusal);
+  if (mode === 'queue-failure') console.error('queue result uncertain');
+  process.exit(1);
+}
 `);
   await chmod(codex, 0o755);
   const requests = [];
@@ -85,11 +94,21 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
     } else peer.send({ id: message.id, result: {} });
   });
   const sock = join(root, 'server.sock');
-  await new Promise(resolve => server.listen(sock, resolve));
+  const simulated = mode.startsWith('bounded-');
+  if (!simulated) await new Promise(resolve => server.listen(sock, resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
   const env = { ...process.env, HOME: root, CODEX_HOME: codexHome, CODEX_SESSION_ROOT: sessions,
     CODEX_BIN: codex, SYNTHETIC_QUEUE_CALLS: calls, CODEX_REMOTE_SOCK: sock, CODEX_NO_REMOTE: '',
     PYTHONDONTWRITEBYTECODE: '1', AGENT_WRITER_PROC_ROOT: procRoot, MESH_COMMS_STATE: join(root, 'comms'), AGENT_FALLBACK_STATE: join(root, 'fallback'), AGENT_STEER_TIMEOUT_MS: mode === 'timeout' ? '300' : '3000' };
+  if (simulated) {
+    if (!mode.startsWith('bounded-queue-')) {
+      env.NODE_OPTIONS = '--import=' + new URL('./fixtures/isolated-steer.mjs', import.meta.url).href;
+    }
+    env.SYNTHETIC_STEER = mode.slice('bounded-'.length);
+    env.SYNTHETIC_METHODS = join(root, 'methods');
+    env.AGENT_STEER_TIMEOUT_MS = mode.includes('timeout') ? '500' : '2500';
+    if (mode === 'bounded-queue-missing') env.CODEX_BIN = join(root, 'absent');
+  }
   delete env.MESH_COMMS_REPLAY_FD;
   async function run(command, args) {
     try { return { code: 0, ...await exec(command, args, { env, timeout: 10000 }) }; }
@@ -97,14 +116,44 @@ await appendFile(process.env.SYNTHETIC_QUEUE_CALLS, JSON.stringify(process.argv.
   }
   return {
     requests,
+    methods: () => readFile(env.SYNTHETIC_METHODS, 'utf8'),
     lifecycle: () => run('python3', lifecycleResumeArgs(bin, session)),
-    group: () => run('python3', ['-c', `import sys,json; sys.path.insert(0,sys.argv[1]); from mesh_group_dispatch import native_transport; print(json.dumps(native_transport('codex:${session}', 'group-return', 'Synthetic response', timeout=3)))`, bin]),
+    group: (budget = null) => run('python3', ['-c', `import sys,json; sys.path.insert(0,sys.argv[1]); from mesh_group_dispatch import native_transport; print(json.dumps(native_transport('codex:${session}', 'group-return', 'Synthetic response', timeout=3, delivery_budget=json.loads(sys.argv[2]))))`, bin, JSON.stringify(budget)]),
     invoke: ({ message = 'Synthetic response', extra = [], flags = ['--steer-or-queue', '--delivery-only'] } = {}) => run(process.execPath,
       [join(bin, 'agent-native-call.mjs'), '--agent', 'codex', '--session', session, '--correlation-id', 'return-test',
         '--message', message, '--timeout', '3', ...flags, ...extra]),
     gate: action => run('python3', [join(bin, 'mesh-comms.py'), action, '--scope', 'codex', '--reason', 'synthetic gate', '--by', 'test']),
     queueCalls: async () => { try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); } catch (error) { if (error.code === 'ENOENT') return []; throw error; } },
   };
+}
+
+for (const mode of ['missing', 'refused', 'handshake', 'read-timeout', 'provider-refusal', 'error', 'timeout', 'bad-ack', 'crash']) {
+  test(`bounded steer classifies ${mode} at the turn write boundary`, async t => {
+    const f = await fixture(t, 'bounded-' + mode);
+    const result = await f.group(4);
+    assert.equal(result.code, 0, result.stderr);
+    const sent = ['error', 'timeout', 'bad-ack', 'crash'].includes(mode);
+    if (!['missing', 'refused', 'handshake'].includes(mode)) {
+      assert.equal((await f.methods()).includes('turn/steer'), sent);
+    }
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.outcome, sent ? 'unknown' : 'pre_enqueue_refused');
+    if (!sent) assert.equal(receipt.proven_pre_enqueue, true);
+    assert.deepEqual(await f.queueCalls(), []);
+  });
+}
+
+for (const mode of ['queue-missing', 'queue-refusal', 'queue-bare', 'queue-failure', 'queue-quoted']) {
+  test(`bounded ${mode} requires proof of refusal from the provider`, async t => {
+    const f = await fixture(t, 'bounded-' + mode);
+    const result = await f.invoke({ flags: ['--delivery-only', '--delivery-budget', '4', '--goal-resume', 'off'] });
+    const attempted = mode === 'queue-failure' || mode === 'queue-quoted';
+    assert.equal(result.code, attempted ? 1 : 78, result.stderr);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.status, attempted ? 'unknown' : 'blocked');
+    assert.equal(receipt.delivery.attempted, attempted);
+    assert.equal((await f.queueCalls()).length, mode === 'queue-missing' ? 0 : 1);
+  });
 }
 
 test('composed native response steers an active turn once under concurrent deduplication', async t => {

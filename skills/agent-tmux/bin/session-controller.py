@@ -797,9 +797,15 @@ def step(config, deliver=True, now=None):
         'first_held_at': first, 'held_facts': sum(row['held_facts'] for row in held.values()),
         'sources': len(held), 'threshold_seconds': threshold}
     report['input_hold'] = state['input_hold']
+    try:
+        report['schedule_health'] = registry.health(now) if registry is not None else None
+    except Exception as error:
+        report['schedule_health'] = None
+        report['errors'].append({'component': 'schedule-health', 'error': str(error)})
     state['last_cycle'] = report
     save(path, state)
-    save(path.parent / 'controller-alarm-state.json', {'last_cycle': {'at': now}, 'input_hold': state['input_hold']})
+    save(path.parent / 'controller-alarm-state.json', {'last_cycle': {'at': now}, 'input_hold': state['input_hold'],
+                                                       'schedule_health': report['schedule_health']})
     return report
 
 

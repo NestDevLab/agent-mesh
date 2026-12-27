@@ -433,6 +433,63 @@ class TurnEvents(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.events()), 1)
 
+    def test_baseline_unknown_blocks_only_until_review_and_never_replays_reserved_events(self):
+        self.observe()
+        old, = self.reserve()
+
+        def uncertain(*args):
+            self.calls.append(args)
+            raise RuntimeError('lost receipt')
+
+        self.deliver(transport=uncertain)
+        with self.store.transaction(True) as db:
+            db.execute('DROP TABLE schedule_reviews')
+        self.assertEqual(self.reserve(12), [])
+        self.assertEqual(self.store.health(12)['blocked_events']['count'], 0)
+        self.observe(self.fact('new'))
+        self.assertEqual(self.reserve(20), [])
+        self.assertEqual(self.store.health(21)['historical']['count'], 1)
+        self.assertEqual(self.store.health(21)['unknown']['count'], 0)
+        self.assertEqual(self.store.health(21)['blocked_events'], {'count': 1, 'oldest_age_seconds': 10})
+        self.assertEqual(self.store.losses(21)[0]['run_key'], old)
+        self.assertEqual(self.reserve(90000), [])
+        self.store.acknowledge(old, 'operator', 'checked transport', now=90001)
+        self.store = ScheduleStore(self.store.root)
+        self.assertEqual(self.store.health(90002)['blocked_events']['count'], 0)
+        self.assertEqual(self.store.losses(90002), [])
+        # A scanner that read before admission may still offer the entire old page.
+        stale = self.groups.item_events(self.admin, ITEM, after=0)
+        self.assertEqual(len(stale), 2)
+        self.assertIsNone(self.store.reserve_events('events', self.group, stale[:1], 90002))
+        new = self.store.reserve_events('events', self.group, stale, 90002)
+        self.assertIsNotNone(new)
+        self.assertIsNone(self.store.reserve_events('events', self.group, stale, 90002))
+        self.assertNotEqual(old, new)
+        self.assertFalse(self.store.begin_attempt(old, 90003))
+        with self.assertRaises(ValueError):
+            self.store.confirm(old, FIRST, 'proof:invalid', now=90003)
+        self.assertEqual(self.deliver(90003)['status'], 'accepted')
+        self.assertEqual(self.reserve(90004), [])
+        self.assertEqual(self.deliver(90004)['status'], 'quiet')
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn(old, self.calls[0][2])
+        self.assertIn(new, self.calls[1][2])
+        self.assertNotIn(old, self.calls[1][2])
+        with self.store.transaction() as db:
+            batches = {row['run_key']: json.loads(row['ids_json']) for row in db.execute('SELECT * FROM event_run_facts')}
+        self.assertEqual(batches, {old: ['fact-1'], new: ['new']})
+
+    def test_remove_records_pending_event_and_closes_backlog(self):
+        self.observe()
+        self.reserve()
+        self.observe(self.fact('waiting'))
+        self.reserve(12)
+        self.assertEqual(self.store.show('events')['events']['pending'], 1)
+        entry = self.store.change('events', 'remove', now=13)
+        self.assertEqual(entry['events']['pending'], 0)
+        self.assertEqual(entry['latest_run']['state'], 'suppressed')
+        self.assertEqual(self.store.health(90000)['pending']['count'], 0)
+
     def test_crash_inside_reservation_rolls_back_bookmark(self):
         self.observe()
         original = self.store._create_run
@@ -454,9 +511,21 @@ class TurnEvents(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.deliver(transport=die)
         self.assertEqual(self.store.show('events')['latest_run']['state'], 'dispatching')
-        self.assertEqual(self.reserve(), [])
+        key = self.store.show('events')['latest_run']['run_key']
+        self.assertEqual(self.reserve(600), [])
+        self.assertEqual(self.store.health(600)['blocked_events']['count'], 0)
+        self.observe(self.fact('later'))
+        self.assertEqual(self.reserve(610), [])
+        self.assertEqual(self.store.health(610)['blocked_events']['count'], 1)
+        self.store.acknowledge(key, 'operator', 'reviewed', now=611)
+        self.assertEqual(self.store.health(612)['blocked_events']['count'], 0)
         self.assertEqual(self.deliver()['status'], 'quiet')
         self.assertEqual(len(self.calls), 1)
+        next_key, = self.reserve(612)
+        self.assertEqual(self.store.pending_cycle(612)[1]['event_ids'], ['later'])
+        self.assertEqual(self.deliver(613)['status'], 'accepted')
+        self.assertIn(next_key, self.calls[1][2])
+        self.assertEqual(len(self.calls), 2)
 
     def test_run_key_and_responsible_turns_are_receipts(self):
         self.observe(self.fact(ref=FIRST))
