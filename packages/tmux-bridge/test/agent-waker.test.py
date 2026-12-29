@@ -40,7 +40,7 @@ class NativeReceiptTest(unittest.TestCase):
                 args = SimpleNamespace(state=str(state), job='observer', producer=['fixture'], producer_timeout=1,
                                        agent='codex', session=SESSION, managed_inbox_root=None,
                                        delivery_only=True, resume=True)
-                with patch.object(waker, 'run_producer', return_value=([{'event': 'one'}], [])), \
+                with patch.object(waker, 'run_producer', return_value=([{'event': 'one'}], [], None)), \
                      patch.object(waker, 'record'), \
                      patch.object(waker.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(receipt))), \
                      contextlib.redirect_stdout(io.StringIO()):
@@ -91,7 +91,7 @@ class InFlightTest(unittest.TestCase):
             with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native), \
                  contextlib.redirect_stdout(io.StringIO()):
                 for item in ({'id': 'first'}, {'id': 'later'}, {'id': 'later'}):
-                    with patch.object(waker, 'run_producer', return_value=([item], [])):
+                    with patch.object(waker, 'run_producer', return_value=([item], [], None)):
                         code = waker.run(args)  # reloads disk each call, as after restart
             self.assertEqual(code, 0)
             self.assertEqual(calls[0], calls[1])
@@ -125,12 +125,12 @@ class InFlightTest(unittest.TestCase):
                     return Mock(returncode=0, stdout=json.dumps({**receipt, 'status': 'queued'}))
                 with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native), \
                      contextlib.redirect_stdout(io.StringIO()):
-                    with patch.object(waker, 'run_producer', return_value=([{'id': 'first'}], [])):
+                    with patch.object(waker, 'run_producer', return_value=([{'id': 'first'}], [], None)):
                         self.assertEqual(waker.run(args), 3)
                     saved = json.loads(state.read_text())
                     self.assertNotIn('inFlight', saved)
                     self.assertEqual(len(saved['pending']), 1)
-                    with patch.object(waker, 'run_producer', return_value=([{'id': 'later'}], [])):
+                    with patch.object(waker, 'run_producer', return_value=([{'id': 'later'}], [], None)):
                         self.assertEqual(waker.run(args), 0)
                 self.assertNotEqual(correlations[0], correlations[1])
                 saved = json.loads(state.read_text())
@@ -148,9 +148,9 @@ class InFlightTest(unittest.TestCase):
                     'sessionId': SESSION, 'correlationId': command[command.index('--correlation-id') + 1]}))
             with patch.object(waker, 'record'), patch.object(waker.subprocess, 'run', side_effect=native) as call, \
                  contextlib.redirect_stdout(io.StringIO()):
-                with patch.object(waker, 'run_producer', return_value=([], [{'source': 'mail', 'error': 'down'}])):
+                with patch.object(waker, 'run_producer', return_value=([], [{'source': 'mail', 'error': 'down'}], None)):
                     self.assertEqual(waker.run(args), 3)
-                with patch.object(waker, 'run_producer', return_value=([], [])):
+                with patch.object(waker, 'run_producer', return_value=([], [], None)):
                     self.assertEqual(waker.run(args), 0)
             self.assertEqual(call.call_count, 1)
             self.assertNotIn('inFlight', json.loads(state.read_text()))
@@ -195,11 +195,11 @@ class ManagedInboxTest(unittest.TestCase):
                           "meshId": correlation, "prompt": message, "commsPermit": "fixture"})
         return self.exit
 
-    def tick(self, *items, session=SESSION, code=0, errors=()):
+    def tick(self, *items, session=SESSION, code=0, errors=(), require=False):
         out = io.StringIO()
-        with patch.object(waker, "run_producer", return_value=(list(items), list(errors))), contextlib.redirect_stdout(out):
+        with patch.object(waker, "run_producer", return_value=(list(items), list(errors), None)), contextlib.redirect_stdout(out):
             result = waker.main(["run", "--job", "observer", "--session", session, "--state", str(self.state),
-                                 "--managed-inbox-root", str(self.root), "--delivery-only", "--", "fixture"])
+                                 "--managed-inbox-root", str(self.root), "--delivery-only", *(["--require-inbox-receipt"] if require else []), "--", "fixture"])
         self.assertEqual(result, code)
         receipts = "".join(p.read_text() for p in (self.root / "runs").glob("*.jsonl"))
         for marker in ("private-item", "private-error"):
@@ -211,6 +211,292 @@ class ManagedInboxTest(unittest.TestCase):
         with self.dead.open("a") as stream:
             print(json.dumps({"schema": "agent-mesh.inbox-unconfirmed.v1", "batch": batch}), file=stream)
         return batch
+
+    def test_timeout_remains_observable_across_session_change_and_new_wakes(self):
+        with patch.object(waker, "MAX_RECENT", 1):
+            self.tick({"id":"one","source":"list"}, require=True)
+            self.tick({"id":"two","source":"list"}, require=True)
+            self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            result = self.tick(session="00000000-0000-4000-8000-000000000002", require=True, code=4)
+        self.assertEqual(result["outcome"], "receipt-overdue")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(json.loads(self.state.read_text())["awaitingReceipt"]), 2)
+
+    def test_removing_receipt_mode_with_outstanding_work_fails_visibly(self):
+        self.tick("private-item", require=True)
+        before = self.state.read_bytes()
+        self.assert_receipt_guard()
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(len(self.sent), 1)
+        self.enqueue(self.sent[0])
+        self.tick(require=True)
+        self.tick()
+        self.assertEqual(len(self.sent), 1)
+
+    def assert_receipt_guard(self):
+        with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+            code = waker.main(["run", "--job", "observer", "--session", SESSION, "--state", str(self.state),
+                               "--managed-inbox-root", str(self.root), "--delivery-only", "--", "fixture"])
+        self.assertEqual(code, 4)
+        producer.assert_not_called()
+
+    def test_receipt_only_frozen_flight_prevents_legacy_producer(self):
+        self.exit = 3
+        self.tick("private-item", require=True, code=3)
+        before = self.state.read_bytes()
+        frozen = json.loads(before)
+        self.assertFalse(frozen.get("awaitingReceipt"))
+        self.assertTrue(frozen["inFlight"]["requireReceipt"])
+        self.assert_receipt_guard()
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_unreadable_receipt_state_cannot_advance_producer(self):
+        for raw in ("{", "[]", '{"pending":[],"awaitingReceipt":42}'):
+            self.state.write_text(raw)
+            with patch.object(waker, "run_producer") as produce, contextlib.redirect_stdout(io.StringIO()):
+                code = waker.main(["run","--job","observer","--session",SESSION,"--state",str(self.state),
+                                   "--managed-inbox-root",str(self.root),"--delivery-only","--require-inbox-receipt",
+                                   "--","fixture"])
+                self.assertEqual(code,4)
+                produce.assert_not_called()
+            self.assertEqual(self.state.read_text(),raw)
+        self.assertFalse(self.sent)
+
+    def test_batch_ack_means_durable_custody_even_when_transport_refuses(self):
+        self.exit = 3
+        with patch.object(waker, "run_producer", return_value=([{"id":"one"}], [], "report-id")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = waker.main(["run","--job","observer","--session",SESSION,"--state",str(self.state),
+                               "--managed-inbox-root",str(self.root),"--delivery-only","--require-inbox-receipt",
+                               "--","fixture"])
+        state = json.loads(self.state.read_text())
+        self.assertEqual(code,3)
+        self.assertEqual(state["producerAck"], "report-id")
+        self.assertEqual(state["pending"][0]["item"], {"id":"one"})
+        self.assertNotIn("lastReceipt",state)
+
+    def test_distinct_observations_and_long_payload_survive_until_receipt(self):
+        item = {"source":"list", "preview":"z" * 800, "id":"ref", "observationId":"first"}
+        later = {**item,"observationId":"second"}
+        self.tick(item, require=True)
+        self.tick(item, later, require=True)
+        self.tick(later, require=True)
+        self.assertEqual(len(self.sent), 2)
+        waiting = json.loads(self.state.read_text())["awaitingReceipt"]
+        for sent, expected in zip(self.sent, (item, later)):
+            self.assertEqual(waiting[sent["deliveryId"]]["items"], [expected])
+            row = next(line for line in sent["prompt"].splitlines() if line.startswith("NEW "))
+            ref = json.loads(row[4:])
+            self.assertEqual(ref["version"], waker.item_key(expected))
+            self.assertEqual(ref["observationId"], expected["observationId"])
+            self.assertEqual(ref["id"], "ref")
+
+    def test_durable_receipts_require_the_exact_enqueued_batch(self):
+        item = {"source": "mail", "mailbox": "a", "id": "1"}
+        self.tick(item, require=True)
+        self.tick(item, require=True)
+        first, = self.sent
+        batch = self.dead_letter(first)
+        self.tick(require=True)
+        retry = self.sent[1]
+        self.dead_letter(retry)
+        self.tick(require=True)
+        self.assertEqual(len(self.sent), 2)
+        original = first["deliveryId"]
+        state = json.loads(self.state.read_text())
+        self.assertIn(original, state["awaitingReceipt"])
+        self.assertNotIn("sourceReceipts", state)
+        message = waker.inbox.delivery_message(SESSION, batch)
+        def observe(content):
+            self.transcript.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                                  "content": content}) + "\n")
+            self.tick(require=True)
+            return json.loads(self.state.read_text())
+        self.assertIn(original, observe(batch[0])["awaitingReceipt"])
+        self.assertIn(original, observe(message.replace('"id": "1"', '"id": "2"').replace("mail", "test"))["awaitingReceipt"])
+        confirmed = observe(message)
+        self.assertFalse(confirmed["awaitingReceipt"])
+        self.assertEqual(confirmed["sourceReceipts"]["mail:a"]["via"], original)
+        self.assertEqual(len(self.sent), 2)
+
+    def retry_alert(self, original, alert, session=SESSION, code=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(waker, "run_producer") as producer:
+            result = waker.main(["retry-alert", "--job", "observer", "--state", str(self.state),
+                                 "--session", session, "--original", original, "--alert", alert])
+        producer.assert_not_called()
+        self.assertEqual(result, code)
+        self.assertNotIn("private-item", out.getvalue())
+        return json.loads(out.getvalue())
+
+    def lost_pair(self):
+        self.tick("private-item", require=True)
+        self.dead_letter(self.sent[0])
+        self.tick(require=True)
+        self.dead_letter(self.sent[1])
+        return [row["deliveryId"] for row in self.sent]
+
+    def test_operator_retry_is_serial_per_job_and_session(self):
+        first, alert = self.lost_pair()
+        self.tick("second", require=True)
+        self.dead_letter(self.sent[2])
+        self.tick(require=True)
+        second, other = [row["deliveryId"] for row in self.sent[2:]]
+        now = waker.time.time() + 700
+        with patch.object(waker.time, "time", return_value=now):
+            self.retry_alert(first, alert)
+            self.retry_alert(second, other, code=3)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 5)
+            self.retry_alert(second, other, code=3)
+            self.enqueue(self.sent[4])
+            self.tick(require=True, code=4)
+            self.retry_alert(second, other, code=3)
+        with patch.object(waker.time, "time", return_value=now + 600):
+            self.retry_alert(second, other)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 6)
+
+    def test_handled_missing_alert_and_previous_session_can_be_reconciled_without_receipt(self):
+        self.tick("private-item", require=True)
+        original = self.sent[0]["deliveryId"]
+        later = "00000000-0000-4000-8000-000000000002"
+        cmd = ["reconcile-wake", "--job", "observer", "--state", str(self.state),
+               "--original", original, "--session", SESSION, "--confirm-handled"]
+        with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(waker.main(cmd), 3)
+            producer.assert_not_called()
+        for owner in [SESSION, later]:
+            with self.subTest(owner=owner):
+                before = self.state.read_bytes()
+                with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+                    result = self.tick(require=True, session=owner, code=4)
+                    self.assertEqual(result["reconcileOriginal"], original)
+                    self.assertEqual(result["reconcileSession"], SESSION)
+                    self.assertIsNone(result["reconcileAlert"])
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(waker.main(cmd + ["--alert","stale"]), 3)
+                        self.assertEqual(waker.main([*cmd[:-2], later, "--confirm-handled"]), 3)
+                    self.assertEqual(self.state.read_bytes(), before)
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            with patch.object(waker, "run_producer") as producer, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(waker.main(cmd), 0)
+                self.assertEqual(waker.main(cmd), 3)
+                producer.assert_not_called()
+            self.assertEqual(self.tick(session=later, require=True)["outcome"], "noop")
+        state = json.loads(self.state.read_text())
+        self.assertFalse(state["awaitingReceipt"])
+        self.assertEqual(state["operatorHandled"][original]["items"], ["private-item"])
+        self.assertNotIn("lastReceipt", state)
+        self.assertNotIn("sourceReceipts", state)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reconciliation_requires_current_alert_and_retains_payload(self):
+        original, alert = self.lost_pair()
+        cmd = ["reconcile-wake", "--job", "observer", "--state", str(self.state),
+               "--original", original, "--session", SESSION, "--confirm-handled"]
+        with patch.object(waker.time, "time", return_value=waker.time.time()+700):
+            self.retry_alert(original, alert)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(waker.main(cmd), 3)
+                self.assertEqual(waker.main(cmd+["--alert", alert]), 0)
+            self.tick(require=True)
+        self.assertEqual(len(self.sent), 2)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["operatorHandled"][original]["alert"], alert)
+        self.assertNotIn("lastReceipt", state)
+
+    def test_operator_retry_only_settles_after_receiver_enqueue(self):
+        original, alert = self.lost_pair()
+        with patch.object(waker.time, "time", return_value=waker.time.time() + 700):
+            self.assertEqual(self.tick(require=True, code=4)["outcome"], "receipt-overdue")
+            self.retry_alert(original, alert)
+            self.assertEqual(len(self.sent), 2)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 3)
+            self.assertEqual(self.sent[2]["prompt"], self.sent[1]["prompt"])
+            self.assertNotEqual(self.sent[2]["deliveryId"], alert)
+            self.retry_alert(original, alert, code=3)
+            self.tick(require=True, code=4)
+            self.assertEqual(len(self.sent), 3)
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["awaitingReceipt"][original]["items"], ["private-item"])
+            self.assertNotIn("lastReceipt", state)
+            self.enqueue(self.sent[2])
+            self.assertEqual(self.tick(require=True)["outcome"], "noop")
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["lastReceipt"]["correlationId"], original)
+            self.assertFalse(state["awaitingReceipt"])
+
+    def enqueue(self, row):
+        batch = ["AGENT_MESH_INBOX " + json.dumps(row)]
+        message = waker.inbox.delivery_message(SESSION, batch)
+        self.transcript.write_text(json.dumps({"type":"queue-operation", "operation":"enqueue",
+                                               "content":message}) + "\n")
+
+    def test_retry_guards_and_late_receipt_before_next_run(self):
+        original, alert = self.lost_pair()
+        before = self.state.read_bytes()
+        self.retry_alert(original, alert, code=3)
+        with patch.object(waker.time, "time", return_value=waker.time.time() + 700):
+            self.retry_alert(original, alert, session="00000000-0000-4000-8000-000000000002", code=3)
+            self.retry_alert(original, "stale", code=3)
+            self.retry_alert("missing", alert, code=3)
+            with waker.locked(self.state):
+                self.retry_alert(original, alert, code=3)
+            self.assertEqual(before, self.state.read_bytes())
+            self.retry_alert(original, alert)
+            self.retry_alert(original, alert, code=3)
+            self.enqueue(self.sent[1])
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 2)
+            self.assertFalse(json.loads(self.state.read_text())["awaitingReceipt"])
+
+    def test_pre_upgrade_alert_waits_from_first_observation_and_is_visible(self):
+        original, alert = self.lost_pair()
+        state = json.loads(self.state.read_text())
+        waiting = state["awaitingReceipt"]
+        waiting[original].pop("alertAt")
+        waiting[original]["at"] -= 3600
+        waiting["older"] = {**waiting[original], "session": "other", "at": waiting[original]["at"] - 100}
+        self.state.write_text(json.dumps(state))
+        self.retry_alert(original, alert, code=3)
+        now = waker.time.time()
+        with patch.object(waker.time, "time", return_value=now):
+            summary = self.tick(require=True, code=4)
+            self.assertEqual(summary["overdueCount"], 2)
+            self.assertEqual(summary["correlationId"], original)
+            self.assertEqual(summary["alert"], alert)
+            self.assertEqual(summary["retryAfter"], now + 600)
+        with patch.object(waker.time, "time", return_value=now + 599):
+            self.tick(require=True, code=4)
+            self.retry_alert(original, alert, code=3)
+        with patch.object(waker.time, "time", return_value=now + 600):
+            self.retry_alert(original, alert)
+            self.tick(require=True)
+            self.assertEqual(len(self.sent), 3)
+
+    def test_late_previous_alert_still_settles_after_retry(self):
+        original, alert = self.lost_pair()
+        with patch.object(waker.time, "time", return_value=waker.time.time() + 700):
+            self.retry_alert(original, alert)
+            self.tick(require=True)
+            self.enqueue(self.sent[1])
+            self.tick(require=True)
+            self.assertEqual(json.loads(self.state.read_text())["lastReceipt"]["via"], alert)
+
+    def test_alert_receipt_recovers_original_item_keys(self):
+        self.tick({"source": "example", "id": "x"}, require=True)
+        self.dead_letter(self.sent[0])
+        self.tick(require=True)
+        self.enqueue(self.sent[1])
+        self.tick(require=True)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["lastReceipt"]["itemKeys"], state["lastDelivery"]["itemKeys"])
+        self.assertEqual(state["lastReceipt"]["via"], self.sent[1]["deliveryId"])
+        self.assertFalse(state["awaitingReceipt"])
 
     def test_dead_letter_queues_one_cautious_alert_and_preserves_ack(self):
         self.tick("private-item", "other")
