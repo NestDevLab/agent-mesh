@@ -221,9 +221,9 @@ def deliver(agent: str, session: str, correlation: str, message: str, inbox_root
     return result.returncode
 
 
-def record(job: str, outcome: str, session: str, note: str) -> None:
+def record(job: str, outcome: str, session: str, note: str, trigger: str = "timer") -> None:
     subprocess.run([sys.executable, "-I", str(BIN / "agent-run-receipt.py"), "record", "--job", job,
-                    "--outcome", outcome, "--trigger", "timer", "--session", session, "--note", note],
+                    "--outcome", outcome, "--trigger", trigger, "--session", session, "--note", note],
                    capture_output=True)
 
 
@@ -335,6 +335,147 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
 
+# retire refuses any other field: a different version may keep undelivered work there.
+STATE_FIELDS = {"schema", "pending", "errorSignature", "pendingErrors", "inFlight", "lastDelivery", "recentDeliveries"}
+FLIGHT_FIELDS = {"correlationId", "recipient", "message", "itemKeys", "errorSignature", "alertFor"}
+
+
+def read_exact_state(path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Read bytes and state together; unlike load_state, never reset what cannot be read."""
+    raw = path.read_bytes()
+    state = json.loads(raw)
+    if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+        raise ValueError("not a known waker state schema")
+    pending, flight, deferred = state.get("pending"), state.get("inFlight"), state.get("pendingErrors", {})
+    if not isinstance(pending, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get("key"), str) and "item" in entry for entry in pending):
+        raise ValueError("pending is malformed")
+    if flight is not None and not (
+            isinstance(flight, dict) and isinstance(flight.get("correlationId"), str) and
+            isinstance(flight.get("message"), str) and isinstance(flight.get("itemKeys"), list) and
+            isinstance(flight.get("recipient"), dict) and isinstance(flight["recipient"].get("session"), str) and
+            isinstance(flight.get("errorSignature"), (str, type(None))) and
+            isinstance(flight.get("alertFor", ""), str)):
+        raise ValueError("inFlight is malformed")
+    if not isinstance(deferred, dict) or not all(isinstance(lines, list) for lines in deferred.values()):
+        raise ValueError("pendingErrors is malformed")
+    return raw, state
+
+
+def flight_error(flight: dict[str, Any] | None) -> str | None:
+    """Name the error a flight carries. An alert repeats ERROR lines without a signature."""
+    if not flight:
+        return None
+    if flight.get("errorSignature"):
+        return flight["errorSignature"]
+    if any(line.startswith("ERROR ") for line in flight["message"].split("\n")):
+        return flight.get("alertFor") or flight["correlationId"]
+    return None
+
+
+def write_backup(path: Path, raw: bytes) -> None:
+    # O_EXCL also refuses a symlink, dangling or not.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def retire(args: argparse.Namespace) -> int:
+    """Drop the frozen flight and the pending items the caller reviewed, without delivering them."""
+    path = Path(args.state) if args.state else state_dir() / f"{args.job}.json"
+    summary: dict[str, Any] = {"job": args.job, "state": str(path)}
+
+    def stop(outcome: str, reasons: list[str], **extra: Any) -> int:
+        print(json.dumps({**summary, "outcome": outcome, "reasons": reasons, **extra}, ensure_ascii=False))
+        return 3 if outcome == "refused" else 4
+
+    def inspect() -> tuple[bytes, dict[str, Any], list[str]]:
+        raw, state = read_exact_state(path)
+        digest = hashlib.sha256(raw).hexdigest()
+        flight, deferred = state.get("inFlight"), state.get("pendingErrors", {})
+        carried = flight_error(flight)
+        errors = set(deferred) | ({carried} if carried else set())
+        named = set(args.acknowledge_error)
+        reasons = []
+        if args.expect_sha256 and args.expect_sha256.lower() != digest:
+            reasons.append("state digest differs from --expect-sha256")
+        unknown = sorted(set(state) - STATE_FIELDS) + sorted(
+            f"inFlight.{field}" for field in set(flight or {}) - FLIGHT_FIELDS)
+        if unknown:
+            reasons.append("state fields unknown to this version: " + ", ".join(unknown))
+        if not flight and not state["pending"]:
+            reasons.append("nothing to retire")
+        if errors - named:
+            reasons.append("unread errors need --acknowledge-error: " + ", ".join(sorted(errors - named)))
+        if named - errors:
+            reasons.append("acknowledged errors are not in the state: " + ", ".join(sorted(named - errors)))
+        if args.backup and os.path.lexists(args.backup):
+            reasons.append("backup path already exists")
+        summary.update(sha256=digest, pending=len(state["pending"]),
+                       correlationId=flight["correlationId"] if flight else None,
+                       recipient=flight["recipient"] if flight else None,
+                       flightError=carried, keptErrors=sorted(deferred),
+                       errorSignature=state.get("errorSignature"))
+        return raw, state, reasons
+
+    try:
+        _, state, reasons = inspect()
+    except (OSError, ValueError) as error:
+        return stop("refused", [f"unreadable state: {error}"])
+    if not args.apply:
+        flight = state.get("inFlight")
+        print(json.dumps({**summary, "outcome": "dry-run", "wouldRefuse": reasons, "wouldRemove": {
+            "items": state["pending"], "inFlight": flight}, "pendingErrors": state.get("pendingErrors", {})},
+            indent=2, ensure_ascii=False))
+        return 0
+    with locked(path) as acquired:
+        if not acquired:
+            return stop("refused", ["a waker run holds the lock"])
+        try:
+            raw, state, reasons = inspect()
+        except (OSError, ValueError) as error:
+            return stop("refused", [f"unreadable state: {error}"])
+        if reasons:
+            return stop("refused", reasons)
+        try:
+            write_backup(Path(args.backup), raw)
+        except FileExistsError:
+            return stop("refused", ["backup path already exists"])
+        except OSError as error:
+            return stop("failed", [f"backup failed, state unchanged: {error}"])
+        retired = len(state["pending"])
+        state["pending"] = []
+        state.pop("inFlight", None)
+        try:
+            save_state(path, state)
+            after = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as error:
+            return stop("failed", [f"state write failed, inspect the state before retrying: {error}"],
+                        backup=args.backup)
+        correlation, recipient = summary["correlationId"], summary["recipient"] or {}
+        record(args.job, "acted", recipient.get("session", ""),
+               f"retired, not delivered: {retired} item(s), flight {correlation or 'none'}; reason: {args.reason}",
+               trigger="manual")
+        print(json.dumps({"job": args.job, "outcome": "retired", "note": "retired, not delivered",
+                          "oldSha256": summary["sha256"], "newSha256": after, "backup": args.backup,
+                          "correlationId": correlation, "items": retired, "flightError": summary["flightError"],
+                          "keptErrors": summary["keptErrors"], "errorSignature": summary["errorSignature"],
+                          "reason": args.reason}, ensure_ascii=False))
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -348,7 +489,20 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--state", help="defaults to $XDG_STATE_HOME/agent-waker/<job>.json")
     runner.add_argument("--producer-timeout", type=int, default=280)
     runner.add_argument("producer", nargs=argparse.REMAINDER, help="-- command that prints the JSON report")
+    retirer = sub.add_parser("retire", help="drop superseded items without delivering them (dry run by default)")
+    retirer.add_argument("--job", required=True)
+    retirer.add_argument("--state", help="defaults to $XDG_STATE_HOME/agent-waker/<job>.json")
+    retirer.add_argument("--expect-sha256", help="state digest printed by the dry run; required with --apply")
+    retirer.add_argument("--reason", help="why the items are superseded; required with --apply")
+    retirer.add_argument("--backup", help="new file for the previous state; required with --apply")
+    retirer.add_argument("--acknowledge-error", action="append", default=[], metavar="NAME",
+                         help="name an unread error listed by the dry run; repeat for each one")
+    retirer.add_argument("--apply", action="store_true", help="write the backup and retire")
     args = parser.parse_args(argv)
+    if args.command == "retire":
+        if args.apply and not (args.expect_sha256 and args.backup and (args.reason or "").strip()):
+            parser.error("--apply requires --expect-sha256, --reason and --backup")
+        return retire(args)
     if args.resume and args.agent != "codex":
         parser.error("--resume requires --agent codex")
     if args.producer[:1] == ["--"]:

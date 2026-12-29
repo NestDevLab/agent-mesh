@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hermetic pending-queue, dedupe, and fail-safe checks for agent-waker.py."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -526,6 +527,256 @@ class AgentWakerTest(unittest.TestCase):
         self.assertEqual(result["outcome"], "acted")
         self.assertIn("waker-state", self.sent[0])
         self.assertEqual(json.loads(self.state.read_text())["pending"], [])
+
+
+class RetireTest(unittest.TestCase):
+    OLD = {"agent": "claude", "session": SESSION, "inboxRoot": None, "deliveryOnly": True, "resume": False}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "job.json"
+        self.backup = self.root / "backup.json"
+        environment = patch.dict(os.environ, {"AGENT_RUNS_DIR": str(self.root / "runs"),
+                                              "XDG_STATE_HOME": str(self.root / "xdg")})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def seed(self, flight=None, **extra):
+        items = [{"id": "old-1"}, {"id": "old-2"}]
+        pending = [{"key": waker.item_key(item), "item": item} for item in items]
+        state = {"schema": waker.SCHEMA, "pending": pending, "errorSignature": None, "pendingErrors": {},
+                 "lastDelivery": {"correlationId": "earlier", "at": 1, "itemKeys": ["k"]},
+                 "recentDeliveries": {"earlier": {"recipient": self.OLD, "alertFor": None}},
+                 "inFlight": {"correlationId": "waker-job-old", "recipient": self.OLD, "errorSignature": None,
+                              "message": waker.compose("job", pending[:1], []),
+                              "itemKeys": [pending[0]["key"]], **(flight or {})}, **extra}
+        self.state.write_text(json.dumps(state))
+        return state
+
+    def digest(self):
+        return hashlib.sha256(self.state.read_bytes()).hexdigest()
+
+    def files(self):
+        return {str(path): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+    def call(self, *extra):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), \
+             patch.object(waker, "deliver", side_effect=AssertionError("delivered")), \
+             patch.object(waker, "run_producer", side_effect=AssertionError("producer ran")):
+            code = waker.main(["retire", "--job", "job", "--state", str(self.state), *extra])
+        return code, json.loads(output.getvalue())
+
+    def apply(self, *extra, digest=None):
+        return self.call("--expect-sha256", digest or self.digest(), "--reason", "recipient is gone",
+                         "--backup", str(self.backup), "--apply", *extra)
+
+    def assert_refused(self, reason, *extra, digest=None, code=3):
+        before = self.state.read_bytes()
+        actual, result = self.apply(*extra, digest=digest)
+        self.assertEqual(actual, code)
+        self.assertIn(reason, " ".join(result["reasons"]))
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse((self.root / "runs").exists())
+        return result
+
+    def test_dry_run_reports_everything_and_writes_nothing(self):
+        state = self.seed()
+        before = self.files()
+        code, result = self.call()
+        self.assertEqual((code, result["outcome"], result["wouldRefuse"]), (0, "dry-run", []))
+        self.assertEqual((result["sha256"], result["pending"]), (self.digest(), 2))
+        self.assertEqual((result["correlationId"], result["recipient"]), ("waker-job-old", self.OLD))
+        self.assertEqual(result["wouldRemove"], {"items": state["pending"], "inFlight": state["inFlight"]})
+        self.assertEqual(self.files(), before)
+
+    def test_apply_backs_up_then_removes_only_the_queue(self):
+        state = self.seed()
+        old, raw = self.digest(), self.state.read_bytes()
+        self.addCleanup(os.umask, os.umask(0))
+        code, result = self.apply()
+        self.assertEqual((code, result["outcome"], result["note"]), (0, "retired", "retired, not delivered"))
+        self.assertEqual((result["oldSha256"], result["newSha256"]), (old, self.digest()))
+        self.assertEqual((result["correlationId"], result["backup"]), ("waker-job-old", str(self.backup)))
+        self.assertEqual(self.backup.read_bytes(), raw)
+        self.assertEqual(self.backup.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(self.state.read_text())
+        del state["inFlight"]
+        self.assertEqual(saved, {**state, "pending": []})
+        receipts = [json.loads(line) for path in (self.root / "runs").glob("*.jsonl")
+                    for line in path.read_text().splitlines()]
+        self.assertEqual([(row["job"], row["outcome"], row["trigger"], row["session"]) for row in receipts],
+                         [("job", "acted", "manual", SESSION)])
+        self.assertIn("retired, not delivered: 2 item(s), flight waker-job-old", receipts[0]["note"])
+        self.assertIn("recipient is gone", receipts[0]["note"])
+
+    def test_apply_requires_digest_reason_and_backup(self):
+        self.seed()
+        before = self.files()
+        complete = {"--expect-sha256": self.digest(), "--reason": "why", "--backup": str(self.backup)}
+        for missing in complete:
+            for blank in ([], [missing, ""]):
+                options = [part for pair in complete.items() if pair[0] != missing for part in pair] + blank
+                with self.subTest(missing=missing, blank=blank), contextlib.redirect_stderr(io.StringIO()), \
+                     self.assertRaises(SystemExit):
+                    self.call("--apply", *options)
+        self.assertEqual(self.files(), before)
+
+    def test_wrong_digest_is_refused_before_a_backup(self):
+        self.seed()
+        self.assert_refused("digest differs", digest="0" * 64)
+        self.assertFalse(self.backup.exists())
+
+    def test_state_changed_while_taking_the_lock_is_refused(self):
+        self.seed()
+        reviewed, real = self.digest(), waker.locked
+
+        @contextlib.contextmanager
+        def late(path):
+            with real(path) as acquired:
+                self.seed(errorSignature="changed")
+                yield acquired
+
+        with patch.object(waker, "locked", late):
+            code, result = self.apply(digest=reviewed)
+        self.assertEqual(code, 3)
+        self.assertIn("digest differs", result["reasons"][0])
+        self.assertEqual(len(json.loads(self.state.read_text())["pending"]), 2)
+        self.assertFalse(self.backup.exists())
+
+    def test_busy_lock_is_refused(self):
+        self.seed()
+        with waker.locked(self.state) as acquired:
+            self.assertTrue(acquired)
+            self.assert_refused("holds the lock")
+        self.assertFalse(self.backup.exists())
+
+    def test_existing_or_symlinked_backup_is_refused(self):
+        self.seed()
+        self.backup.write_text("keep")
+        self.assert_refused("backup path already exists")
+        self.assertEqual(self.backup.read_text(), "keep")
+        self.backup.unlink()
+        self.backup.symlink_to(self.root / "elsewhere.json")
+        self.assert_refused("backup path already exists")
+        self.assertFalse((self.root / "elsewhere.json").exists())
+
+    def test_backup_created_after_the_check_is_not_overwritten(self):
+        self.seed()
+        self.backup.symlink_to(self.root / "elsewhere.json")
+        with patch.object(waker.os.path, "lexists", return_value=False):
+            self.assert_refused("backup path already exists")
+        self.assertTrue(self.backup.is_symlink())
+        self.assertFalse((self.root / "elsewhere.json").exists())
+
+    def test_missing_or_malformed_state_is_refused_untouched(self):
+        code, result = self.apply(digest="0" * 64)
+        self.assertEqual((code, self.files()), (3, {}))
+        good = self.seed()
+        flight = good["inFlight"]
+        for raw in ("{broken", "[]", b"\xff", *(json.dumps({**good, **change}) for change in (
+                {"schema": "agent-mesh.waker-state.v2"}, {"schema": None}, {"pending": {}}, {"pending": ["x"]},
+                {"pendingErrors": []}, {"pendingErrors": {"sig": "text"}}, {"inFlight": []}, {"inFlight": {}},
+                {"inFlight": {**flight, "recipient": None}}, {"inFlight": {**flight, "errorSignature": 1}}))):
+            with self.subTest(raw=raw):
+                self.state.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+                self.assert_refused("unreadable state")
+                self.assertFalse(self.backup.exists())
+
+    def test_queue_of_stale_items_and_one_flight_ends_with_nothing_set(self):
+        self.seed()
+        self.assertEqual(self.apply()[0], 0)
+        saved = json.loads(self.state.read_text())
+        self.assertEqual(saved["pending"], [])
+        self.assertNotIn("inFlight", saved)
+        for field in ("outbox", "blocked", "awaitingReceipt", "errorSignature", "pendingErrors"):
+            self.assertFalse(saved.get(field), field)
+
+    def test_unknown_fields_are_refused_and_named(self):
+        for field in ("outbox", "blocked", "awaitingReceipt", "somethingNew"):
+            for value in ({"id": "unread"}, {}, None):
+                with self.subTest(field=field, value=value):
+                    self.seed(**{field: value})
+                    self.assert_refused(f"unknown to this version: {field}")
+                    self.assertFalse(self.backup.exists())
+        self.seed(flight={"requireReceipt": True})
+        self.assert_refused("unknown to this version: inFlight.requireReceipt")
+
+    def test_delivered_error_signature_is_reported_and_kept(self):
+        self.seed(errorSignature="seen")
+        code, result = self.apply()
+        self.assertEqual((code, result["errorSignature"]), (0, "seen"))
+        self.assertEqual(json.loads(self.state.read_text())["errorSignature"], "seen")
+
+    def test_empty_queue_is_refused(self):
+        self.seed(pending=[], inFlight=None)
+        self.assert_refused("nothing to retire")
+
+    def test_pending_errors_must_be_named_and_are_kept(self):
+        errors = {"sig-a": ["ERROR a"], "sig-b": ["ERROR b"]}
+        self.seed(pendingErrors=errors)
+        self.assertIn("sig-a, sig-b", self.call()[1]["wouldRefuse"][0])
+        self.assert_refused("sig-b", "--acknowledge-error", "sig-a")
+        self.assert_refused("not in the state: typo", "--acknowledge-error", "sig-a",
+                            "--acknowledge-error", "sig-b", "--acknowledge-error", "typo")
+        code, result = self.apply("--acknowledge-error", "sig-a", "--acknowledge-error", "sig-b")
+        self.assertEqual((code, result["keptErrors"], result["flightError"]), (0, ["sig-a", "sig-b"], None))
+        self.assertEqual(json.loads(self.state.read_text())["pendingErrors"], errors)
+
+    def test_error_carried_by_the_flight_must_be_named(self):
+        for flight, name in (({"errorSignature": "sig"}, "sig"),
+                             ({"alertFor": "original", "itemKeys": [], "message": "alert\nERROR lost"}, "original")):
+            with self.subTest(name=name):
+                self.backup.unlink(missing_ok=True)
+                self.seed(flight=flight)
+                self.assertEqual(self.call()[1]["flightError"], name)
+                before = self.state.read_bytes()
+                code, result = self.apply()
+                self.assertEqual((code, self.state.read_bytes()), (3, before))
+                self.assertIn(name, result["reasons"][0])
+                code, result = self.apply("--acknowledge-error", name)
+                self.assertEqual((code, result["flightError"]), (0, name))
+
+    def test_failed_backup_leaves_the_state_unchanged_and_no_partial_file(self):
+        self.seed()
+        with patch.object(waker.os, "fsync", side_effect=OSError("disk full")):
+            self.assert_refused("backup failed", code=4)
+        self.assertFalse(self.backup.exists())
+        self.backup = self.root / "missing" / "backup.json"
+        self.assert_refused("backup failed", code=4)
+
+    def test_failed_state_write_reports_the_backup(self):
+        self.seed()
+        raw = self.state.read_bytes()
+        with patch.object(waker, "save_state", side_effect=OSError("disk full")):
+            result = self.assert_refused("state write failed", code=4)
+        self.assertEqual(result["backup"], str(self.backup))
+        self.assertEqual(self.backup.read_bytes(), raw)
+
+    def test_new_recipient_is_blocked_before_and_gets_only_new_items_after(self):
+        self.seed()
+        replacement = "00000000-0000-4000-8000-000000000002"
+        args = SimpleNamespace(state=str(self.state), job="job", producer=["fixture"], producer_timeout=1,
+                               agent="claude", session=replacement, managed_inbox_root=None,
+                               delivery_only=True, resume=False)
+
+        def run(new):
+            with patch.object(waker, "run_producer", return_value=(new, [])), \
+                 patch.object(waker, "deliver", return_value=0) as deliver, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                return waker.run(args), deliver
+
+        code, deliver = run([])
+        self.assertEqual(code, 3)
+        deliver.assert_not_called()
+        self.assertEqual(self.apply()[0], 0)
+        code, deliver = run([{"id": "new"}])
+        self.assertEqual(code, 0)
+        self.assertEqual(deliver.call_args[0][1], replacement)
+        self.assertIn('"id": "new"', deliver.call_args[0][3])
+        self.assertNotIn("old-", deliver.call_args[0][3])
 
 
 if __name__ == "__main__":

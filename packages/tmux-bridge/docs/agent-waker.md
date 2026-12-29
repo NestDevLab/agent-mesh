@@ -52,6 +52,38 @@ keeps its pending items and creates a flight on the next send.
 A flight carries at most 40 items; the rest stay pending for the following wake.
 State replacement fsyncs the private temporary file and containing directory.
 
+## Retire superseded items
+
+A flight frozen for a recipient that no longer exists blocks every run that names another
+recipient. `retire` drops that flight and all pending items without delivering them. It is
+always a manual step: `run` never retires a flight because its recipient changed.
+
+```bash
+agent-waker.py retire --job daily                       # dry run: writes nothing
+agent-waker.py retire --job daily --expect-sha256 <DIGEST> --reason "<why>" \
+  --backup <NEW-FILE> --apply
+```
+
+The dry run prints the state digest, the pending items, the flight with its recipient and
+message, and `wouldRefuse`, the reasons an apply would be refused. Pass the digest back to retire
+exactly what you reviewed. The output contains item texts, so treat it as private.
+
+`--apply` takes the same lock as `run`, reads the state again and refuses (exit 3) when a run is
+active, the digest differs, the state is unreadable or has another schema, nothing is queued, or
+the backup path exists, even as a symlink. It also refuses and names any state field this version
+does not know, such as `outbox`, `blocked` or `awaitingReceipt`, even when it is empty.
+Otherwise it writes and fsyncs a 0600 backup before replacing the state. A failed write exits 4.
+
+Unread errors also refuse: name each one with `--acknowledge-error <NAME>`, using `flightError`
+and `keptErrors` from the dry run. An error carried by the flight is retired with it. Errors still
+in `pendingErrors` are kept and reach the next recipient. `lastDelivery`, `recentDeliveries`
+and `errorSignature` are unchanged; the last one names an already delivered error and clears when
+the producer next reports no errors.
+
+The receipt says `retired, not delivered` and includes the reason. Retiring changes only the waker state.
+It does not recall a message that the communications gate still holds or that already reached an
+inbox, and it never changes the job's recipient.
+
 ## Unconfirmed managed inbox deliveries
 
 With `--delivery-only` and a managed Claude inbox, the waker tracks the last 64
