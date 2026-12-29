@@ -91,7 +91,7 @@ TARGET=$($BIN/agent-spawn.sh --agent codex \
 
 # Governed session with an exact Limen candidate request (mutually exclusive with --profile).
 TARGET=$($BIN/agent-spawn.sh --agent codex \
-  --model gpt-5.6-terra --effort high \
+  --model gpt-6.1-terra --effort high \
   --limen-config /path/to/limen-policy.json \
   new /path/to/project mesh-codex-exact)
 

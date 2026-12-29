@@ -59,11 +59,11 @@ $BIN/mesh-list-agents.sh
 
 # Governed persistent session: choose exactly one routing form.
 $BIN/agent-spawn.sh --agent codex --profile developer --limen-config "$POLICY" new "$PWD"
-$BIN/agent-spawn.sh --agent codex --model gpt-5.6-terra --effort high \
+$BIN/agent-spawn.sh --agent codex --model gpt-6.1-terra --effort high \
   --limen-config "$POLICY" new "$PWD"
 
 # Optional bounded override: exact pair only, and only after a soft capacity defer.
-$BIN/agent-spawn.sh --agent codex --model gpt-5.6-terra --effort high \
+$BIN/agent-spawn.sh --agent codex --model gpt-6.1-terra --effort high \
   --limen-config "$POLICY" --force new "$PWD"
 ```
 

@@ -194,7 +194,7 @@ TARGET=$($BIN/agent-spawn.sh --agent codex \
 
 # An exact persistent candidate uses the complete model+effort pair instead:
 TARGET=$($BIN/agent-spawn.sh --agent codex \
-  --model gpt-5.6-terra --effort high --limen-config "$POLICY" \
+  --model gpt-6.1-terra --effort high --limen-config "$POLICY" \
   new "$PWD" mesh-codex-exact)
 
 # Resume an on-disk session by ID:
@@ -594,8 +594,8 @@ $BIN/agent-session.sh --agent codex new "$WORKTREE" mesh-codex-b1 \
 ### Verifying the effort a Codex session actually got
 
 Codex accepts `minimal|low|medium|high|xhigh|max|ultra`, but each model declares
-its own subset — `codex debug models` is the authority (`gpt-5.6-sol` and
-`gpt-5.6-terra` support everything up to `ultra`). The bridge passes the value
+its own subset — `codex debug models` is the authority (`gpt-6.2-sol` and
+`gpt-6.1-terra` support everything up to `ultra`). The bridge passes the value
 through untouched; `max` and `ultra` reach the session on both the standalone
 and the `--remote` path.
 
@@ -609,7 +609,7 @@ then diff:
 ```bash
 before=$(mktemp); ls ~/.codex/sessions/*/*/*/*.jsonl | sort > "$before"
 TARGET=$($BIN/agent-session.sh --agent codex new "$PWD" mesh-codex-probe \
-  -- -c model="gpt-5.6-sol" -c model_reasoning_effort=max)
+  -- -c model="gpt-6.2-sol" -c model_reasoning_effort=max)
 $BIN/agent-send.sh --agent codex "$TARGET" "Reply with exactly: ok"
 comm -13 "$before" <(ls ~/.codex/sessions/*/*/*/*.jsonl | sort) \
   | xargs -r jq -c 'select(.type=="turn_context") | .payload | {model, effort}' \

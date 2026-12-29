@@ -760,7 +760,7 @@ function normalizeLlmAdvisorConfig(raw = {}) {
   return {
     enabled: raw?.enabled === true,
     provider: stringOr(raw?.provider, "openai"),
-    model: stringOr(raw?.model, "gpt-5.5"),
+    model: stringOr(raw?.model, "gpt-6.2-sol"),
     reasoning: stringOr(raw?.reasoning, "off"),
     confidenceThreshold: boundedNumber(raw?.confidenceThreshold, 0.7, 0, 1),
     maxInputChars: positiveInteger(raw?.maxInputChars, 4000)
