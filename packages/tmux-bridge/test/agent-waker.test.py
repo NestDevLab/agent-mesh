@@ -608,9 +608,51 @@ class RetireTest(unittest.TestCase):
         receipts = [json.loads(line) for path in (self.root / "runs").glob("*.jsonl")
                     for line in path.read_text().splitlines()]
         self.assertEqual([(row["job"], row["outcome"], row["trigger"], row["session"]) for row in receipts],
-                         [("job", "acted", "manual", SESSION)])
-        self.assertIn("retired, not delivered: 2 item(s), flight waker-job-old", receipts[0]["note"])
-        self.assertIn("recipient is gone", receipts[0]["note"])
+                         [("job.retire", "acted", "manual", SESSION)])
+        prefix = "retired, not delivered: 2 item(s) "
+        self.assertTrue(receipts[0]["note"].startswith(prefix))
+        self.assertEqual(json.loads(receipts[0]["note"].removeprefix(prefix)), {
+            "flight": "waker-job-old", "oldSha256": old, "newSha256": self.digest(),
+            "backup": str(self.backup), "acknowledgedErrors": [], "reason": "recipient is gone"})
+        self.assertEqual(result["receipt"], "recorded")
+
+    def test_missing_receipt_helper_is_refused_before_the_backup(self):
+        self.seed()
+        with patch.object(waker, "RECEIPT_HELPER", self.root / "absent.py"):
+            self.assertIn("receipt helper is missing", self.call()[1]["wouldRefuse"][0])
+            self.assert_refused("receipt helper is missing")
+        self.assertFalse(self.backup.exists())
+
+    def test_failed_receipt_after_retirement_is_reported(self):
+        def unusable():
+            (self.root / "runs").write_text("not a folder")
+            return contextlib.nullcontext()
+
+        for name, broken in (("helper fails", unusable),
+                             ("helper cannot start", lambda: patch.object(
+                                 waker.subprocess, "run", side_effect=OSError("no process")))):
+            with self.subTest(name):
+                self.backup.unlink(missing_ok=True)
+                self.seed()
+                old = self.digest()
+                with broken():
+                    code, result = self.apply()
+                self.assertEqual((code, result["outcome"], result["receipt"]), (4, "retired", "failed"))
+                self.assertEqual((result["oldSha256"], result["newSha256"]), (old, self.digest()))
+                self.assertNotEqual(old, self.digest())
+                self.assertEqual(result["backup"], str(self.backup))
+                self.assertEqual(json.loads(self.state.read_text())["pending"], [])
+
+    def test_symlinked_backup_folder_is_refused(self):
+        self.seed()
+        real = self.root / "real"
+        real.mkdir()
+        (self.root / "link").symlink_to(real)
+        self.backup = self.root / "link" / "backup.json"
+        self.assert_refused("backup folder is a symlink")
+        with patch.object(waker.Path, "is_symlink", return_value=False):
+            self.assert_refused("backup failed", code=4)
+        self.assertEqual(list(real.iterdir()), [])
 
     def test_apply_requires_digest_reason_and_backup(self):
         self.seed()
@@ -738,6 +780,8 @@ class RetireTest(unittest.TestCase):
                 self.assertIn(name, result["reasons"][0])
                 code, result = self.apply("--acknowledge-error", name)
                 self.assertEqual((code, result["flightError"]), (0, name))
+                receipt = next((self.root / "runs").glob("*.jsonl")).read_text().splitlines()[-1]
+                self.assertIn(f'"acknowledgedErrors": ["{name}"]', json.loads(receipt)["note"])
 
     def test_failed_backup_leaves_the_state_unchanged_and_no_partial_file(self):
         self.seed()

@@ -21,6 +21,7 @@ import uuid
 from typing import Any
 
 BIN = Path(__file__).resolve().parent
+RECEIPT_HELPER = BIN / "agent-run-receipt.py"
 SCHEMA = "agent-mesh.waker-state.v1"
 # agent-native-call exit codes that mean the turn was queued: result seen, empty result, wait timed out.
 QUEUED = {0, 65, 124}
@@ -221,10 +222,11 @@ def deliver(agent: str, session: str, correlation: str, message: str, inbox_root
     return result.returncode
 
 
-def record(job: str, outcome: str, session: str, note: str, trigger: str = "timer") -> None:
-    subprocess.run([sys.executable, "-I", str(BIN / "agent-run-receipt.py"), "record", "--job", job,
-                    "--outcome", outcome, "--trigger", trigger, "--session", session, "--note", note],
-                   capture_output=True)
+def record(job: str, outcome: str, session: str, note: str, trigger: str = "timer") -> int:
+    done = subprocess.run([sys.executable, "-I", str(RECEIPT_HELPER), "record", "--job", job,
+                           "--outcome", outcome, "--trigger", trigger, "--session", session, "--note", note],
+                          capture_output=True)
+    return done.returncode
 
 
 def run(args: argparse.Namespace) -> int:
@@ -374,22 +376,23 @@ def flight_error(flight: dict[str, Any] | None) -> str | None:
 
 
 def write_backup(path: Path, raw: bytes) -> None:
-    # O_EXCL also refuses a symlink, dangling or not.
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Holding the folder open keeps a symlink swapped in after the check from redirecting the file.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        # O_EXCL also refuses a symlink, dangling or not.
+        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.fsync(directory)
-        finally:
-            os.close(directory)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        except BaseException:
+            os.unlink(path.name, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
 
 
 def retire(args: argparse.Namespace) -> int:
@@ -423,6 +426,10 @@ def retire(args: argparse.Namespace) -> int:
             reasons.append("acknowledged errors are not in the state: " + ", ".join(sorted(named - errors)))
         if args.backup and os.path.lexists(args.backup):
             reasons.append("backup path already exists")
+        if args.backup and Path(args.backup).parent.is_symlink():
+            reasons.append("backup folder is a symlink")
+        if not RECEIPT_HELPER.is_file():
+            reasons.append(f"receipt helper is missing: {RECEIPT_HELPER}")
         summary.update(sha256=digest, pending=len(state["pending"]),
                        correlationId=flight["correlationId"] if flight else None,
                        recipient=flight["recipient"] if flight else None,
@@ -465,15 +472,23 @@ def retire(args: argparse.Namespace) -> int:
             return stop("failed", [f"state write failed, inspect the state before retrying: {error}"],
                         backup=args.backup)
         correlation, recipient = summary["correlationId"], summary["recipient"] or {}
-        record(args.job, "acted", recipient.get("session", ""),
-               f"retired, not delivered: {retired} item(s), flight {correlation or 'none'}; reason: {args.reason}",
-               trigger="manual")
+        details = {"flight": correlation, "oldSha256": summary["sha256"], "newSha256": after,
+                   "backup": args.backup, "acknowledgedErrors": sorted(set(args.acknowledge_error)),
+                   "reason": args.reason}
+        # A separate name keeps a retirement from counting as a run of the job.
+        try:
+            code = record(f"{args.job}.retire", "acted", recipient.get("session", ""),
+                          f"retired, not delivered: {retired} item(s) {json.dumps(details, ensure_ascii=False)}",
+                          trigger="manual")
+        except OSError:
+            code = 1
         print(json.dumps({"job": args.job, "outcome": "retired", "note": "retired, not delivered",
+                          "receipt": "failed" if code else "recorded",
                           "oldSha256": summary["sha256"], "newSha256": after, "backup": args.backup,
                           "correlationId": correlation, "items": retired, "flightError": summary["flightError"],
                           "keptErrors": summary["keptErrors"], "errorSignature": summary["errorSignature"],
                           "reason": args.reason}, ensure_ascii=False))
-        return 0
+        return 4 if code else 0
 
 
 def main(argv: list[str] | None = None) -> int:
