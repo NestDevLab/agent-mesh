@@ -309,8 +309,15 @@ of risking a duplicate prompt.
 
 For a session spawn, the governed route owns a session lease rather than a
 per-prompt reroute. Exactly one routing form is required: `--profile NAME`,
-which calls `limen route`, or the complete `--model MODEL --effort LEVEL` pair,
-which calls `limen admit`; partial exact input and mixing the forms are rejected.
+which calls `limen route --target <provider>`, or the complete
+`--model MODEL --effort LEVEL` pair, which calls `limen admit`. The bridge rejects
+partial pairs and mixed forms.
+
+Upgrade Limen first. Profiles require a build that supports `route --target`
+with shadow availability selection. Router exit 3 (`no_eligible_candidate`)
+stops submission without launch, queueing or fallback. The bridge never
+retries without the target.
+
 Both forms retain Limen's returned candidate identity, native binding, lease,
 renewal, and completion lineage. `agent-send.sh` uses that session's lease and
 never routes a live session again. The bridge renews the lease only while tmux

@@ -497,7 +497,7 @@ run:
 
 ```bash
 limen route --dry-run --config /path/to/limen-policy.json \
-  --profile implementation.spec-defined --harness codex
+  --profile implementation.spec-defined --harness codex --target codex
 ```
 
 `--config` is mandatory. Do not infer a policy from a shell default: different
@@ -508,8 +508,10 @@ must select exactly one form: `--profile NAME`, or both `--model MODEL
 --effort LEVEL`. Partial exact input and mixing `--profile` with either exact
 flag fail before launch.
 
-The profile form calls `limen route`; the exact form calls `limen admit` with
-the requested model and effort. The returned candidate identity and native
+The profile form calls `limen route --target <provider>`. Router exit 3
+(`no_eligible_candidate`) stops the launch without queueing or fallback.
+The exact form calls `limen admit` with the requested model and effort.
+The returned candidate identity and native
 binding are authoritative and remain attached to the session lifecycle. If
 Limen is unavailable, slow, or fails before dispatch, the launch keeps the
 existing fail-open behavior and reports **"no route obtained"**. An explicit
@@ -517,32 +519,32 @@ exact admit without a lease is the same degraded/unavailable outcome; malformed
 candidate leases still fail closed. An explicit capacity defer is different: it
 is queued as `waiting_capacity` and exits 75; no prompt is launched.
 
-The routed answer is binding: in shadow, its first candidate wins. Never replace
-the returned native model or effort in the same call; correct the authored
-profile instead. The dispatcher rejects a routed provider that differs from the
-launch target. In particular, `architect` / `architecture.executable-specification`
-must use `--agent claude`, while `reviewer` / `review.adversarial` must use
-`--agent codex`.
+The routed answer is binding. Never replace the returned native model or effort
+in the same call; correct the authored profile instead. When either provider is
+acceptable, run the dry run without `--target` first and launch the `--agent`
+that matches the returned provider. The dispatcher rejects a routed provider
+that differs from the launch target.
 
 ### Native same-runtime routing
 
 For a native child, resolve before creating the task. The command output is
 mandatory task context; preserve it verbatim so the chosen profile and route are
-auditable. If Limen is unavailable or slow, use the existing native behavior and
-report **"no route obtained"** — never pick a replacement model by hand.
+auditable. If Limen is unavailable or slow, follow the workspace's documented
+fallback, or the existing native behavior when it has none, and report
+**"no route obtained"** — never pick a replacement model by hand.
 
 ```bash
 # Codex -> Codex native task: retain this complete JSON output in the task.
 limen route --dry-run \
   --config "${XDG_CONFIG_HOME:-$HOME/.config}/limen/codex-shadow-policy-v2.json" \
-  --profile developer --harness codex
+  --profile developer --harness codex --target codex
 
 # Claude -> Claude Agent: pass the returned nativeModel to Agent.model.
 # Claude receives nativeModel. Pass effort only when the configured binding
 # exposes a controllable effort; otherwise keep it as route metadata.
 limen route --dry-run \
   --config "${XDG_CONFIG_HOME:-$HOME/.config}/limen/claude-shadow-policy-v2.json" \
-  --profile architect --harness claude
+  --profile architect --harness claude --target claude
 ```
 
 For a governed persistent session, `--model <name>` and `--effort <level>` are
