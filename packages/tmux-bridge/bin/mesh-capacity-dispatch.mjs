@@ -15,6 +15,8 @@ const hex64 = /^[a-f0-9]{64}$/;
 const softCapacityReasons = new Set(["over_pace", "reserve_projection", "reservation_cap", "parallelism_cap"]);
 const EXIT_LIMEN_INFRASTRUCTURE = 69;
 
+class NoEligibleCandidateError extends Error {}
+
 class LimenInfrastructureError extends Error {
   constructor(message) {
     super(message);
@@ -84,6 +86,12 @@ async function drain(options, io) {
         outcomes.push({ runId: job.runId, status: "dispatch_unknown", reason: bounded(error) });
         continue;
       }
+      if (error instanceof NoEligibleCandidateError) {
+        await transition(options.state, job.id, { status: "failed", exitCode: 3, reason: bounded(error), updatedAt: Date.now() });
+        await recordEvent(restored, "failed", { reason: bounded(error), attempts: job.attempts, eligibleWork: due.length });
+        outcomes.push({ runId: job.runId, status: "failed", exitCode: 3, reason: bounded(error) });
+        continue;
+      }
       const retryAt = Date.now() + restored.retryMs;
       await transition(options.state, job.id, { status: "waiting_capacity", retryAt, reason: bounded(error), updatedAt: Date.now() });
       await recordEvent(restored, "waiting_capacity", { retryAt, reason: bounded(error), attempts: job.attempts, eligibleWork: due.length });
@@ -148,7 +156,7 @@ async function deliver(options, io, admission) {
 
 function admissionArgs(options) {
   if (options.profile) {
-    const args = ["route", "--config", options.policy, "--profile", options.profile, "--harness", options.harness, "--run-id", options.runId, "--class", options.workClass];
+    const args = ["route", "--config", options.policy, "--profile", options.profile, "--harness", options.harness, "--target", options.provider, "--run-id", options.runId, "--class", options.workClass];
     for (const [flag, value] of [["--project", options.project], ["--session", options.session]]) if (value) args.push(flag, value);
     if (Number.isSafeInteger(options.eligibleWork)) args.push("--eligible-work", String(options.eligibleWork));
     return args;
@@ -288,6 +296,9 @@ async function runLimen(executable, args) {
     throw new LimenInfrastructureError(`limen unavailable: ${bounded(error)}`);
   }
   if (result.code !== 0 && result.code !== EXIT_DEFER) {
+    if (args[0] === "route" && result.code === 3) {
+      throw new NoEligibleCandidateError("Limen no_eligible_candidate: no eligible model for the requested provider");
+    }
     if (result.code === 2) throw new Error(`limen exit ${result.code}: ${result.stderr.slice(0, 160)}`);
     throw new LimenInfrastructureError(`limen infrastructure exit ${result.code}: ${result.stderr.slice(0, 160)}`);
   }
@@ -578,4 +589,8 @@ async function monitor(options, io) {
 function usage(io) { io.stderr.write("usage: mesh-capacity-dispatch.mjs submit --state FILE [--events FILE] --policy FILE --provider codex|claude --harness codex|claude --run-id ID --class L1|L2|L3 [--profile NAME] [--eligible-work N] -- COMMAND... | drain --state FILE [--events FILE] [--now MS] [--limit N] | monitor --state FILE [--events FILE] --policy FILE --provider codex|claude --harness codex|claude --run-id ID --class L1|L2|L3 --session ID --target TMUX_TARGET\n"); return 2; }
 // Node resolves symlinks for import.meta.url but not argv[1]; releases are run through a symlinked path.
 const invokedDirectly = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-if (invokedDirectly) main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(error => { console.error(bounded(error)); process.exitCode = error?.kind === "limen_infrastructure" ? EXIT_LIMEN_INFRASTRUCTURE : 2; });
+if (invokedDirectly) main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(error => {
+  console.error(bounded(error));
+  if (error instanceof NoEligibleCandidateError) process.exitCode = 3;
+  else process.exitCode = error?.kind === "limen_infrastructure" ? EXIT_LIMEN_INFRASTRUCTURE : 2;
+});
