@@ -79,6 +79,7 @@ exit 0
     assert.equal(result.code, 0, result.stderr);
     const args = await readFile(seenArgs, "utf8");
     assert.match(args, /--model\nrequested-model/);
+    assert.doesNotMatch(args, /--target/);
     assert.match(args, /--effort\nhigh/);
     const route = JSON.parse(await readFile(seenRoute, "utf8"));
     assert.equal(route.nativeModel, "native-model");
@@ -264,6 +265,57 @@ test("completion preserves the admission session lineage", async () => {
   assert.doesNotMatch(events, /private-run|session-1/);
 });
 
+test("router exit 3 stops a targeted profile once, while child exit 3 remains a command failure", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mesh-route-target-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const state = join(dir, "queue.json"), limen = join(dir, "limen"), calls = join(dir, "calls");
+  const args = ["submit", "--state", state, "--limen", limen, "--policy", "policy", "--provider", "claude", "--harness", "codex", "--run-id", "target", "--class", "L2", "--profile", "review", "--"];
+  await writeFile(limen, `#!/bin/sh
+echo "$@" >> '${calls}'
+echo '{"decision":"defer","reasons":["no_eligible_candidate"],"lease":null}'
+exit 3
+`, { mode: 0o700 });
+  const rejected = await run([...args, "touch", join(dir, "launched")]);
+  assert.equal(rejected.code, 3, rejected.stderr);
+  assert.match(rejected.stderr, /no_eligible_candidate/);
+  const callsMade = (await readFile(calls, "utf8")).trim().split("\n");
+  assert.equal(callsMade.length, 1);
+  assert.match(callsMade[0], /^route .*--harness codex .*--target claude\b/);
+  await assert.rejects(stat(state), { code: "ENOENT" });
+  await assert.rejects(stat(join(dir, "launched")), { code: "ENOENT" });
+
+  await writeFile(limen, `#!/bin/sh
+echo '{"decision":"route","provider":"claude","model":"test","nativeModel":"test","effort":"high","lease":{}}'
+`);
+  const child = await run([...args, "sh", "-c", "exit 3"]);
+  assert.equal(child.code, 3, child.stderr);
+  assert.doesNotMatch(child.stderr, /no_eligible_candidate/);
+  assert.match(await readFile(`${state}.events.ndjson`, "utf8"), /command_exit_3/);
+});
+
+test("a queued profile ends when the router has no eligible model", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mesh-route-drain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const state = join(dir, "queue.json"), limen = join(dir, "limen"), launched = join(dir, "launched");
+  await writeFile(limen, `#!/bin/sh
+echo '{"decision":"defer","retryAt":1,"reasons":["over_pace"],"lease":null}'
+exit 75
+`, { mode: 0o700 });
+  const queued = await run(["submit", "--state", state, "--limen", limen, "--policy", "policy", "--provider", "codex", "--harness", "codex", "--run-id", "queued", "--class", "L2", "--profile", "review", "--", "touch", launched]);
+  assert.equal(queued.code, 75, queued.stderr);
+  await writeFile(limen, `#!/bin/sh
+echo '{"decision":"defer","reasons":["no_eligible_candidate"],"lease":null}'
+exit 3
+`);
+  const drained = await run(["drain", "--state", state]);
+  assert.equal(drained.code, 1, drained.stderr);
+  const [job] = JSON.parse(await readFile(state, "utf8")).jobs;
+  assert.equal(job.status, "failed");
+  assert.equal(job.exitCode, 3);
+  assert.match(job.reason, /no_eligible_candidate/);
+  await assert.rejects(stat(launched), { code: "ENOENT" });
+});
+
 test("profile routing records a candidate lease and closes a disappeared session", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mesh-capacity-route-"));
   const state = join(dir, "queue.json"), seenRoute = join(dir, "route.json");
@@ -285,6 +337,7 @@ node -e 'const r=JSON.parse(process.env.MESH_LIMEN_ROUTE); if (r.model !== "gpt-
   const result = await run(["submit", "--state", state, "--limen", limen, "--policy", "policy", "--provider", "codex", "--harness", "codex", "--run-id", "session-run", "--class", "L2", "--profile", "implementation.spec-defined", "--lifecycle", "session", "--session", "mesh-gone", "--target", "mesh-gone", "--renew-ms", "10", "--", launcher]);
   assert.equal(result.code, 0, result.stderr);
   assert.match(await readFile(seenRoute, "utf8"), /--profile\nimplementation\.spec-defined/);
+  assert.match(await readFile(seenRoute, "utf8"), /--target\ncodex/);
   await new Promise(resolve => setTimeout(resolve, 200));
   const ledger = JSON.parse(await readFile(state, "utf8"));
   assert.deepEqual(ledger.sessions[0].candidate, { key: "0123456789abcdef0123456789abcdef", model: "gpt-5.6-terra", effort: "high", capacityCostBase: null });

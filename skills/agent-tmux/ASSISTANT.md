@@ -107,6 +107,8 @@ $BIN/agent-spawn.sh --agent codex --model gpt-6.1-terra --effort high \
 - **Name children to show nesting**; pass `--from` for provenance.
 - **Approvals are transitive**: a spawned agent that commits/pushes/deploys/sends
   is still bound by the user's git/safety rules — pass them down explicitly.
+- Profiles target the requested provider. Limen route exit 3 (`no_eligible_candidate`)
+  stops the launch without queueing or fallback.
 - A partial `--model`/`--effort` pair or mixing it with `--profile` is rejected.
   A normal Limen defer waits; `--force` can only create an explicitly unleased
   exact session after a soft capacity defer, with no lease renewal/completion.
